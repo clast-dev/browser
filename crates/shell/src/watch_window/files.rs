@@ -36,6 +36,9 @@ const SETTLED_AFTER: Duration = Duration::from_millis(500);
 /// How long the card says that a file was saved.
 const SAVED_FOR: Duration = Duration::from_secs(10);
 const LOOK_AGAIN: Duration = Duration::from_secs(1);
+/// How many downloads that waited too long for an answer the card tells of: a
+/// page can offer any number.
+const MAX_LATE: usize = 3;
 /// How much of a file's name and of a site the card shows.
 const MAX_NAME: usize = 48;
 const MAX_SITE: usize = 40;
@@ -88,11 +91,11 @@ pub(super) async fn relay(
     mut answers: mpsc::UnboundedReceiver<Answer>,
     tell: impl Fn(News),
 ) -> Infallible {
-    let mut saving = HashSet::new();
+    let mut approved = HashSet::new();
     loop {
         match attached {
             Ok(app) => {
-                if !follow(app, &mut answers, &mut saving, &tell).await {
+                if !follow(app, &mut answers, &mut approved, &tell).await {
                     break;
                 }
                 tell(News::Lost);
@@ -110,14 +113,16 @@ pub(super) async fn relay(
 /// Until the service hangs up. `false` if there is nothing more to follow:
 /// nobody can answer any more and no download runs, or the service is too old
 /// to say how a download went. Then it refuses all, as it does without an app.
-/// `saving` has the downloads this app said yes to, which outlast a connection.
+/// `approved` has the downloads this app said yes to, also over an earlier
+/// connection: the end of those may have come in between.
 pub(super) async fn follow(
     mut app: AppHost,
     answers: &mut mpsc::UnboundedReceiver<Answer>,
-    saving: &mut HashSet<u64>,
+    approved: &mut HashSet<u64>,
     tell: &impl Fn(News),
 ) -> bool {
     let mut answering = true;
+    let mut saving = HashSet::new();
     while answering || !saving.is_empty() {
         tokio::select! {
             answer = answers.recv(), if answering => {
@@ -132,13 +137,19 @@ pub(super) async fn follow(
                 let files = matches!(answer, AppAnswer::Files { .. });
                 let saves = matches!(answer, AppAnswer::Save { .. });
                 let refuses = answer == AppAnswer::Refuse;
-                let taken = app.answer(request, answer).await.is_ok();
+                let taken = match app.answer(request, answer).await {
+                    Ok(()) => true,
+                    Err(error) if error.code().is_some() => false,
+                    // Nobody knows whether it arrived.
+                    Err(_) => return true,
+                };
                 if !taken && !refuses {
                     // An answer the service cannot use leaves the page waiting.
                     let _ = app.answer(request, AppAnswer::Refuse).await;
                 }
                 if taken && saves {
                     saving.insert(request);
+                    approved.insert(request);
                 }
                 // How a download went comes later, and only if it was taken.
                 if files || !taken && !refuses {
@@ -167,7 +178,8 @@ pub(super) async fn follow(
                 }
                 Ok(Some(Event::AppDownloadEnded { request, saved })) => {
                     // Every app hears of it, also of what another one saved.
-                    if saving.remove(&request) {
+                    saving.remove(&request);
+                    if approved.remove(&request) {
                         tell(News::Done { request, ok: saved });
                     }
                 }
@@ -414,6 +426,7 @@ impl Files {
                 self.over(at, Why::Left, cx);
             }
         }
+        self.keep_late(0);
         cx.notify();
     }
 
@@ -445,6 +458,9 @@ impl Files {
                 if self.stopped {
                     return;
                 }
+                // It comes again after a lost connection if its answer did not
+                // arrive.
+                self.items.retain(|item| item.request != Some(request));
                 self.last_id += 1;
                 let id = self.last_id;
                 // Only for a click in the page the person sees, and one dialog
@@ -529,11 +545,23 @@ impl Files {
             State::Dialog { over } if !DIALOG_CLOSES => *over = Some(why),
             State::Asking | State::Dialog { .. } if why == Why::Late => {
                 self.becomes(at, State::Failed(why), cx);
+                self.keep_late(MAX_LATE);
             }
             State::Asking | State::Dialog { .. } | State::Giving => drop(self.items.remove(at)),
             State::Saving(_) => self.becomes(at, State::Failed(Why::Broke), cx),
             State::Saved(_) | State::Failed(_) => {}
         }
+    }
+
+    /// Forgets all but the last `most` downloads that nobody answered in time.
+    fn keep_late(&mut self, most: usize) {
+        let late = |item: &Item| item.state == State::Failed(Why::Late);
+        let mut over = self.items.iter().filter(|item| late(item)).count();
+        self.items.retain(|item| {
+            let goes = late(item) && over > most;
+            over -= usize::from(late(item));
+            !goes
+        });
     }
 
     fn done(&mut self, at: usize, ok: bool, cx: &mut Context<Self>) {
@@ -1226,6 +1254,15 @@ mod tests {
         card.click(Files::dismiss);
         assert!(card.files.read_with(card.cx, |files, _| files.is_empty()));
 
+        // Its answer did not arrive, so the service asks again.
+        card.download(7, "t1", "e.pdf");
+        card.click(Files::save);
+        card.hear(News::Lost);
+        card.download(7, "t1", "e.pdf");
+        assert_eq!(card.says(), "Save “e.pdf” from shop.example?");
+        card.click(Files::refuse);
+        assert!(card.files.read_with(card.cx, |files, _| files.is_empty()));
+
         // It stops. A new one counts from the start.
         card.download(1, "t1", "c.pdf");
         card.click(Files::save);
@@ -1362,6 +1399,23 @@ mod tests {
         assert_eq!(card.answers(), []);
         let late = "“a.pdf” was not saved: the question waited too long for an answer.";
         assert_eq!(card.says(), late);
+    }
+
+    #[gpui::test]
+    fn a_page_cannot_fill_the_card_with_questions_nobody_answered(cx: &mut TestAppContext) {
+        let mut card = card(cx);
+        card.download(1, "t1", "wanted.pdf");
+        card.click(Files::save);
+        for request in 2..20 {
+            card.download(request, "t1", &format!("{request}.pdf"));
+            let end = AppRequestEnd::Timeout;
+            card.hear(News::Ended { request, end });
+        }
+        assert!(card.says().starts_with("“19.pdf” was not saved"));
+        let count = |card: &mut Card| card.files.read_with(card.cx, |files, _| files.items.len());
+        assert_eq!(count(&mut card), 1 + MAX_LATE);
+        card.files.update(card.cx, |files, cx| files.stop(cx));
+        assert_eq!(count(&mut card), 1, "the download goes on");
     }
 
     #[gpui::test]

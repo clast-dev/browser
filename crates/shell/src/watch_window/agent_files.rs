@@ -26,11 +26,11 @@ async fn watch(
     mut answers: mpsc::UnboundedReceiver<Answer>,
     tell: impl Fn(News),
 ) {
-    let mut saving = HashSet::new();
+    let mut approved = HashSet::new();
     loop {
         match attach(&endpoint, &session, &mut made).await {
             Ok(Some(app)) => {
-                if !follow(app, &mut answers, &mut saving, &tell).await {
+                if !follow(app, &mut answers, &mut approved, &tell).await {
                     return;
                 }
                 tell(News::Lost);
@@ -399,8 +399,6 @@ mod session_tests {
         let end = timeout(WAIT, watching.news.recv()).await.unwrap();
         assert!(matches!(end, Some(News::Ended { .. })), "{end:?}");
         let mut again = session.watch(&session.endpoint.clone()).await;
-        session.go(PICKER).await;
-        again.asked().await;
         let mut ends = Vec::new();
         while let Some(news) = timeout(WAIT, watching.news.recv()).await.unwrap() {
             match news {
@@ -411,8 +409,10 @@ mod session_tests {
         }
         assert_eq!(ends, [(request, true)]);
 
-        // The service tells every app, but the second window saved nothing.
-        assert!(again.news.try_recv().is_err());
+        // The service tells every app, but the second window saved nothing: the
+        // next it hears is a question.
+        session.go(PICKER).await;
+        again.asked().await;
         assert!(!again.runs.is_finished());
     }
 
@@ -448,10 +448,10 @@ mod session_tests {
                 watching.answers = mpsc::unbounded_channel().0;
             }
             cut.send(()).unwrap();
-            assert_eq!(
-                timeout(WAIT, watching.news.recv()).await.unwrap(),
-                Some(News::Lost)
-            );
+            // On a busy machine the download can end before the cut.
+            let lost =
+                async { while watching.news.recv().await.is_some_and(|n| n != News::Lost) {} };
+            timeout(WAIT, lost).await.expect("it noticed nothing");
             if watches {
                 session.until_asked(&mut watching).await;
             } else {
