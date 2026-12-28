@@ -2741,6 +2741,13 @@ impl Render for WatchWindow {
                     view.cancel_pick(window, cx);
                     return;
                 }
+                if event.keystroke.key == "escape"
+                    && !view.control.driving
+                    && view.notes.cancel_link(cx)
+                {
+                    cx.stop_propagation();
+                    return;
+                }
                 if view.annotating()
                     && view.focus.is_focused(window)
                     && let Some(KeyInput::Drive(input)) = key_input(&event.keystroke)

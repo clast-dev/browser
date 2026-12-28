@@ -1,5 +1,7 @@
+use std::sync::Mutex;
+
 use clast_browser_engine_fake::FakeEngine;
-use clast_browser_sdk::{Gesture, NoteStatus, Origin, Role, Unit, UploadSource};
+use clast_browser_sdk::{Gesture, JoinRole, NoteStatus, Origin, Role, Unit, UploadSource};
 use clast_browser_view::personal::{DriveInput, Personal};
 
 use super::*;
@@ -464,7 +466,148 @@ async fn an_agent_sees_no_password_that_the_shared_page_copied() {
     f.personal.shutdown().await;
 }
 
+/// #1021: nor does a feature let in there, which may read what the page logged
+/// and sent.
+#[tokio::test]
+async fn a_feature_sees_no_password_in_the_console_and_traffic_of_the_shared_page() {
+    const LOGIN: &str = "<!doctype html><title>Login</title>
+        <input type=password aria-label='Code' id=code>
+        <button onclick='send(code.value)'>Send</button>
+        <script>
+            async function send(value) {
+                console.log(`typed ${value}`);
+                const init = { method: 'POST', headers: { 'x-code': value }, body: value };
+                await (await fetch('/echo?q=' + value, init)).text();
+                await (await fetch('/raw?q=' + value)).arrayBuffer();
+                document.title = 'sent';
+            }
+        </script>";
+    let site = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/", site.local_addr().unwrap());
+    tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = site.accept().await.unwrap();
+            let mut read = Vec::new();
+            let request = loop {
+                let more = tokio::io::AsyncReadExt::read_buf(&mut stream, &mut read);
+                let ended = more.await.unwrap() == 0;
+                let request = String::from_utf8_lossy(&read);
+                let sent = request.split_once("\r\n\r\n").is_some_and(|(head, body)| {
+                    !head.starts_with("POST") || body.len() == "Hunter22".len()
+                });
+                if ended || sent {
+                    break request.into_owned();
+                }
+            };
+            let path = request.split(' ').nth(1).unwrap_or_default();
+            let (kind, body) = match path.split_once("?q=") {
+                Some(("/echo", q)) => ("application/json", format!("{{\"echo\":\"{q}\"}}")),
+                Some((_, q)) => ("application/octet-stream", format!("\0{q}\0")),
+                None => ("text/html", LOGIN.to_owned()),
+            };
+            let head = format!("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: {kind}");
+            let all = format!("{head}\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+            let sent = tokio::io::AsyncWriteExt::write_all(&mut stream, all.as_bytes());
+            sent.await.unwrap();
+        }
+    });
+    let mut f = Fixture::start().await;
+    let told = f.tap();
+    let shared = f.open().await;
+    let (mut agent, tab) = f.claim(&shared).await;
+    agent.navigate(&tab, &url).await.unwrap();
+    let field = find(&mut agent, &tab, "Code").await;
+    agent.click(&tab, &field).await.unwrap();
+    // The person types it, so that no agent tells the service.
+    let page = TabId(shared.0.clone());
+    let context = f.personal.context_for(&page).unwrap().clone();
+    let typed = DriveInput::Text("Hunter22".into());
+    context.drive(&page, &typed).await.unwrap();
+    let send = find(&mut agent, &tab, "Send").await;
+    agent.click(&tab, &send).await.unwrap();
+    f.titled(&shared, "sent").await;
+
+    let mut owner = f.endpoint.driver().await.unwrap();
+    let id = owner.browser().list_sessions().await.unwrap()[0].id.clone();
+    let grant = owner
+        .browser()
+        .issue_grant(&id, "feature", JoinRole::Feature);
+    let token = grant.await.unwrap().token;
+    let mut feature = Client::connect(&f.endpoint.socket, &token).await.unwrap();
+    let console = feature.inspect().console(&tab, None).await.unwrap();
+    let console = format!("{console:?}");
+    assert!(console.contains("typed [secret]"), "{console}");
+    let network = feature.inspect().network(&tab, Default::default()).await;
+    let network = network.unwrap();
+    let request = |path: &str| {
+        let found = network.requests.iter().find(|r| r.url.contains(path));
+        found.unwrap_or_else(|| panic!("no {path} in {network:?}"))
+    };
+    let (echo, raw) = (request("/echo"), request("/raw"));
+    assert!(echo.url.ends_with("/echo?q=[secret]"), "{echo:?}");
+    let details = feature
+        .inspect()
+        .request_details(&tab, &echo.id, None)
+        .await;
+    let details = format!("{:?}", details.unwrap());
+    assert!(details.contains("x-code"), "{details}");
+    let body = feature.inspect().response_body(&tab, &echo.id, None).await;
+    let body = format!("{:?}", body.unwrap());
+    assert!(body.contains("[secret]"), "{body}");
+    let refused = feature.inspect().response_body(&tab, &raw.id, None).await;
+    let refused = refused.unwrap_err().to_string();
+    assert!(refused.contains("it holds a typed password"), "{refused}");
+    for shown in [console, format!("{network:?}"), details, body] {
+        assert!(!shown.contains("Hunter"), "{shown}");
+    }
+    // Nor does the service get it, also not in a sent body's base64.
+    let told = String::from_utf8_lossy(&told.lock().unwrap()).into_owned();
+    assert!(told.contains("typed [secret]"), "{told}");
+    assert!(
+        !told.contains("Hunter") && !told.contains("SHVudGVy"),
+        "{told}"
+    );
+    f.personal.shutdown().await;
+}
+
 impl Fixture {
+    /// What the window tells the service from now on.
+    fn tap(&mut self) -> Arc<Mutex<Vec<u8>>> {
+        let service = self.endpoint.socket.clone();
+        let mut endpoint = self.endpoint.clone();
+        endpoint.socket = self.dir.path().join("tap.sock");
+        let listener = tokio::net::UnixListener::bind(&endpoint.socket).unwrap();
+        let told = Arc::new(Mutex::new(Vec::new()));
+        let heard = told.clone();
+        tokio::spawn(async move {
+            while let Ok((window, _)) = listener.accept().await {
+                let service = tokio::net::UnixStream::connect(&service).await.unwrap();
+                let (mut from_window, mut to_window) = window.into_split();
+                let (mut from_service, mut to_service) = service.into_split();
+                let heard = heard.clone();
+                tokio::spawn(async move {
+                    let mut part = vec![0; 64 << 10];
+                    while let Ok(n @ 1..) =
+                        tokio::io::AsyncReadExt::read(&mut from_window, &mut part).await
+                    {
+                        heard.lock().unwrap().extend(&part[..n]);
+                        let sent = tokio::io::AsyncWriteExt::write_all(&mut to_service, &part[..n]);
+                        if sent.await.is_err() {
+                            break;
+                        }
+                    }
+                });
+                tokio::spawn(async move {
+                    let _ = tokio::io::copy(&mut from_service, &mut to_window).await;
+                });
+            }
+        });
+        let (sender, updates) = mpsc::channel(256);
+        self.relays = Relays::new(Some(endpoint), sender);
+        self.updates = updates;
+        told
+    }
+
     /// The page the person opens from `tab`'s link.
     async fn follow_link(&mut self, tab: &Tab) -> Tab {
         let page = TabId(tab.0.clone());
