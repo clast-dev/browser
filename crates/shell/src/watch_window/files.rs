@@ -30,6 +30,9 @@ use crate::ui::theme;
 pub(super) const ATTACH_AGAIN: Duration = Duration::from_secs(1);
 /// How long the service may take to accept this app.
 pub(super) const ATTACHED_WITHIN: Duration = Duration::from_secs(3);
+/// How long a window that nobody watches with waits for the end of a download
+/// that can have ended while the connection was lost.
+const UNSURE_FOR: Duration = Duration::from_secs(10 * 60);
 /// How long a question is on show before its buttons work: a click meant for
 /// the one before it, or for the page, answers nothing.
 const SETTLED_AFTER: Duration = Duration::from_millis(500);
@@ -123,12 +126,16 @@ pub(super) async fn follow(
 ) -> bool {
     let mut answering = true;
     let mut saving = HashSet::new();
-    while answering || !saving.is_empty() {
+    let given_up = tokio::time::sleep(UNSURE_FOR);
+    tokio::pin!(given_up);
+    while answering || !approved.is_empty() {
         tokio::select! {
+            () = &mut given_up, if !answering && saving.is_empty() => break,
             answer = answers.recv(), if answering => {
                 let Some((request, answer)) = answer else {
                     answering = false;
-                    if !saving.is_empty() {
+                    given_up.as_mut().reset(tokio::time::Instant::now() + UNSURE_FOR);
+                    if !approved.is_empty() {
                         // Without a connection its end follows.
                         let _ = app.stop_answering().await;
                     }

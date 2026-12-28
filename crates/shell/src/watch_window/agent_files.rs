@@ -464,6 +464,26 @@ mod session_tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn a_new_connection_hears_how_an_earlier_yes_went_after_the_person_stopped() {
+        let mut session = Session::new().await;
+        let mut watching = session.watch(&session.endpoint.clone()).await;
+        session.go(SLOW).await;
+        let (request, ..) = watching.asked().await;
+        let app = attach(&session.endpoint, &session.id, &mut None).await;
+        let app = app.unwrap().unwrap();
+        watching.answers.send((request, save("slow.txt"))).unwrap();
+
+        let (_, mut stopped) = mpsc::unbounded_channel();
+        let (tell, mut news) = mpsc::unbounded_channel();
+        let tell = |news| drop(tell.send(news));
+        let mut approved = HashSet::from([request]);
+        let followed = follow(app, &mut stopped, &mut approved, &tell);
+        assert!(!timeout(WAIT, followed).await.expect("it waits on"));
+        let told = std::iter::from_fn(|| news.try_recv().ok());
+        assert_eq!(told.last(), Some(News::Done { request, ok: true }));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn another_session_with_the_same_id_gets_no_answers() {
         let mut session = Session::new().await;
         let watching = session.start(&session.endpoint, Some(1));
