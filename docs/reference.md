@@ -3290,8 +3290,9 @@ switch between the editor and the page. A pick returns the keys to the editor.
 partway through, the editor keeps the remaining targets and locks the text.
 **Add** again joins the remaining drafts to the same group, or starts a new
 group if the first draft was sent or removed. Chromium and hosted WebKit draw
-the numbered outlines. Firefox on Linux supports Shift through watched clicks
-and Shift+Enter through the shared picker. In Chromium and Firefox, separate
+the numbered outlines. The Linux window offers no notes on a Firefox tab, but a
+client that drives one can extend its pick with `extend` on a click and with
+Shift+Enter. In Chromium and Firefox, separate
 pointer press and release calls make a plain pick. A workspace that
 does not report the `pick_extend` capability gets plain clicks and none of
 these keys.
