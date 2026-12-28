@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{Read as _, Seek as _, Write as _};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -149,6 +150,8 @@ enum Told {
     /// The workspace's id, and how to act in it for the person.
     Ready(String, Endpoint),
     Changed(Box<Frame>),
+    /// A tab, by id, set out for an address.
+    Started(String, String),
     /// A command is through, with why it did not happen.
     Answered(TabCommand, Option<String>),
     Ended(String),
@@ -229,6 +232,9 @@ impl Address {
 /// A tab the person left on its way to `url`. Dropping it ends that.
 struct Departure {
     url: String,
+    /// The browser set out for it. Sent again, it could reach the server
+    /// twice.
+    going: Arc<AtomicBool>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -240,16 +246,21 @@ impl Drop for Departure {
 
 /// Sends `tab` to `url` without driving it: the service lets the person drive
 /// one tab at a time, and that is another one now.
-async fn send_off(person: &Endpoint, tab: &Tab, url: &str) -> Result<(), Error> {
-    let asked = Instant::now();
+async fn send_off(
+    person: &Endpoint,
+    tab: &Tab,
+    url: &str,
+    going: &AtomicBool,
+) -> Result<(), Error> {
     let token = person.person_token().await?;
     let mut client = Client::connect(&person.socket, &token).await?;
     loop {
         match client.navigate(tab, url).await {
-            // The connection the window drove it on is still closing.
+            // The connection the window drove it on is still closing. Once the
+            // browser set out, it means that the person has the tab again.
             Err(error)
                 if error.code() == Some(ErrorCode::UnderHumanControl)
-                    && asked.elapsed() < RELEASED_WITHIN =>
+                    && !going.load(Ordering::Relaxed) =>
             {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
@@ -363,21 +374,33 @@ impl OwnTabs {
         };
         let person = workspace.endpoint.clone();
         let (id, to) = (tab.0.clone(), url.clone());
+        let going = Arc::<AtomicBool>::default();
+        let set_out = going.clone();
         let task = driver.unwrap_or_else(|| {
             self.tasks.spawn(async move {
                 // The list says of a page that it did not load.
-                send_off(&person, &tab, &to).await.ok();
+                send_off(&person, &tab, &to, &set_out).await.ok();
             })
         });
         self.departures.retain(|_, left| !left.task.is_finished());
-        self.departures.insert(id, Departure { url, task });
+        self.departures.insert(id, Departure { url, going, task });
     }
 
-    /// Where `tab` was still being sent. That ends: the window has the tab
-    /// again, and sends it there itself.
-    pub fn take_back(&mut self, tab: &Tab) -> Option<String> {
-        let left = self.departures.remove(&tab.0)?;
-        (!left.task.is_finished()).then(|| left.url.clone())
+    /// Where `tab` is still on its way, for a window that shows it again, and
+    /// whether it set out. If not, that ends: the window sends it there.
+    pub fn take_back(&mut self, tab: &Tab) -> Option<(String, bool)> {
+        let left = self.departures.get(&tab.0)?;
+        let (url, going) = (left.url.clone(), left.going.load(Ordering::Relaxed));
+        let ended = left.task.is_finished();
+        if ended || !going {
+            self.end_departure(tab);
+        }
+        (!ended).then_some((url, going))
+    }
+
+    /// The person sends `tab` somewhere else, or closes it.
+    pub fn end_departure(&mut self, tab: &Tab) {
+        self.departures.remove(&tab.0);
     }
 
     pub fn is_closing(&self, tab: &Tab) -> bool {
@@ -450,7 +473,7 @@ impl OwnTabs {
         self.error = None;
         if let TabCommand::Close(tab) = &command {
             self.closing.insert(tab.0.clone());
-            self.departures.remove(&tab.0);
+            self.end_departure(tab);
         }
         self.ask(Ask::Tab(command), cx);
     }
@@ -492,6 +515,13 @@ impl OwnTabs {
                     _ => {}
                 }
                 self.error = error;
+            }
+            Told::Started(tab, url) => {
+                if let Some(left) = self.departures.get(&tab)
+                    && left.url == url
+                {
+                    left.going.store(true, Ordering::Relaxed);
+                }
             }
             Told::Ended(why) => {
                 self.frame = Frame::default();
@@ -634,6 +664,7 @@ async fn run(
                 match &event {
                     Event::NavigationStarted { tab, url } if !is_error_page(url) => {
                         started.insert(tab.clone(), url.clone());
+                        tell.send(Told::Started(tab.clone(), url.clone())).ok();
                     }
                     Event::TabClosed { tab } => drop(started.remove(tab)),
                     _ => {}
@@ -905,6 +936,10 @@ impl OwnTabs {
         self.take(Told::Changed(Box::new(frame)), cx);
     }
 
+    pub(super) fn starts(&mut self, tab: &str, url: &str, cx: &mut Context<Self>) {
+        self.take(Told::Started(tab.into(), url.into()), cx);
+    }
+
     pub(super) fn departing(&self) -> Vec<String> {
         self.departures.keys().cloned().collect()
     }
@@ -1071,6 +1106,7 @@ pub(super) mod tests {
                             assert_eq!(error, None);
                             return frame.expect("the tabs before the answer");
                         }
+                        Told::Started(..) => {}
                         Told::Ready(..) => panic!("another workspace"),
                         Told::Ended(why) => panic!("{why}"),
                     }
@@ -1277,7 +1313,7 @@ pub(super) mod tests {
             let person = endpoint.clone();
             let sent = tokio::spawn({
                 let left = left.clone();
-                async move { send_off(&person, &left, &url).await }
+                async move { send_off(&person, &left, &url, &AtomicBool::new(false)).await }
             });
             tokio::time::sleep(Duration::from_millis(200)).await;
             assert!(!sent.is_finished());
@@ -1325,6 +1361,60 @@ pub(super) mod tests {
             assert!(new.driving());
         }
 
+        /// A tab that was sent off and is on show again: the person has it once
+        /// its page is there, and the server heard of it once.
+        #[tokio::test]
+        async fn a_load_that_set_out_goes_on_when_its_tab_is_on_show_again() {
+            let (_daemon, endpoint) = daemon::start().await;
+            let mut worker = Worker::start(&endpoint).await;
+            let frame = worker.act(TabCommand::Open(None)).await;
+            let tab = frame.active().unwrap().tab.clone();
+            let Workspace { id, endpoint } = worker.workspace.clone();
+            let mut server = HeldPage::serve();
+            let going = Arc::<AtomicBool>::default();
+            let sent = tokio::spawn({
+                let (person, tab, url) = (endpoint.clone(), tab.clone(), server.url.clone());
+                let going = going.clone();
+                async move { send_off(&person, &tab, &url, &going).await }
+            });
+            let started = async {
+                loop {
+                    match worker.told.recv().await.expect("the worker") {
+                        Told::Started(of, to) if to == server.url => return of,
+                        Told::Ended(why) => panic!("{why}"),
+                        _ => {}
+                    }
+                }
+            };
+            let started = timeout(Duration::from_secs(10), started).await;
+            assert_eq!(started.expect("the start of the load"), tab.0);
+            going.store(true, Ordering::Relaxed);
+            server.asked().await;
+
+            let mut driver = OwnDriver::new(endpoint, id, tab, Unsent::default());
+            let taken = tokio::spawn(async move { driver.take().await.map(|()| driver) });
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            server.answer.send_replace(true);
+            let driver = timeout(Duration::from_secs(20), taken).await;
+            let driver = driver.expect("the tab").unwrap().unwrap();
+            assert!(driver.driving());
+            // Its answer can be that the person has the tab by now.
+            let sent = timeout(Duration::from_secs(20), sent).await;
+            sent.expect("no other try").unwrap().ok();
+            let title = async {
+                loop {
+                    if let Told::Changed(frame) = worker.told.recv().await.expect("the worker")
+                        && frame.active().unwrap().title == "held"
+                    {
+                        return;
+                    }
+                }
+            };
+            let title = timeout(Duration::from_secs(10), title).await;
+            title.expect("the page");
+            server.is_not_asked_again().await;
+        }
+
         /// The driver of a tab that is left finishes what it is sending, so
         /// the server hears of one Enter once.
         #[tokio::test]
@@ -1334,28 +1424,87 @@ pub(super) mod tests {
             let frame = worker.act(TabCommand::Open(None)).await;
             let tab = frame.active().unwrap().tab.clone();
             let Workspace { id, endpoint } = worker.workspace.clone();
-            let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let url = format!("http://{}/", server.local_addr().unwrap());
+            let mut server = HeldPage::serve();
             let unsent = Unsent::default();
             let mut driver = OwnDriver::new(endpoint, id, tab, unsent.clone());
             driver.take().await.unwrap();
+            let url = server.url.clone();
             let load = DriveInput::Navigate { url: url.clone() };
             unsent.note(&load);
-            let sending = tokio::spawn(async move {
+            let mut sending = std::pin::pin!(async {
                 driver.load(load.clone()).await.unwrap();
                 // Whatever else was queued goes nowhere.
-                driver.load(load).await.unwrap();
+                driver.load(load.clone()).await.unwrap();
             });
-            // The server has the request and does not answer.
-            let asked = timeout(Duration::from_secs(10), server.accept()).await;
-            let _asked = asked.expect("a request").unwrap();
+            // It goes out with the first poll.
+            tokio::select! {
+                biased;
+                () = sending.as_mut() => panic!("no service answers that soon"),
+                () = std::future::ready(()) => {}
+            }
             assert_eq!(unsent.leave(), Some((url, true)), "its driver goes on");
-            timeout(Duration::from_secs(10), sending)
-                .await
-                .expect("no wait for the answer")
-                .unwrap();
-            let again = timeout(Duration::from_millis(300), server.accept()).await;
-            assert!(again.is_err(), "one request");
+            let sent = timeout(Duration::from_secs(20), sending).await;
+            sent.expect("no wait for the answer");
+            server.asked().await;
+            server.is_not_asked_again().await;
+        }
+
+        /// A server that hears of every request for its page, and holds its
+        /// answers back until it is told.
+        struct HeldPage {
+            url: String,
+            requests: UnboundedReceiver<()>,
+            answer: watch::Sender<bool>,
+        }
+
+        impl HeldPage {
+            fn serve() -> Self {
+                let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                let url = format!("http://{}/", server.local_addr().unwrap());
+                let (heard, requests) = mpsc::unbounded_channel();
+                let (answer, answers) = watch::channel(false);
+                std::thread::spawn(move || {
+                    for asked in server.incoming().map_while(Result::ok) {
+                        let (heard, answers) = (heard.clone(), answers.clone());
+                        std::thread::spawn(move || hold(asked, &heard, answers));
+                    }
+                });
+                Self {
+                    url,
+                    requests,
+                    answer,
+                }
+            }
+
+            async fn asked(&mut self) {
+                let asked = timeout(Duration::from_secs(10), self.requests.recv()).await;
+                asked.expect("a request").expect("the server");
+            }
+
+            async fn is_not_asked_again(&mut self) {
+                let asked = timeout(Duration::from_millis(500), self.requests.recv()).await;
+                assert!(asked.is_err(), "one request");
+            }
+        }
+
+        fn hold(
+            mut asked: std::net::TcpStream,
+            heard: &UnboundedSender<()>,
+            answers: watch::Receiver<bool>,
+        ) {
+            let mut head = BufReader::new(&asked).lines().map_while(Result::ok);
+            // Chromium can open a connection without a request.
+            let page = head.next().is_some_and(|line| line.starts_with("GET / "));
+            head.take_while(|line| !line.is_empty()).for_each(drop);
+            if !page {
+                return;
+            }
+            heard.send(()).ok();
+            while !*answers.borrow() && answers.has_changed().is_ok() {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let head = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close";
+            write!(asked, "{head}\r\n\r\n<title>held</title>").ok();
         }
 
         /// A tab that a page opened, whose server then had no page for it. The
