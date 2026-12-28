@@ -5,7 +5,7 @@ use objc2::{
     DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, rc::Retained, sel,
 };
 use objc2_app_kit::{
-    NSButton, NSEventMask, NSEventModifierFlags, NSTextField, NSTextView, NSView,
+    NSButton, NSEventMask, NSEventModifierFlags, NSEventType, NSTextField, NSTextView, NSView,
     NSWindowOrderingMode,
 };
 use objc2_foundation::{NSObjectProtocol, NSPoint, NSRange, NSRect, NSSize, NSString};
@@ -71,6 +71,25 @@ impl Editor {
                 text,
             });
         }
+    }
+
+    fn focus(&self) -> bool {
+        if !self
+            .field
+            .window()
+            .is_some_and(|window| window.makeFirstResponder(Some(&self.field)))
+        {
+            return false;
+        }
+        // Continue typing at the end, in a separate undo group.
+        if let Some(editor) = self.field.currentEditor() {
+            editor.setSelectedRange(NSRange::new(editor.string().length(), 0));
+            if let Some(view) = editor.downcast_ref::<NSTextView>() {
+                view.setAllowsUndo(true);
+                view.breakUndoCoalescing();
+            }
+        }
+        true
     }
 }
 
@@ -187,17 +206,70 @@ impl Composer {
         let shell = cx.weak_entity();
         let window = window.window_handle();
         let app = cx.to_async();
-        let keys = InputMonitor::new(NSEventMask::KeyDown, move |event| {
+        let enter_started_here = Cell::new(false);
+        let keys = InputMonitor::new(NSEventMask::KeyDown | NSEventMask::KeyUp, move |event| {
             if view.isHidden()
                 || view.window().map(|w| w.windowNumber()) != Some(event.windowNumber())
             {
                 return false;
             }
             let editor = view.ivars();
-            let Some(editing) = editor.field.currentEditor() else {
+            let editing = editor.field.currentEditor();
+            if matches!(event.keyCode(), 36 | 76) {
+                if event.r#type() == NSEventType::KeyUp {
+                    enter_started_here.set(false);
+                } else if event.isARepeat() {
+                    if editing.is_some() && !enter_started_here.get() {
+                        return true;
+                    }
+                } else {
+                    enter_started_here.set(editing.is_some());
+                }
+            }
+            if event.r#type() == NSEventType::KeyUp {
+                return false;
+            }
+            let flags = event.modifierFlags();
+            if flags.contains(NSEventModifierFlags::Command | NSEventModifierFlags::Option)
+                && !flags.intersects(NSEventModifierFlags::Shift | NSEventModifierFlags::Control)
+                && event
+                    .charactersIgnoringModifiers()
+                    .is_some_and(|s| s.to_string().eq_ignore_ascii_case("p"))
+            {
+                return window
+                    .update(&mut app.clone(), |_, window, cx| {
+                        shell
+                            .update(cx, |shell, cx| {
+                                let watched = shell.watched_notes().is_some();
+                                if editing.is_some() {
+                                    if !event.isARepeat() {
+                                        if watched {
+                                            focus_chrome(window);
+                                            shell.focus.focus(window, cx);
+                                        } else {
+                                            shell.focus_page(window, cx);
+                                        }
+                                    }
+                                    true
+                                } else if (watched && shell.focus.is_focused(window))
+                                    || shell.page.has_focus(window)
+                                {
+                                    if !event.isARepeat() && editor.focus() {
+                                        shell.page_should_have_focus = false;
+                                        shell.focus_page_on_mount = false;
+                                    }
+                                    true
+                                } else {
+                                    false
+                                }
+                            })
+                            .unwrap_or(false)
+                    })
+                    .unwrap_or(false);
+            }
+            let Some(editing) = editing else {
                 return false;
             };
-            let flags = event.modifierFlags();
             if event.keyCode() == 53 {
                 (editor.send)(NotesAction::Discard(editor.tab.clone()));
                 return true;
@@ -206,24 +278,6 @@ impl Composer {
                 || flags.contains(NSEventModifierFlags::Shift)
             {
                 return false;
-            }
-            if flags.contains(NSEventModifierFlags::Option)
-                && !flags.contains(NSEventModifierFlags::Control)
-                && event
-                    .charactersIgnoringModifiers()
-                    .is_some_and(|s| s.to_string().eq_ignore_ascii_case("p"))
-            {
-                let _ = window.update(&mut app.clone(), |_, window, cx| {
-                    let _ = shell.update(cx, |shell, cx| {
-                        if shell.watched_notes().is_some() {
-                            focus_chrome(window);
-                            shell.focus.focus(window, cx);
-                        } else {
-                            shell.focus_page(window, cx);
-                        }
-                    });
-                });
-                return true;
             }
             if event.keyCode() == 36 {
                 editor.add();
@@ -446,17 +500,7 @@ impl Shell {
             );
         }
         editor.card.setHidden(false);
-        if focus && let Some(native) = chrome.window() {
-            native.makeFirstResponder(Some(&controls.field));
-            // Refocusing a text field selects everything. Continue typing after
-            // the existing text, with a separate undo group for the new pick.
-            if let Some(field) = controls.field.currentEditor() {
-                field.setSelectedRange(NSRange::new(field.string().length(), 0));
-                if let Some(view) = field.downcast_ref::<NSTextView>() {
-                    view.setAllowsUndo(true);
-                    view.breakUndoCoalescing();
-                }
-            }
+        if focus && controls.focus() {
             self.page_should_have_focus = false;
             self.focus_page_on_mount = false;
         }

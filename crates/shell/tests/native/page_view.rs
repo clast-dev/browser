@@ -195,6 +195,16 @@ fn key_event(
     code: u16,
     modifiers: NSEventModifierFlags,
 ) -> Retained<NSEvent> {
+    key_down_event(window, c, code, modifiers, false)
+}
+
+fn key_down_event(
+    window: &NSWindow,
+    c: &str,
+    code: u16,
+    modifiers: NSEventModifierFlags,
+    repeat: bool,
+) -> Retained<NSEvent> {
     let chars = NSString::from_str(c);
     NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
         NSEventType::KeyDown,
@@ -205,7 +215,7 @@ fn key_event(
         None,
         &chars,
         &chars,
-        false,
+        repeat,
         code,
     )
     .unwrap()
@@ -1122,20 +1132,35 @@ async fn native_picker_queues_a_note_and_draws_its_marker(
         key(&native, "v", 9, NSEventModifierFlags::Command);
     }
     let first = picking(cx).unwrap();
+    let pick_shortcut = || {
+        let event = key_event(
+            &native,
+            "p",
+            35,
+            NSEventModifierFlags::Command | NSEventModifierFlags::Option,
+        );
+        NSApplication::sharedApplication(MainThreadMarker::new().unwrap()).sendEvent(&event);
+    };
+    pick_shortcut();
+    wait_for(cx, "Pick Again gives WebKit the keys", |_| {
+        page_has_focus(&page).then_some(())
+    })
+    .await;
+    pick_shortcut();
+    wait_for(cx, "Pick Again gives the editor its keys back", |_| {
+        (editing().as_deref() == Some("Check the counter heading")).then_some(())
+    })
+    .await;
+    assert_eq!(picking(cx).as_ref(), Some(&first), "only focus changed");
+    pick_shortcut();
+    wait_for(cx, "Pick Again gives WebKit the keys again", |_| {
+        page_has_focus(&page).then_some(())
+    })
+    .await;
     javascript(
         &page,
         "document.querySelector('button').focus({ preventScroll: true }); 'ok'",
     )
-    .await;
-    key(
-        &native,
-        "p",
-        35,
-        NSEventModifierFlags::Command | NSEventModifierFlags::Option,
-    );
-    wait_for(cx, "Pick Again gives WebKit the keys", |_| {
-        page_has_focus(&page).then_some(())
-    })
     .await;
     key(&native, "\r", 36, NSEventModifierFlags::Shift);
     wait_for(
@@ -1150,6 +1175,9 @@ async fn native_picker_queues_a_note_and_draws_its_marker(
         },
     )
     .await;
+    let repeat = key_down_event(&native, "\r", 36, NSEventModifierFlags::Shift, true);
+    NSApplication::sharedApplication(MainThreadMarker::new().unwrap()).sendEvent(&repeat);
+    assert_eq!(editing().as_deref(), Some("Check the counter heading"));
     wait_for_next_frame(cx, window).await;
     capture_note_state(cx, &native, "note-group-composing").await;
     key(&native, "z", 6, NSEventModifierFlags::Command);
@@ -4254,6 +4282,10 @@ async fn check_shell_page(
     .await;
     if std::env::var_os("CLAST_TEST_ELEMENT_RECORDING_ONLY").is_some() {
         recording_clip::check(cx, window, &shell, &fixtures, &socket, runtime).await;
+        return;
+    }
+    if std::env::var_os("CLAST_TEST_NOTE_PICKER_ONLY").is_some() {
+        native_picker_queues_a_note_and_draws_its_marker(cx, window, &shell, &fixtures).await;
         return;
     }
     let (token, tab) = cx.update(|cx| {

@@ -1831,11 +1831,11 @@ async fn note_markers_outline_and_number_the_picked_group_in_order() {
         selected.push(r#ref);
     }
     let r#ref = selected.pop().unwrap();
-    let reply = client
+    client
         .notes()
         .set_note_markers_outlined(
             &tab,
-            &["1".into()],
+            &[],
             Some(MarkerOutline::Picked {
                 r#ref,
                 revision,
@@ -1844,7 +1844,6 @@ async fn note_markers_outline_and_number_the_picked_group_in_order() {
         )
         .await
         .unwrap();
-    assert_eq!(reply.missing, ["1"], "a selection number is not a note");
     let Some(HostOp::SetMarkers { markers }) = host.calls().pop() else {
         panic!("expected marker replacement");
     };

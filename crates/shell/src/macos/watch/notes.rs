@@ -234,6 +234,9 @@ impl Pointer {
             ) {
                 return false;
             }
+            if event.isARepeat() && matches!(event.keyCode(), 36 | 76) {
+                return true;
+            }
             let text = event
                 .characters()
                 .map(|s| s.to_string())

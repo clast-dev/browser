@@ -3280,15 +3280,16 @@ selection, as does ⌘Z (Ctrl+Z on Linux and Windows) after undoing the text.
 
 When the page has the keyboard, Up goes to the parent, Down to the first child,
 and Left and Right to the adjacent siblings. Enter picks, and Shift+Enter
-adds or removes the element. Press ⌥⌘P in the editor (Ctrl+Alt+P on Linux and
-Windows) to give the page the keys again. A pick returns them to the editor.
+adds or removes the element. Press ⌥⌘P (Ctrl+Alt+P on Linux and Windows) to
+switch between the editor and the page. A pick returns the keys to the editor.
 
 **Add** saves one draft per selected element with the same text. If it stops
-partway through, the editor keeps the words and the remaining targets. **Add**
-again joins the remaining drafts to the same group. Chromium and hosted
-WebKit draw the numbered outlines. Firefox on Linux supports Shift through
-watched clicks and Shift+Enter through the shared picker. Its split pointer
-press and release still make a plain pick.
+partway through, the editor keeps the remaining targets and locks the text.
+**Add** again joins the remaining drafts to the same group, or starts a new
+group if the first draft was sent or removed. Chromium and hosted WebKit draw
+the numbered outlines. Firefox on Linux supports Shift through watched clicks
+and Shift+Enter through the shared picker. In Chromium and Firefox, separate
+pointer press and release calls make a plain pick.
 
 1. `Client::notes().create_note(tab, ref, revision, text, screenshot)` (feature
    `unstable-notes`) pins a draft on

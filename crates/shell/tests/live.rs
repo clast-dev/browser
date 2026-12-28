@@ -64,8 +64,13 @@ async fn fixtures(slow: Arc<SlowPage>) -> String {
                      <button onclick='this.previousElementSibling.remove()'>Remove target</button>
                      <button onclick=\"document.querySelector('#confirm').style.background = '#207b7b'\">Change color</button>
                      <output>Clicks: 0</output>
+                     <output id='picker-keys'>Picker keys: 0</output>
                      <script>
                        let clicks = 0;
+                       let keys = 0;
+                       addEventListener('keydown', () => {
+                         document.querySelector('#picker-keys').textContent = `Picker keys: ${++keys}`;
+                       });
                        for (const button of document.querySelectorAll('button'))
                          button.addEventListener('click', () => {
                            document.querySelector('output').textContent = `Clicks: ${++clicks}`;
@@ -1258,7 +1263,11 @@ async fn a_note_follows_the_last_click_and_ended_notes_take_no_more() {
     };
 
     act(NotesAction::Annotate(tab.clone()));
-    click(40.0);
+    for key in std::iter::once("Enter").chain(std::iter::repeat_n("ArrowRight", 8)) {
+        commands
+            .send(NotesCommand::Input(DriveInput::Key { key: key.into() }))
+            .unwrap();
+    }
     let picked = |update: &watched_notes::Update| {
         let picker = update.frame.notes().picker(&tab);
         matches!(picker, Some(PickerState::Picked { .. }))
@@ -1273,6 +1282,8 @@ async fn a_note_follows_the_last_click_and_ended_notes_take_no_more() {
     assert_eq!(added.error, None);
     let note = &added.frame.notes().items()[0];
     assert!(note.element.text.contains("Remove target"), "{note:?}");
+    let page = agent.snapshot(&tab).await.unwrap().content.text;
+    assert!(page.contains("Picker keys: 0"), "{page}");
 
     let grants = owner.browser().grants(Some(&grant.workspace)).await;
     let notes = grants.unwrap().remove(0);

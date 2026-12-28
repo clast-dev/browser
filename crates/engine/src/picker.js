@@ -17,8 +17,8 @@
 // `click` handler also takes a press that was under way.
 //
 // The overlay is one fixed-position host with a closed shadow root and no
-// pointer events, added when the pick starts and removed, with every
-// listener, when it ends. It logs nothing and sets no property on the page.
+// pointer events, added when the pick starts and removed when it ends.
+// It logs nothing and sets no property on the page.
 // Only real input counts: events a page script dispatches are ignored. The
 // host element is part of the page's DOM, which an isolated world shares:
 // page code can see and remove it (the pick then cancels at the next event).
@@ -129,18 +129,25 @@
 		if (finished) return;
 		finished = true;
 		for (const type of events) win.removeEventListener(type, handle, true);
-		// The pick can end on keydown. Its keyup must not reach the page either.
+		// The pick can end on keydown. Repeats and releases of its keys
+		// still belong to that pick.
 		if (held.size) {
 			const released = (e) => {
-				if (e.type === 'keyup') {
+				if (e.type === 'keydown' || e.type === 'keyup') {
+					if (e.type === 'keydown' && e.repeat) {
+						if (e.isTrusted && held.has(e.code)) swallow(e);
+						return;
+					}
 					if (!e.isTrusted || !held.delete(e.code)) return;
-					swallow(e);
+					if (e.type === 'keyup') swallow(e);
 					if (held.size) return;
 				}
+				win.removeEventListener('keydown', released, true);
 				win.removeEventListener('keyup', released, true);
 				win.removeEventListener('blur', released);
 				win.removeEventListener('pagehide', released);
 			};
+			win.addEventListener('keydown', released, true);
 			win.addEventListener('keyup', released, true);
 			win.addEventListener('blur', released);
 			win.addEventListener('pagehide', released);
@@ -185,13 +192,21 @@
 		finish(message);
 	};
 
+	const inBody = (el) => {
+		if (!el || !doc.body) return false;
+		for (let root = rootOf(el); root instanceof ShadowRoot; root = rootOf(el)) {
+			el = root.host;
+		}
+		return el !== host && Node.prototype.contains.call(doc.body, el);
+	};
+
 	const keyTarget = () => {
-		if (hovered?.isConnected) return hovered;
+		if (inBody(hovered)) return hovered;
 		let el = doc.activeElement;
 		while (el && shadowOf.call(el)?.activeElement) el = shadowOf.call(el).activeElement;
-		return el && el !== doc.body && el !== doc.documentElement
-			? el
-			: doc.body?.firstElementChild;
+		if (el !== doc.body && inBody(el)) return el;
+		const first = doc.body?.firstElementChild;
+		return inBody(first) ? first : null;
 	};
 
 	const key = (name, extend) => {
@@ -201,11 +216,11 @@
 			return;
 		}
 		const el = keyTarget();
-		if (!el) return;
-		if (name === 'Enter') choose(el, null, extend);
-		else if (arrows[name]) {
+		if (name === 'Enter') choose(el || doc.documentElement, null, extend);
+		else if (el && arrows[name]) {
 			keyboard = true;
-			hovered = arrows[name].call(el) || el;
+			const next = arrows[name].call(el);
+			hovered = inBody(next) ? next : el;
 			Element.prototype.scrollIntoView.call(hovered, {
 				block: 'nearest', inline: 'nearest', behavior: 'instant'
 			});
@@ -251,11 +266,12 @@
 				}
 				return;
 			case 'keydown': {
+				if (e.isComposing || e.keyCode === 229) return;
 				if (e.key !== 'Escape' &&
 					(e.altKey || e.ctrlKey || e.metaKey || (!arrows[e.key] && e.key !== 'Enter'))) return;
 				swallow(e);
 				held.add(e.code);
-				key(e.key, e.shiftKey);
+				if (!e.repeat || e.key !== 'Enter') key(e.key, e.shiftKey);
 				return;
 			}
 			case 'keyup':

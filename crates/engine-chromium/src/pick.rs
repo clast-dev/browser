@@ -23,7 +23,7 @@ use serde_json::{Value, json};
 use tokio::sync::broadcast::{self, error::RecvError};
 
 use crate::cdp::{Cdp, Event};
-use crate::{Tab, Undo, str_field};
+use crate::{ChromiumContext, Tab, Undo, str_field};
 
 /// The isolated world the overlay runs in; the binding exists only there.
 pub const WORLD: &str = "clast-pick";
@@ -72,6 +72,20 @@ fn show_src(id: u64, visible: bool) -> String {
 
 fn forget_src(id: u64) -> String {
     format!("delete {}", key(id))
+}
+
+impl ChromiumContext {
+    /// Sends a key to the picker only, dropping it if the pick ended meanwhile.
+    pub async fn drive_picker_key(
+        &self,
+        tab: &TabId,
+        key: clast_browser_engine::Chord,
+    ) -> Result<()> {
+        if let Some(tab) = self.live_tab(tab).await? {
+            self.pick_takes(&tab, &DriveInput::Key(key)).await?;
+        }
+        Ok(())
+    }
 }
 
 impl crate::Shared {
@@ -1116,8 +1130,13 @@ mod tests {
         .unwrap();
         assert!(button > 0.0);
         // The ref is the button's: its box is the button's, not the input's.
-        let state = context.tab(&tab).await.unwrap();
-        let node = state.refs.lock().await.resolve(&r#ref).unwrap();
+        assert_eq!(picked_node_name(&context, &tab, &r#ref).await, "BUTTON");
+        assert_eq!(eval(&context, &tab, "document.title").await, "t");
+    }
+
+    async fn picked_node_name(context: &ChromiumContext, tab: &TabId, reference: &str) -> String {
+        let state = context.tab(tab).await.unwrap();
+        let node = state.refs.lock().await.resolve(reference).unwrap();
         let described = context
             .cdp
             .call(
@@ -1127,8 +1146,110 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(described.pointer("/node/nodeName"), Some(&json!("BUTTON")));
-        assert_eq!(eval(&context, &tab, "document.title").await, "t");
+        described["node"]["nodeName"].as_str().unwrap().to_owned()
+    }
+
+    async fn picker_key_event(
+        context: &ChromiumContext,
+        tab: &TabId,
+        kind: &str,
+        key: &str,
+        key_code: u16,
+        repeat: bool,
+    ) {
+        input(
+            context,
+            tab,
+            "Input.dispatchKeyEvent",
+            json!({
+                "type": kind, "key": key, "code": key, "windowsVirtualKeyCode": key_code,
+                "autoRepeat": repeat,
+            }),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn picker_key_events_stay_in_body_and_are_swallowed_through_release() {
+        let (_chromium, context, tab) = setup().await;
+        let mut events = context.events().unwrap();
+        eval(
+            &context,
+            &tab,
+            "window.heard = []; for (const type of ['keydown', 'keypress', 'keyup']) \
+             document.addEventListener(type, e => heard.push(e.type + ':' + e.key), true);",
+        )
+        .await;
+        for (sibling, code) in [("ArrowLeft", 37), ("ArrowRight", 39)] {
+            context.pick_start(&tab).await.unwrap();
+            for (key, code) in [("ArrowUp", 38), (sibling, code)] {
+                picker_key_event(&context, &tab, "rawKeyDown", key, code, false).await;
+                picker_key_event(&context, &tab, "keyUp", key, code, false).await;
+            }
+            picker_key_event(&context, &tab, "rawKeyDown", "Enter", 13, false).await;
+            let TabEventKind::Picked { r#ref, .. } = next(&mut events).await else {
+                panic!("Enter did not pick");
+            };
+            picker_key_event(&context, &tab, "rawKeyDown", "Enter", 13, true).await;
+            picker_key_event(&context, &tab, "keyUp", "Enter", 13, false).await;
+            assert_eq!(picked_node_name(&context, &tab, &r#ref).await, "BODY");
+            assert_eq!(eval(&context, &tab, "heard").await, json!([]));
+        }
+        picker_key_event(&context, &tab, "rawKeyDown", "Enter", 13, false).await;
+        picker_key_event(&context, &tab, "keyUp", "Enter", 13, false).await;
+        assert_eq!(
+            eval(&context, &tab, "heard").await,
+            json!(["keydown:Enter", "keyup:Enter"])
+        );
+    }
+
+    #[tokio::test]
+    async fn picker_key_events_allow_ime_and_enter_picks_an_empty_document() {
+        let (_chromium, context, tab) = setup_at("data:text/html,<title>Empty</title>").await;
+        let mut events = context.events().unwrap();
+        eval(
+            &context,
+            &tab,
+            "document.body.appendChild(document.createElement('input')).focus(); \
+             window.heard = []; for (const type of ['keydown', 'keyup']) \
+             document.addEventListener(type, e => heard.push([e.keyCode, e.isComposing]), true);",
+        )
+        .await;
+        context.pick_start(&tab).await.unwrap();
+        input(
+            &context,
+            &tab,
+            "Input.imeSetComposition",
+            json!({ "text": "かな", "selectionStart": 2, "selectionEnd": 2 }),
+        )
+        .await;
+        picker_key_event(&context, &tab, "rawKeyDown", "Enter", 13, false).await;
+        assert_eq!(eval(&context, &tab, "heard[0]").await, json!([13, true]));
+        assert!(context.picking(&tab).await.unwrap());
+        picker_key_event(&context, &tab, "keyUp", "Enter", 13, false).await;
+        eval(
+            &context,
+            &tab,
+            "document.querySelector('input').remove(); heard.length = 0",
+        )
+        .await;
+        picker_key_event(&context, &tab, "rawKeyDown", "Enter", 229, false).await;
+        picker_key_event(&context, &tab, "keyUp", "Enter", 229, false).await;
+        assert_eq!(
+            eval(&context, &tab, "heard").await,
+            json!([[229, false], [229, false]])
+        );
+        assert!(context.picking(&tab).await.unwrap());
+        picker_key_event(&context, &tab, "rawKeyDown", "Enter", 13, false).await;
+        picker_key_event(&context, &tab, "keyUp", "Enter", 13, false).await;
+        let TabEventKind::Picked { r#ref, .. } = next(&mut events).await else {
+            panic!("Enter did not pick");
+        };
+        assert_eq!(picked_node_name(&context, &tab, &r#ref).await, "HTML");
+        assert_eq!(
+            eval(&context, &tab, "heard").await,
+            json!([[229, false], [229, false]])
+        );
     }
 
     #[tokio::test]

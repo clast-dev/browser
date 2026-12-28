@@ -193,8 +193,8 @@ struct Annotator {
     tab: Tab,
     /// The connection may hold the tab.
     driving: bool,
-    /// A click whose pick has not ended yet. A second one is dropped: the
-    /// picker is gone until the pick starts again, so the page would get it.
+    /// A click or Enter whose pick has not ended yet. Later clicks and keys
+    /// are dropped until the picker restarts, so the page never gets them.
     clicked: bool,
     /// An Add waited in vain for the pick of that click.
     waited: bool,
@@ -331,7 +331,11 @@ impl Annotator {
     }
 
     async fn input(&mut self, input: DriveInput) -> Result<()> {
-        if !self.driving {
+        let chooses = chooses_target(&input);
+        if !self.driving
+            || (chooses || matches!(input, DriveInput::Key { .. }))
+                && (self.clicked || !self.session.notes.picking(&self.tab))
+        {
             return Ok(());
         }
         match input {
@@ -349,10 +353,7 @@ impl Annotator {
                     .await
                     .map(drop)
             }
-            input if chooses_target(&input) => {
-                if self.clicked || !self.session.notes.picking(&self.tab) {
-                    return Ok(());
-                }
+            input if chooses => {
                 self.clicked = true;
                 self.waited = false;
                 self.session.notes.clicked(&self.tab);
@@ -370,14 +371,23 @@ impl Annotator {
                 self.moved |= self.session.notes.scrolled(&self.tab);
                 self.drive(input).await
             }
-            DriveInput::Key { .. } if !self.session.notes.picking(&self.tab) => Ok(()),
             input => self.drive(input).await,
         }
     }
 
     async fn drive(&mut self, input: DriveInput) -> Result<()> {
-        let browser = self.session.tabs.requests().browser();
-        browser.drive(&self.workspace, &self.tab, input).await
+        let requests = self.session.tabs.requests();
+        let driven = requests
+            .browser()
+            .drive(&self.workspace, &self.tab, input.clone())
+            .await;
+        if let Some(input) = plain_retry(input, &driven) {
+            return requests
+                .browser()
+                .drive(&self.workspace, &self.tab, input)
+                .await;
+        }
+        driven
     }
 
     /// Hands the tab back once the person neither picks nor writes.
@@ -412,6 +422,19 @@ impl Annotator {
     }
 }
 
+// Older services or hosts refuse the unknown Shift-click field before running it.
+fn plain_retry(mut input: DriveInput, driven: &Result<()>) -> Option<DriveInput> {
+    if let DriveInput::Click { extend, .. } = &mut input
+        && *extend
+        && matches!(driven, Err(error) if error.code() == Some(ErrorCode::BadRequest))
+    {
+        *extend = false;
+        Some(input)
+    } else {
+        None
+    }
+}
+
 fn chooses_target(input: &DriveInput) -> bool {
     matches!(input, DriveInput::Click { .. })
         || matches!(input, DriveInput::Key { key } if matches!(key.as_str(), "Enter" | "Shift+Enter"))
@@ -422,4 +445,33 @@ pub(super) fn pick_key(key: &str) -> bool {
         key.strip_prefix("Shift+").unwrap_or(key),
         "ArrowUp" | "ArrowDown" | "ArrowLeft" | "ArrowRight" | "Enter"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_refused_extended_click_can_be_retried_plainly() {
+        let click = |extend| DriveInput::Click {
+            x: 10.,
+            y: 20.,
+            count: 1,
+            extend,
+        };
+        let refused = |code| {
+            Err(Error::Service(ErrorBody {
+                code,
+                message: "Input refused".into(),
+            }))
+        };
+        let bad_request = refused(ErrorCode::BadRequest);
+        assert_eq!(plain_retry(click(true), &bad_request), Some(click(false)));
+        assert_eq!(plain_retry(click(false), &bad_request), None);
+        assert_eq!(plain_retry(click(true), &Ok(())), None);
+        assert_eq!(
+            plain_retry(click(true), &refused(ErrorCode::OutcomeUnknown)),
+            None
+        );
+    }
 }

@@ -11051,9 +11051,7 @@ async fn set_note_markers<C: Context>(
         elsewhere: Vec::new(),
     };
     for id in ids {
-        if !kept.iter().any(|(note, _)| note == &id) {
-            markers.missing.push(id);
-        } else if elsewhere.contains(&id) {
+        if elsewhere.contains(&id) {
             markers.elsewhere.push(id);
         } else if placement.drawn.contains(&id) {
             markers.drawn.push(id);

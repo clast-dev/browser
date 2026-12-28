@@ -266,6 +266,11 @@ impl Picker {
             126 => "ArrowUp",
             _ => return false,
         };
+        // SAFETY: the live WebKit view implements NSTextInputClient on the main thread.
+        let composing: bool = unsafe { msg_send![view, hasMarkedText] };
+        if composing {
+            return false;
+        }
         keys.insert(code);
         let id = active.id;
         let extend = flags.contains(NSEventModifierFlags::Shift);

@@ -334,7 +334,7 @@ pub(super) struct Annotation {
 
 #[derive(Clone, PartialEq)]
 struct QueuedGroup {
-    first: String,
+    first: Option<String>,
     text: String,
     references: HashSet<String>,
 }
@@ -401,7 +401,7 @@ impl Annotation {
     ) -> Option<(&'a TargetBox, Option<&'a str>, &'a str)> {
         let target = self.selection().first()?;
         Some(match &self.queued {
-            Some(group) => (target, Some(&group.first), &group.text),
+            Some(group) => (target, group.first.as_deref(), &group.text),
             None => (target, None, text),
         })
     }
@@ -410,10 +410,11 @@ impl Annotation {
         self.selections.drain(..self.selections.len() - 1);
         let target = self.selections[0].remove(0);
         let group = self.queued.get_or_insert_with(|| QueuedGroup {
-            first: note,
+            first: None,
             text: text.to_owned(),
             references: HashSet::new(),
         });
+        group.first.get_or_insert(note);
         group.references.insert(target.reference);
     }
 
@@ -430,9 +431,17 @@ impl Annotation {
         error
     }
 
+    fn restarts_group(&mut self, code: Option<ErrorCode>) -> bool {
+        matches!(code, Some(ErrorCode::NoteState | ErrorCode::UnknownNote))
+            && self
+                .queued
+                .as_mut()
+                .is_some_and(|group| group.first.take().is_some())
+    }
+
     async fn queue(&mut self, client: &mut Client, tab: &Tab, text: &str) -> Result<()> {
         while let Some((target, first, words)) = self.next_draft(text) {
-            let note = create_draft(
+            let saved = create_draft(
                 client,
                 tab,
                 first,
@@ -440,9 +449,12 @@ impl Annotation {
                 target.revision,
                 words,
             )
-            .await
-            .map_err(|error| self.add_refused(error))?;
-            self.drafted(note, text);
+            .await;
+            match saved {
+                Ok(note) => self.drafted(note, text),
+                Err(error) if self.restarts_group(error.code()) => {}
+                Err(error) => return Err(self.add_refused(error)),
+            }
         }
         Ok(())
     }
@@ -2574,6 +2586,58 @@ mod tests {
         annotation.drafted("n3".into(), "Match heights");
         assert!(remaining(&annotation).is_empty());
         assert!(next(&annotation).is_none());
+    }
+
+    #[test]
+    fn a_partly_added_selection_forms_a_new_group_if_its_first_draft_is_gone() {
+        for code in [ErrorCode::NoteState, ErrorCode::UnknownNote] {
+            let mut annotation = Annotation::default();
+            for reference in ["e1", "e2", "e3"] {
+                annotation.picked(
+                    TargetBox {
+                        reference: reference.into(),
+                        revision: 1,
+                        bounds: Bounds {
+                            x: 10.,
+                            y: 10.,
+                            width: 40.,
+                            height: 20.,
+                        },
+                        scrolls: 0,
+                    },
+                    true,
+                );
+            }
+            annotation.drafted("n1".into(), "Match heights");
+            let next = |annotation: &Annotation| {
+                let (target, first, words) = annotation.next_draft("Changed words").unwrap();
+                (
+                    target.reference.clone(),
+                    first.map(str::to_owned),
+                    words.to_owned(),
+                )
+            };
+            assert!(!annotation.restarts_group(Some(ErrorCode::StaleRef)));
+            assert_eq!(
+                next(&annotation),
+                ("e2".into(), Some("n1".into()), "Match heights".into())
+            );
+            assert!(annotation.restarts_group(Some(code)));
+            assert!(
+                !annotation.restarts_group(Some(code)),
+                "retry without a group once"
+            );
+            assert_eq!(
+                next(&annotation),
+                ("e2".into(), None, "Match heights".into())
+            );
+            assert!(annotation.partly_added(), "the saved text stays locked");
+            annotation.drafted("n2".into(), "Changed words");
+            assert_eq!(
+                next(&annotation),
+                ("e3".into(), Some("n2".into()), "Match heights".into())
+            );
+        }
     }
 
     /// #352: a watched page does not say where a scroll moved its elements.

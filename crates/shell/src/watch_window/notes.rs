@@ -87,6 +87,8 @@ pub(super) struct Notes {
     /// The reply in the panel gets the keys once the pick is over.
     back_to_reply: bool,
     editor: Option<Editor>,
+    /// The press of Enter that picked an element, until its release.
+    pub(super) picker_enter_held: bool,
     /// The words of an Add the worker has not answered yet.
     adding: Option<SharedString>,
     /// Words of notes that were not added, until the person dismisses them.
@@ -159,6 +161,7 @@ impl Notes {
             arming: false,
             back_to_reply: false,
             editor: None,
+            picker_enter_held: false,
             adding: None,
             lost: Vec::new(),
             error: None,
@@ -271,6 +274,40 @@ impl WatchWindow {
             Some(viewer) => viewer.origin = field,
             None => field.focus(window, cx),
         }
+    }
+
+    pub(super) fn switch_note_keys(
+        &mut self,
+        event: &gpui::KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let key = &event.keystroke;
+        let modifiers = key.modifiers;
+        if key.key != "p"
+            || !modifiers.control
+            || !modifiers.alt
+            || modifiers.shift
+            || modifiers.platform
+            || event.prefer_character_input
+        {
+            return false;
+        }
+        let Some(editor) = &self.notes.editor else {
+            return false;
+        };
+        let editing = self.notes.focus[1].contains_focused(window, cx);
+        if !editing && !self.focus.is_focused(window) {
+            return false;
+        }
+        if !event.is_held {
+            if editing {
+                self.focus.focus(window, cx);
+            } else {
+                self.focus_field(editor.input.focus_handle(cx), window, cx);
+            }
+        }
+        true
     }
 
     /// The pick is over: the reply it was for gets the keys back, unless a
@@ -883,7 +920,9 @@ impl WatchWindow {
                 view.cancel_pick(window, cx);
             }))
             .capture_action(cx.listener(|view, enter: &Enter, window, cx| {
-                if enter.secondary {
+                if view.notes.picker_enter_held {
+                    cx.stop_propagation();
+                } else if enter.secondary {
                     cx.stop_propagation();
                     view.add_note(window, cx);
                 }
@@ -896,19 +935,6 @@ impl WatchWindow {
                 }) {
                     cx.stop_propagation();
                     view.undo_move(window, cx);
-                }
-            }))
-            .capture_key_down(cx.listener(|view, event: &gpui::KeyDownEvent, window, cx| {
-                let key = &event.keystroke;
-                let modifiers = key.modifiers;
-                if key.key == "p"
-                    && modifiers.control
-                    && modifiers.alt
-                    && !modifiers.shift
-                    && !modifiers.platform
-                {
-                    view.focus.focus(window, cx);
-                    cx.stop_propagation();
                 }
             }))
             .on_key_down(cx.listener(|view, event: &gpui::KeyDownEvent, window, cx| {
@@ -1285,6 +1311,51 @@ mod tests {
             sent.act(),
             Some(NotesAction::Queue { text, .. }) if text == "One"
         ));
+    }
+
+    #[gpui::test]
+    fn picker_shortcut_returns_the_keys_and_a_held_enter_stays_with_its_pick(
+        cx: &mut TestAppContext,
+    ) {
+        let (view, mut sent, cx) = noted(960., 650., 100, cx);
+        let mut frame = blank();
+        pick(&mut frame, 100.);
+        update(&view, &frame, None, Done::Annotate, cx);
+        cx.simulate_input("One");
+        let editor_has_keys = |cx: &mut VisualTestContext| {
+            view.update_in(cx, |view, window, cx| {
+                view.notes.focus[1].contains_focused(window, cx)
+            })
+        };
+        cx.simulate_keystrokes("ctrl-alt-p");
+        assert!(!editor_has_keys(cx));
+        cx.simulate_keystrokes("ctrl-alt-p");
+        assert!(editor_has_keys(cx));
+
+        cx.simulate_keystrokes("ctrl-alt-p");
+        let enter = |is_held| gpui::KeyDownEvent {
+            keystroke: gpui::Keystroke::parse("shift-enter").unwrap(),
+            is_held,
+            prefer_character_input: false,
+        };
+        cx.simulate_event(enter(false));
+        assert!(matches!(
+            sent.notes.try_recv(),
+            Ok(Command::Input(DriveInput::Key { key })) if key == "Shift+Enter"
+        ));
+        cx.simulate_event(enter(true));
+        assert!(sent.notes.try_recv().is_err());
+        pick(&mut frame, 400.);
+        update(&view, &frame, None, Done::Other, cx);
+        assert!(editor_has_keys(cx));
+        cx.simulate_event(enter(true));
+        assert_eq!(words(&view, cx), "One");
+
+        cx.simulate_event(gpui::KeyUpEvent {
+            keystroke: enter(false).keystroke,
+        });
+        cx.simulate_keystrokes("shift-enter");
+        assert_eq!(words(&view, cx), "One\n");
     }
 
     #[gpui::test]

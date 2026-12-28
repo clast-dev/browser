@@ -652,7 +652,10 @@ async fn a_note_stays_private_until_the_person_hands_it_over() {
 
     // The agent waits while the person picks, and the page gets nothing.
     let first = notes.pick().await;
-    for key in ["ArrowRight", "Shift+Enter"] {
+    for key in ["ArrowRight", "Shift+Enter"]
+        .into_iter()
+        .chain(std::iter::repeat_n("ArrowRight", 8))
+    {
         let input = clast_browser_sdk::DriveInput::Key { key: key.into() };
         notes
             .commands
