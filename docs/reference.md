@@ -323,7 +323,7 @@ for session in server.list_sessions().await? {
   service that shares no protocol with this SDK. The SDK never starts, stops
   or replaces a service there. The bridge does what every command there does.
 
-The Mac app keeps the servers you add in `<state-dir>/shell-servers.json`. It
+The app keeps the servers you add in `<state-dir>/shell-servers.json`. It
 asks each for its sessions every 5 seconds, and one that fails less often, up
 to once a minute. It has one connection per server for all windows, and one
 more while you control a tab. It never hosts a workspace or your profile there.

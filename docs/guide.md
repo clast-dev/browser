@@ -64,11 +64,13 @@ to ask for your help on its tab. See [Watching a tab](reference.md#watching-a-ta
 ## Help an agent on a server
 
 An agent on a machine without a screen can need you too. In the Mac app,
-choose **+** beside **Browser sessions** and type what you would give to
-`ssh`: `devbox`, or `me@devbox`. While your Mac is connected to Tailscale, the
-form also lists the devices of that network. Its sessions then show under its
-name, below the ones of this Mac. Watch a tab, take control and hand it back
-as you do here.
+choose **+** beside **Browser sessions**. On Linux and Windows, choose **Add
+server** above the list of sessions, a **+** in a narrow window, or press
+Ctrl+N. Then type what you would give to `ssh`: `devbox`, or `me@devbox`. While
+your computer is connected to Tailscale, the form also lists the devices of
+that network, and ↓ and ↑ put them into the field. The server's sessions then
+show under its name, below the ones of this computer. Watch a tab, take control
+and hand it back as you do here.
 
 - The server needs `clast-browser`, and `ssh` has to reach it without asking
   for anything. The app uses your SSH configuration, and stores no password
@@ -76,8 +78,11 @@ as you do here.
 - The page stays on the server. Notes, recordings, downloads and your saved
   logins do not work in it.
 - A server that does not answer says why. If `clast-browser` is not on the
-  server's `PATH`, choose **Name its path…**.
+  server's `PATH`, or the one there is too old, choose **Name its path…**.
 - **−** takes the server off the list. Its sessions go on.
+- On Linux and Windows, Tab and the arrows go through the servers and their
+  sessions too. On a server, Enter folds its sessions, Delete takes it off the
+  list, R tries again and P names its path.
 
 [From another machine](reference.md#from-another-machine) has the details.
 
