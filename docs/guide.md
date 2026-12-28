@@ -109,7 +109,7 @@ a row of icons, and the robot opens the agents' sessions.
 
 | What you want to do | Where to start |
 | --- | --- |
-| Go somewhere | Type an address or a search, or pick a suggestion with the arrows and Enter or with the pointer. The start page lists the dev servers on this computer. |
+| Go somewhere | Type an address or a search, or pick a suggestion with the arrows and Enter or with the pointer. Once you have opened a tab, the start page lists the dev servers on this computer. |
 | Search a site directly | Add a search engine and a keyword in **Settings → Search**, then type the keyword and the query. |
 | Save a download or choose a file | A card at the top right of the page asks. **Save** puts the file in your Downloads folder, under a new name if the name is taken, and **Save As…** lets you choose where it goes. A page that asks for a file opens the system's dialog in the tab you see. For another tab, choose **Choose File…** on the card. |
 | Use the keyboard | Ctrl+T and Ctrl+W open and close a tab, Ctrl+Tab and Ctrl+Shift+Tab switch. Ctrl+L goes to the address, Alt+Left and Alt+Right through the history, and F5 or Ctrl+R reloads. |
