@@ -935,6 +935,11 @@ async fn act(session: &mut Session, command: &TabCommand) -> Result<(), ActionEr
     }
 }
 
+/// The size of a page shown in `area`.
+pub(super) fn page_sides(area: [f64; 2]) -> [f64; 2] {
+    area.map(|side| side.clamp(*SIDES.start(), *SIDES.end()).round())
+}
+
 /// Drives one of these tabs. Its page gets the size of the page area, where an
 /// agent's tab keeps the size its agent works in.
 pub(super) struct OwnDriver {
@@ -960,9 +965,9 @@ impl OwnDriver {
         }
     }
 
-    async fn resize(&self, [width, height]: [f64; 2]) -> Result<(), Error> {
-        let side = |side: f64| side.clamp(*SIDES.start(), *SIDES.end()).round() as u32;
-        let viewport = Viewport::new(side(width), side(height), 1.0);
+    async fn resize(&self, area: [f64; 2]) -> Result<(), Error> {
+        let [width, height] = page_sides(area).map(|side| side as u32);
+        let viewport = Viewport::new(width, height, 1.0);
         let token = self.person.person_token().await?;
         let mut client = Client::connect(&self.person.socket, &token).await?;
         client.set_viewport(&self.tab, Some(viewport)).await
@@ -1065,6 +1070,7 @@ impl Drive for OwnDriver {
     }
 
     async fn watched(&mut self, poll: bool) -> Result<Option<WatchedDialogState>, DriveError> {
+        let before = self.reach();
         let watched = self.drive.watched(poll).await?;
         // A dialog ends a press: no release follows it.
         if self.reach() == Reach::Blocked {
@@ -1072,7 +1078,9 @@ impl Drive for OwnDriver {
             // Nor does the tab go anywhere.
             self.unsent.forget();
         }
-        if poll {
+        // The window hears of a page that opened first: it takes no keys for
+        // it until then, and the size can take long.
+        if poll && self.reach() == before {
             self.settle_size().await;
         }
         Ok(watched)
@@ -1257,6 +1265,7 @@ pub(super) mod tests {
     mod live {
         use std::future::Future;
         use std::io::{BufRead as _, BufReader};
+        use std::sync::mpsc::{Receiver, channel};
 
         use clast_browser_kit::tab_control::sdk::Watched;
         use clast_browser_sdk::{AppAnswer, AppRequestEnd, Result as SdkResult, SecretValue};
@@ -1707,22 +1716,15 @@ pub(super) mod tests {
             write!(asked, "{head}\r\n\r\n<title>held</title>").ok();
         }
 
-        /// A tab that a page opened, whose server then had no page for it. The
-        /// browser never answers the first picture of it that the window asks
-        /// for.
-        #[tokio::test]
-        async fn a_tab_that_never_showed_a_page_closes_at_once() {
-            let (_daemon, endpoint) = daemon::start().await;
-            let mut worker = Worker::start(&endpoint).await;
+        /// The tab that the link of a page opens, for which the server has what
+        /// `path` says.
+        async fn follow_link(worker: &mut Worker, path: &str, late: Receiver<()>) -> Tab {
             let frame = worker.act(TabCommand::Open(None)).await;
             let opener = frame.active().unwrap().tab.clone();
             let Workspace { id, endpoint } = worker.workspace.clone();
-            let driver = |tab: &Tab| {
-                OwnDriver::new(endpoint.clone(), id.clone(), tab.clone(), Unsent::default())
-            };
-            let mut opening = driver(&opener);
+            let mut opening = OwnDriver::new(endpoint, id, opener.clone(), Unsent::default());
             opening.take().await.unwrap();
-            let url = serve_link();
+            let url = format!("{}?{path}", serve_link(late));
             opening.load(DriveInput::Navigate { url }).await.unwrap();
             let tab = timeout(Duration::from_secs(10), async {
                 loop {
@@ -1744,13 +1746,91 @@ pub(super) mod tests {
                     }
                 }
             });
-            let tab = tab.await.expect("the link's tab");
-            drop(opening);
+            tab.await.expect("the link's tab")
+        }
+
+        /// A page that comes after the window gave up on its size, and after
+        /// the time a watch tries for its first picture (#1084).
+        #[tokio::test]
+        async fn a_slow_page_in_a_new_tab_shows_and_then_gets_its_size() {
+            let (_daemon, endpoint) = daemon::start().await;
+            let mut worker = Worker::start(&endpoint).await;
+            let (send_page, late) = channel();
+            let tab = follow_link(&mut worker, "/late", late).await;
+            let Workspace { id, endpoint } = worker.workspace.clone();
+            let mut watched = Watched::new(endpoint.clone(), id.clone(), tab.clone());
+            let shown = tokio::spawn(async move {
+                let first = watched.shot().await;
+                (watched, first)
+            });
+            let started = Instant::now();
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let mut driver = OwnDriver::new(endpoint, id, tab, Unsent::default());
+            driver.lay_out([700., 560.], 1.).await;
+            driver.take().await.unwrap();
+            tokio::time::sleep_until(started + Duration::from_secs(6)).await;
+            assert!(!shown.is_finished(), "the page is not there yet");
+            send_page.send(()).unwrap();
+            let first = timeout(Duration::from_secs(20), shown).await;
+            let (mut watched, first) = first.expect("a picture").unwrap();
+            let first = first.unwrap();
+            assert!(first.url.unwrap().ends_with("/late"));
+            // As the window does then.
+            driver.lay_out([700., 560.], 1.).await;
+            let sized = timeout(Duration::from_secs(10), async {
+                while watched.shot().await.unwrap().css_size != Some([700., 560.]) {}
+            });
+            sized.await.expect("the page in the size of its area");
+        }
+
+        /// The window takes no keys for a page before it hears that it is open.
+        #[tokio::test]
+        async fn a_page_that_opens_is_announced_before_it_gets_its_size() {
+            let (_daemon, endpoint) = daemon::start().await;
+            let mut worker = Worker::start(&endpoint).await;
+            let frame = worker.act(TabCommand::Open(None)).await;
+            let tab = frame.active().unwrap().tab.clone();
+            let Workspace { id, endpoint } = worker.workspace.clone();
+            let mut driver = OwnDriver::new(endpoint, id, tab, Unsent::default());
+            driver.take().await.unwrap();
+            let (send_page, late) = channel();
+            let url = format!("{}late", serve_link(late));
+            driver.load(DriveInput::Navigate { url }).await.unwrap();
+            let mut until = async |reach| {
+                let polls = async {
+                    while driver.reach() != reach {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        driver.watched(true).await.unwrap();
+                    }
+                };
+                timeout(Duration::from_secs(10), polls).await.expect("it");
+                if reach == Reach::Opening {
+                    driver.lay_out([900., 500.], 1.).await;
+                }
+                driver.owed
+            };
+            assert_eq!(until(Reach::Opening).await, Some([900., 500.]));
+            send_page.send(()).unwrap();
+            assert_eq!(until(Reach::Open).await, Some([900., 500.]));
+            driver.watched(true).await.unwrap();
+            assert_eq!(driver.owed, None, "the next poll settles it");
+        }
+
+        /// A tab that a page opened, whose server then had no page for it. The
+        /// browser never answers the first picture of it that the window asks
+        /// for.
+        #[tokio::test]
+        async fn a_tab_that_never_showed_a_page_closes_at_once() {
+            let (_daemon, endpoint) = daemon::start().await;
+            let mut worker = Worker::start(&endpoint).await;
+            let tab = follow_link(&mut worker, "/none", channel().1).await;
+            let Workspace { id, endpoint } = worker.workspace.clone();
+            let mut driver =
+                OwnDriver::new(endpoint.clone(), id.clone(), tab.clone(), Unsent::default());
 
             let mut watched = Watched::new(endpoint.clone(), id.clone(), tab.clone());
             let shown = tokio::spawn(async move { watched.shot().await.map(drop) });
             tokio::time::sleep(Duration::from_millis(500)).await;
-            let mut driver = driver(&tab);
             let (took, taken) = tokio::sync::oneshot::channel();
             let used = tokio::spawn(async move {
                 driver.lay_out([700., 560.], 1.).await;
@@ -1776,9 +1856,10 @@ pub(super) mod tests {
             assert!(asked.elapsed() < Duration::from_secs(1));
         }
 
-        /// The address of a page that is one link to a new tab, for which the
-        /// server has no page.
-        fn serve_link() -> String {
+        /// The address of a page that is one link to a new tab, for the path in
+        /// its query. The server has no page at `/none`, and sends the one at
+        /// `/late` once `late` says so.
+        fn serve_link(late: Receiver<()>) -> String {
             let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let url = format!("http://{}/", server.local_addr().unwrap());
             std::thread::spawn(move || {
@@ -1787,6 +1868,9 @@ pub(super) mod tests {
                     let mut head = BufReader::new(&asked).lines().map_while(Result::ok);
                     let first = head.next().unwrap_or_default();
                     head.take_while(|line| !line.is_empty()).for_each(drop);
+                    if first.contains(" /late ") {
+                        late.recv().ok();
+                    }
                     if first.contains(" /none ") {
                         write!(
                             asked,
@@ -1796,7 +1880,9 @@ pub(super) mod tests {
                         continue;
                     }
                     let head = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close";
-                    let page = "<a href=/none target=_blank style=position:fixed;inset:0>go</a>";
+                    let path = first.split(['?', ' ']).nth(2).unwrap_or_default();
+                    let page =
+                        format!("<a href={path} target=_blank style=position:fixed;inset:0>go</a>");
                     write!(asked, "{head}\r\n\r\n{page}").ok();
                 }
             });

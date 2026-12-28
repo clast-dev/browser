@@ -608,6 +608,39 @@ async fn a_watch_waits_for_the_first_picture_until_its_client_leaves() {
     assert_eq!(frame(&mut watch).await.url.as_deref(), Some(url));
 }
 
+/// #1084: the engine waits for a page that takes long to come, and has no
+/// picture of it at first.
+#[tokio::test]
+async fn each_page_has_its_own_time_to_give_a_watch_its_first_picture() {
+    let env = start().await;
+    let nothing = Some("http://fixture.test/nopicture");
+    let slow = env.agent().await.open_tab(nothing).await.unwrap();
+    let broken = env.agent().await.open_tab(nothing).await.unwrap();
+    let started = tokio::time::Instant::now();
+    let (mut watch, ended, ()) = tokio::join!(
+        env.watch(&slow),
+        async {
+            let watch = Watch::open(env.owner().await, &env.session, &broken).await;
+            (watch.err().expect("no picture"), started.elapsed())
+        },
+        async {
+            for (at, url) in [
+                (3, "http://fixture.test/nopicture2"),
+                (7, "http://fixture.test/b"),
+            ] {
+                tokio::time::sleep_until(started + Duration::from_secs(at)).await;
+                env.agent().await.navigate(&slow, url).await.unwrap();
+            }
+        }
+    );
+    let url = frame(&mut watch).await.url;
+    assert_eq!(url.as_deref(), Some("http://fixture.test/b"));
+    let (error, after) = ended;
+    assert_eq!(error.code(), Some(ErrorCode::Engine));
+    assert!(error.to_string().contains("no picture yet"), "{error}");
+    assert!(after < Duration::from_secs(7), "{after:?}");
+}
+
 #[tokio::test]
 async fn bad_input_and_agents_are_refused_before_any_takeover() {
     let env = start().await;
