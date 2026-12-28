@@ -409,8 +409,8 @@ try {
   [Desk]::Press(0x0D)
   Await 'the page with a file field shows' { $app.Refresh(); $app.MainWindowTitle -match '^Pick a file' } | Out-Null
   Start-Sleep 1
-  [Desk]::Press(0x09); [Desk]::Press(0x20)
-  # Its window is there seconds before it shows and takes keys.
+  [Desk]::Press(0x09); [Desk]::Press(0x0D)
+  # In front, since only then it takes keys.
   Await 'the file dialog opens' {
     $dialog = [Desk]::FindWindow('#32770', [NullString]::Value)
     $dialog -ne [IntPtr]::Zero -and [Desk]::GetForegroundWindow() -eq $dialog
