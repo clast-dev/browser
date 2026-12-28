@@ -182,6 +182,8 @@ struct FakeTab {
     poll_takes: Duration,
     connected: bool,
     calls: Vec<Call>,
+    /// The keys and buttons told with its input.
+    presses: Vec<Press>,
     answers: VecDeque<Result<Sent, DriveError>>,
     selection: String,
     /// How many times the tab refuses its layout.
@@ -303,6 +305,11 @@ impl Drive for FakeTab {
         self.connected = true;
         self.calls.push(Call::Send(input));
         self.answers.pop_front().unwrap_or(Ok(Sent::Done))
+    }
+
+    async fn send_press(&mut self, input: DriveInput, press: Press) -> Result<Sent, DriveError> {
+        self.presses.push(press);
+        self.send(input).await
     }
 
     async fn load(&mut self, input: DriveInput) -> Result<(), DriveError> {
@@ -1063,6 +1070,10 @@ async fn a_load_holds_input_back_and_a_stop_lets_it_through() {
     let open = DriveInput::Navigate {
         url: "https://example.com/".into(),
     };
+    let shift = Press {
+        shift: true,
+        ..Press::default()
+    };
     let commands = [
         Command::TakeControl,
         input(down()),
@@ -1071,7 +1082,7 @@ async fn a_load_holds_input_back_and_a_stop_lets_it_through() {
             input: open.clone(),
         },
         // The release of the press from before the load, and a key.
-        input(up()),
+        Command::Press(up(), shift),
         input(key("a")),
     ];
     let mut control = Control::default();
@@ -1098,6 +1109,7 @@ async fn a_load_holds_input_back_and_a_stop_lets_it_through() {
             &Call::Send(key("b")),
         ]
     );
+    assert_eq!(tab.presses, [shift], "with the keys held then");
 }
 
 #[tokio::test]
@@ -1182,27 +1194,47 @@ async fn a_right_click_the_service_does_not_know_is_not_sent_on() {
 
 #[tokio::test]
 async fn a_driver_without_the_keys_presses_plainly_and_never_the_wrong_button() {
-    let mut tab = FakeTab::default();
-    let click = DriveInput::Click {
-        x: 1.0,
-        y: 1.0,
-        count: 1,
-        extend: false,
-    };
-    let press = |middle| {
+    /// It has only what each driver must have.
+    struct Plain(Vec<DriveInput>);
+
+    impl Drive for Plain {
+        fn driving(&self) -> bool {
+            true
+        }
+
+        async fn send(&mut self, input: DriveInput) -> Result<Sent, DriveError> {
+            self.0.push(input);
+            Ok(Sent::Done)
+        }
+
+        async fn copy(&mut self, _: bool) -> Result<String, DriveError> {
+            Ok(String::new())
+        }
+
+        async fn paste(&mut self, _: String) -> Result<(), DriveError> {
+            Ok(())
+        }
+
+        async fn cancel_composition(&mut self) {}
+
+        async fn hand_back(&mut self) -> Result<(), DriveError> {
+            Ok(())
+        }
+
+        fn hang_up(&mut self) {}
+    }
+
+    let mut plain = Plain(Vec::new());
+    for middle in [false, true] {
         let press = Press {
             middle,
             platform: true,
             shift: false,
         };
-        Command::Press(click.clone(), press)
-    };
-    drive_state(&mut tab, [press(false), press(true)]).await;
-    let sent = tab
-        .calls
-        .iter()
-        .filter(|call| matches!(call, Call::Send(_)));
-    assert_eq!(sent.collect::<Vec<_>>(), [&Call::Send(click.clone())]);
+        let sent = plain.send_press(down(), press).await.ok();
+        assert_eq!(matches!(sent, Some(Sent::Unsupported)), middle);
+    }
+    assert_eq!(plain.0, [down()]);
 }
 
 #[tokio::test]

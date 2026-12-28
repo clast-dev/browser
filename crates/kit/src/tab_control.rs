@@ -490,7 +490,7 @@ struct Control {
     /// A release that came while the tab waited for another page. Sent
     /// then, it would wait behind the load, and so would a stop and a
     /// hand back.
-    owed_release: Option<DriveInput>,
+    owed_release: Option<Command>,
     dismissed: u64,
 }
 
@@ -533,7 +533,7 @@ impl Control {
             if driver.reach() != Reach::Opening
                 && let Some(release) = self.owed_release.take()
             {
-                batch.push(Some(Command::Input(release)));
+                batch.push(Some(release));
             }
             match first {
                 Some(first) => batch.extend(coalesce(first, commands).into_iter().map(Some)),
@@ -728,7 +728,10 @@ impl Control {
     ) -> Option<Answered> {
         let first = !driver.driving();
         if !first && driver.reach() == Reach::Opening && matches!(input, DriveInput::Up { .. }) {
-            self.owed_release = Some(input);
+            self.owed_release = Some(match press.is_plain() {
+                true => Command::Input(input),
+                false => Command::Press(input, press),
+            });
             return None;
         }
         // A hover of a tab nobody drives, or input to a page that takes

@@ -736,6 +736,7 @@ impl Chromium {
             attached: std::sync::Mutex::default(),
             own_pages: std::sync::Mutex::default(),
             settling: Default::default(),
+            linking: Arc::default(),
             traced: std::sync::Mutex::default(),
             certificates: Arc::default(),
             #[cfg(test)]
@@ -805,6 +806,9 @@ mod shared {
         pub(crate) settling: std::sync::OnceLock<
             tokio::sync::mpsc::UnboundedSender<tokio::sync::oneshot::Sender<()>>,
         >,
+        /// Held from the end of a click that may open a tab without an opener
+        /// until that is settled ([`Shared::press_turn`]).
+        pub(crate) linking: Arc<Mutex<()>>,
         /// What each tab there was since a trace started held, by the traced
         /// tab's id. Never locked across an await.
         pub(crate) traced: std::sync::Mutex<HashMap<String, Vec<evidence::Held>>>,
@@ -2885,9 +2889,61 @@ impl Shared {
         Ok(())
     }
 
+    /// Waits until the tab of the last click with keys held or the middle
+    /// button is one, before input that begins another click: Chromium tells
+    /// of the link only after it answered the input, and names no opener for
+    /// the page. For input that ends such a click, the turn to hold for
+    /// [`Shared::settle_link`].
+    async fn press_turn(&self, method: &str, params: &Value) -> Option<OwnedMutexGuard<()>> {
+        let press = cdp::Press::of(method, params);
+        if press == cdp::Press::Neither || self.settling.get().is_none() {
+            return None;
+        }
+        let turn = self.linking.clone().lock_owned();
+        let turn = tokio::time::timeout(LINK_SETTLES_WITHIN, turn).await.ok()?;
+        (press == cdp::Press::Opens).then_some(turn)
+    }
+
+    /// Ends `turn` once each page that the click opened is a tab or gone.
+    fn settle_link(&self, session: &str, turn: Option<OwnedMutexGuard<()>>) {
+        let (Some(turn), Some(settling)) = (turn, self.settling.get().cloned()) else {
+            return;
+        };
+        let (cdp, session) = (self.cdp.clone(), session.to_owned());
+        tokio::spawn(async move {
+            let settled = async {
+                // What a page told before its answer comes before that.
+                let sessions = cdp.page_sessions(&session);
+                let answers = sessions.iter().map(|session| {
+                    let nothing = json!({ "expression": "0" });
+                    cdp.call(Some(session), "Runtime.evaluate", nothing)
+                });
+                join_all(answers).await;
+                let (asks, settled) = tokio::sync::oneshot::channel();
+                let _ = settling.send(asks);
+                let _ = settled.await;
+            };
+            let _ = tokio::time::timeout(LINK_SETTLES_WITHIN, settled).await;
+            drop(turn);
+        });
+    }
+
+    /// [`cdp::Cdp::call`] on the tab's page for any input ([`Shared::press_turn`]).
+    async fn call_input(
+        &self,
+        tab: &Tab,
+        method: &str,
+        params: Value,
+    ) -> std::result::Result<Value, CdpError> {
+        let turn = self.press_turn(method, &params).await;
+        let reply = self.cdp.call(Some(&tab.session), method, params).await;
+        self.settle_link(&tab.session, turn);
+        reply
+    }
+
     /// A call on the tab's page, [`Shared::unless_dialog`].
     async fn call(&self, tab: &Tab, method: &str, params: Value) -> Result<Value> {
-        let sent = self.cdp.call(Some(&tab.session), method, params);
+        let sent = self.call_input(tab, method, params);
         self.unless_dialog(tab, async { sent.await.map_err(engine) })
             .await
     }
@@ -3688,7 +3744,9 @@ impl Shared {
                     unpressed.insert(code);
                     continue;
                 }
-                let sent = cdp.call(Some(&session), "Input.dispatchKeyEvent", event);
+                let method = "Input.dispatchKeyEvent";
+                let turn = this.press_turn(method, &event).await;
+                let sent = cdp.call(Some(&session), method, event);
                 tokio::pin!(sent);
                 // An event that opens a dialog is answered when it closes.
                 // The tab is free for reads and the answer meanwhile. The
@@ -3712,6 +3770,7 @@ impl Shared {
                         continue;
                     }
                 };
+                this.settle_link(&session, turn);
                 if let Err(e) = reply {
                     failed.get_or_insert(engine(e));
                 }
@@ -4635,8 +4694,7 @@ impl Shared {
         // over), so the target must be gone too. Returns whether it is.
         let input = |kind| async move {
             let Err(e) = self
-                .cdp
-                .call(Some(&tab.session), "Input.dispatchMouseEvent", mouse(kind))
+                .call_input(tab, "Input.dispatchMouseEvent", mouse(kind))
                 .await
             else {
                 return Ok(false);
@@ -5000,6 +5058,14 @@ const POPUP_SETUP_WAIT: Duration = Duration::from_millis(250);
 /// The pause before [`ChromiumContext::adopt_popups`] scans again.
 const POPUP_RESCAN_AFTER: Duration = Duration::from_millis(100);
 
+/// The same while a link waits for its page, which comes at once if at all.
+const LINK_RESCAN_AFTER: Duration = Duration::from_millis(20);
+
+/// How long the next click may wait for the tab of the last one
+/// ([`Shared::press_turn`]): a link that is not allowed to open one, say in a
+/// sandboxed frame, gets no page.
+const LINK_SETTLES_WITHIN: Duration = Duration::from_secs(1);
+
 /// How long adoption remembers a tab that was live, so a popup whose
 /// opener closed right after opening it still names that opener.
 const OPENER_KNOWN_FOR: Duration = Duration::from_secs(10);
@@ -5212,10 +5278,7 @@ impl Opens {
             self.unwanted.extend(paused.map(|(session, _)| session));
             return false;
         }
-        if self.lone.is_empty() {
-            return !self.lone_paused.is_empty();
-        }
-        if own.making > 0 {
+        if self.lone.is_empty() || own.making > 0 {
             return true;
         }
         // Links of two tabs at once: nothing says which page is whose.
@@ -5244,7 +5307,7 @@ impl Opens {
             }
             self.created.push((n, target, opener, at, decided));
         }
-        !self.lone_paused.is_empty()
+        !self.links.is_empty() || !self.lone_paused.is_empty()
     }
 
     /// Notes tab `id` live on `target` with `session`, and what its password
@@ -5571,7 +5634,10 @@ impl ChromiumContext {
                 // have come meanwhile, or failed to close, by another soon.
                 let scanned = loop {
                     match live.adopt_new_popups(&mut discovery, &mut opens).await {
-                        Ok(true) => tokio::time::sleep(POPUP_RESCAN_AFTER).await,
+                        Ok(true) if opens.links.is_empty() => {
+                            tokio::time::sleep(POPUP_RESCAN_AFTER).await;
+                        }
+                        Ok(true) => tokio::time::sleep(LINK_RESCAN_AFTER).await,
                         done => break done,
                     }
                 };

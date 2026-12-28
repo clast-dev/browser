@@ -59,7 +59,9 @@ async fn start() -> (Chromium, ChromiumContext, TabId) {
                         PAGE.replace("PORT", &port.to_string())
                     }
                     asked if asked.starts_with(b"GET /framed ") => {
-                        "<body style=margin:0><a href=/next>in a frame</a>".to_owned()
+                        "<body style=margin:0><a href=/next>in a frame</a><br><br>\
+                            <a href=/next onmousedown=\"window.open('/popup')\">both</a>"
+                            .to_owned()
                     }
                     _ => "<title>next</title>".to_owned(),
                 };
@@ -241,6 +243,73 @@ async fn one_click_opens_one_tab_whichever_way_the_page_asks() {
         let made = tabs.last().unwrap();
         assert!(context.opened_behind(made).await.unwrap(), "{script}");
     }
+}
+
+/// Chromium tells of a link after it answered the input.
+#[tokio::test]
+async fn links_clicked_at_once_in_two_tabs_or_one_after_the_other_all_open() {
+    let (chromium, context, first) = start().await;
+    let url = context.tab_info(&first).await.unwrap().url;
+    let second = context.open_tab(Some(&url)).await.unwrap();
+    let link = click(LINK);
+    for round in 0..6 {
+        let clicked = tokio::join!(
+            context.drive_press(&first, &link, PLATFORM, true),
+            context.drive_press(&second, &link, MIDDLE, true)
+        );
+        clicked.0.unwrap();
+        clicked.1.unwrap();
+        // The next click does not take the last one's tab to the front.
+        let words = click([40., 112.]);
+        context.drive(&second, &words).await.unwrap();
+        let count = 2 + 2 * (round + 1);
+        let listed = tabs(&chromium, &context, count).await;
+        assert_eq!(listed.len(), count);
+        for (tab, opener) in listed[count - 2..].iter().zip([&first, &second]) {
+            assert!(context.opened_behind(tab).await.unwrap());
+            let info = context.tab_info(tab).await.unwrap();
+            let from = info.opener.unwrap();
+            assert!(from == first || from == second, "{opener:?}");
+        }
+        let openers = async |of: &TabId| {
+            let mut opened = 0;
+            for tab in &listed[count - 2..] {
+                let info = context.tab_info(tab).await.unwrap();
+                opened += usize::from(info.opener.as_ref() == Some(of));
+            }
+            opened
+        };
+        assert_eq!((openers(&first).await, openers(&second).await), (1, 1));
+    }
+}
+
+#[tokio::test]
+async fn typing_after_a_link_may_open_a_popup_of_its_own() {
+    let (chromium, context, opener) = start().await;
+    let field = "document.body.insertAdjacentHTML('beforeend', '<input id=field \
+        style=\"position:absolute;top:140px\" oninput=\"window.open(`/popup`)\">'); field.focus(); ''";
+    read(&context, &opener, field).await;
+    let link = click(LINK);
+    let clicked = context.drive_press(&opener, &link, PLATFORM, true);
+    clicked.await.unwrap();
+    assert_eq!(tabs(&chromium, &context, 2).await.len(), 2);
+    read(&context, &opener, "field.focus(); ''").await;
+    let typed = DriveInput::Text("a".into());
+    context.drive(&opener, &typed).await.unwrap();
+    assert_eq!(tabs(&chromium, &context, 3).await.len(), 3);
+}
+
+/// A frame of another site can have a session of its own, and its popups are
+/// no tabs. The link is not lost to one.
+#[tokio::test]
+async fn a_click_in_a_frame_opens_one_tab_also_after_a_popup() {
+    let (chromium, context, opener) = start().await;
+    let at = [10., FRAMED_LINK[1] + 30.];
+    let link = click(at);
+    let clicked = context.drive_press(&opener, &link, PLATFORM, true);
+    clicked.await.unwrap();
+    a_moment().await;
+    assert_eq!(tabs(&chromium, &context, 2).await.len(), 2);
 }
 
 /// They share the browser, which tells each of them of every link.
