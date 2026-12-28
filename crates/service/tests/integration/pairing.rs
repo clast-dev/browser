@@ -1296,6 +1296,7 @@ async fn an_app_watches_and_drives_only_its_workspace_until_revoked() {
             x: 1.0,
             y: 2.0,
             count: 1,
+            extend: false,
         };
         let feature = owner
             .browser()
@@ -1339,6 +1340,7 @@ async fn an_app_watches_and_drives_only_its_workspace_until_revoked() {
             x: 3.0,
             y: 4.0,
             count: 1,
+            extend: false,
         };
         owner
             .browser()
@@ -1987,6 +1989,7 @@ async fn a_closed_driven_tab_does_not_keep_other_apps_busy() {
         x: 1.0,
         y: 2.0,
         count: 1,
+        extend: false,
     };
     let (first, first_session, first_tab) = &mut apps[0];
     first

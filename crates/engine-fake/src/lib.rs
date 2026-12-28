@@ -740,7 +740,7 @@ impl FakeContext {
         }
         let mut driven = Driven::Done;
         let line = match input {
-            DriveInput::Click { at, count } => {
+            DriveInput::Click { at, count, .. } => {
                 format!("drive_click {} {},{} {count}", tab.0, at[0], at[1])
             }
             DriveInput::RightClick { at } => {
@@ -1266,6 +1266,7 @@ impl Context for FakeContext {
                 bounds,
                 revision,
                 anchor: None,
+                extend: false,
             };
             self.emit(tab, picked);
         }

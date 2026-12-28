@@ -2234,6 +2234,7 @@ impl HostSession {
                 bounds: b,
                 revision,
                 anchor,
+                extend,
             } => {
                 let revision = t.base + revision;
                 let r#ref = format!("{ref}{}", ref_suffix(t.ref_epoch, revision));
@@ -2249,6 +2250,7 @@ impl HostSession {
                     },
                     revision,
                     anchor,
+                    extend,
                 })
             }
             H::PickCancelled => Some(TabEventKind::PickCancelled),

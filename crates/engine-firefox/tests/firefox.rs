@@ -362,6 +362,7 @@ async fn a_persons_press_opens_a_dialog_and_later_clicks_still_work() {
     let click = DriveInput::Click {
         at: [20.0, 20.0],
         count: 1,
+        extend: false,
     };
     let clicked = context.drive_popups(&tab, &click).await;
     opened(&context, &tab, clicked).await;
@@ -750,7 +751,16 @@ async fn a_double_click_selects_the_word_before_the_page_looks() {
             for count in [1, 2] {
                 let at = [20.0, y];
                 if whole {
-                    send(&context, &tab, DriveInput::Click { at, count }).await;
+                    send(
+                        &context,
+                        &tab,
+                        DriveInput::Click {
+                            at,
+                            count,
+                            extend: false,
+                        },
+                    )
+                    .await;
                 } else {
                     press(&context, &tab, at, count).await;
                 }
@@ -906,7 +916,16 @@ async fn a_screenshot_outlasts_the_crash_of_a_frame() {
     for (area, ready) in areas.into_iter().zip(["ready 1", "ready 2", "ready 3"]) {
         let before = page_processes(&firefox);
         let at = [5.0, 5.0];
-        send(&context, &tab, DriveInput::Click { at, count: 1 }).await;
+        send(
+            &context,
+            &tab,
+            DriveInput::Click {
+                at,
+                count: 1,
+                extend: false,
+            },
+        )
+        .await;
         title(&context, &tab, ready).await;
         tokio::time::sleep(Duration::from_millis(200)).await;
         let mut frames = page_processes(&firefox);
@@ -948,7 +967,11 @@ async fn a_busy_frame_does_not_hold_back_a_double_click_beside_it() {
     let context = firefox.create_context().await.unwrap();
     let url = page_beside_a_busy_frame().await;
     let at = [20.0, 15.0];
-    let whole = vec![DriveInput::Click { at, count: 2 }];
+    let whole = vec![DriveInput::Click {
+        at,
+        count: 2,
+        extend: false,
+    }];
     let parts = vec![
         DriveInput::Down { at, count: 2 },
         DriveInput::Up { at, count: 2 },
@@ -956,7 +979,16 @@ async fn a_busy_frame_does_not_hold_back_a_double_click_beside_it() {
     for second in [whole, parts] {
         let tab = context.open_tab(Some(&url)).await.unwrap();
         title(&context, &tab, "ready").await;
-        send(&context, &tab, DriveInput::Click { at, count: 1 }).await;
+        send(
+            &context,
+            &tab,
+            DriveInput::Click {
+                at,
+                count: 1,
+                extend: false,
+            },
+        )
+        .await;
         title(&context, &tab, "holds").await;
         tokio::time::sleep(Duration::from_millis(200)).await;
         for input in second {
@@ -1013,6 +1045,7 @@ async fn a_double_click_waits_for_a_dialog_of_its_click() {
     let click = |count| DriveInput::Click {
         at: [20.0, 116.0],
         count,
+        extend: false,
     };
     send(&context, &tab, click(1)).await;
     let cut = context.drive_popups(&tab, &click(2)).await;
@@ -1030,10 +1063,23 @@ async fn a_double_click_cut_short_does_not_double_the_next_click() {
     let context = firefox.create_context().await.unwrap();
     let tab = context.open_tab(Some(WORDS)).await.unwrap();
     let at = [20.0, 12.0];
-    send(&context, &tab, DriveInput::Click { at, count: 1 }).await;
+    send(
+        &context,
+        &tab,
+        DriveInput::Click {
+            at,
+            count: 1,
+            extend: false,
+        },
+    )
+    .await;
     // The page is busy while the key is down.
     let key = DriveInput::Key("a".parse().unwrap());
-    let second = DriveInput::Click { at, count: 2 };
+    let second = DriveInput::Click {
+        at,
+        count: 2,
+        extend: false,
+    };
     let hangs = context.drive_popups(&tab, &key);
     let cut = async {
         tokio::time::sleep(Duration::from_millis(500)).await;
@@ -1046,7 +1092,16 @@ async fn a_double_click_cut_short_does_not_double_the_next_click() {
     };
     let (typed, ()) = tokio::join!(hangs, cut);
     typed.unwrap();
-    send(&context, &tab, DriveInput::Click { at, count: 1 }).await;
+    send(
+        &context,
+        &tab,
+        DriveInput::Click {
+            at,
+            count: 1,
+            extend: false,
+        },
+    )
+    .await;
     title(&context, &tab, "timer:").await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     title(&context, &tab, "timer:").await;
@@ -1434,7 +1489,11 @@ async fn popup_of(context: &FirefoxContext, opener: &TabId) -> TabId {
     }
 }
 
-const CLICK: DriveInput = DriveInput::Click { at: AT, count: 1 };
+const CLICK: DriveInput = DriveInput::Click {
+    at: AT,
+    count: 1,
+    extend: false,
+};
 const CLICKED: &str = "mousemove mousedown mouseup click";
 
 /// The rest of a click the opener has not taken yet does not land in the popup.
@@ -2251,6 +2310,7 @@ async fn a_tab_knows_that_it_loads_and_a_person_can_stop_it() {
     let click = |y| DriveInput::Click {
         at: [10.0, y],
         count: 1,
+        extend: false,
     };
 
     // The page stays while the server says nothing, and takes no input.
@@ -2345,6 +2405,7 @@ async fn a_dialog_in_a_frame_leaves_none_of_its_popups_closed() {
     let click = DriveInput::Click {
         at: [20.0, 20.0],
         count: 1,
+        extend: false,
     };
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     // Not into a frame that is not painted yet.
@@ -2359,6 +2420,7 @@ async fn a_dialog_in_a_frame_leaves_none_of_its_popups_closed() {
     let color = DriveInput::Click {
         at: [20.0, 90.0],
         count: 1,
+        extend: false,
     };
     context.drive(&tab, &color).await.unwrap();
     titled(&context, &tab, "button free,input free,").await;
@@ -2504,6 +2566,7 @@ async fn a_person_picks_an_element_and_the_page_gets_no_click() {
         bounds,
         revision,
         anchor,
+        ..
     } = pick_end(&context, &tab).await
     else {
         panic!("the click did not pick");
@@ -2573,7 +2636,11 @@ async fn no_page_sees_the_click_that_picks() {
         ("on", 220.0),
     ] {
         let at = [20.0, y];
-        let click = vec![DriveInput::Click { at, count: 1 }];
+        let click = vec![DriveInput::Click {
+            at,
+            count: 1,
+            extend: false,
+        }];
         let press = vec![
             DriveInput::Down { at, count: 1 },
             DriveInput::Up { at, count: 1 },
@@ -2598,7 +2665,16 @@ async fn no_page_sees_the_click_that_picks() {
     titles(&context, [&tab], ["none"]).await;
     // The page has its clicks again.
     let at = [20.0, 70.0];
-    send(&context, &tab, DriveInput::Click { at, count: 1 }).await;
+    send(
+        &context,
+        &tab,
+        DriveInput::Click {
+            at,
+            count: 1,
+            extend: false,
+        },
+    )
+    .await;
     titles(&context, [&tab], ["none 1"]).await;
 }
 
@@ -2633,7 +2709,16 @@ async fn a_press_stays_with_its_pick() {
     let end = pick_end(&context, &tab).await;
     assert!(matches!(end, TabEventKind::Picked { .. }), "{end:?}");
     context.pick_start(&tab).await.unwrap();
-    send(&context, &tab, DriveInput::Click { at, count: 1 }).await;
+    send(
+        &context,
+        &tab,
+        DriveInput::Click {
+            at,
+            count: 1,
+            extend: false,
+        },
+    )
+    .await;
     let end = pick_end(&context, &tab).await;
     assert!(matches!(end, TabEventKind::Picked { .. }), "{end:?}");
     send(&context, &tab, DriveInput::Stop).await;

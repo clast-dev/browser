@@ -745,7 +745,14 @@ async fn a_reply_is_sent_with_what_the_page_showed_at_its_pick() {
     ));
     let act = |action| commands.send(NotesCommand::Act(action)).ok().unwrap();
     let input = |input| commands.send(NotesCommand::Input(input)).ok().unwrap();
-    let click = |x, y| input(DriveInput::Click { x, y, count: 1 });
+    let click = |x, y| {
+        input(DriveInput::Click {
+            x,
+            y,
+            count: 1,
+            extend: false,
+        })
+    };
     let hover = |x, y| {
         input(DriveInput::Move {
             x,
@@ -927,6 +934,7 @@ async fn a_watched_tab_is_annotated_moved_and_undone_before_the_agent_hears_of_i
             x,
             y: 18.0,
             count: 1,
+            extend: false,
         };
         commands.send(NotesCommand::Input(input)).ok().unwrap();
     };
@@ -1043,6 +1051,65 @@ async fn a_watched_tab_is_annotated_moved_and_undone_before_the_agent_hears_of_i
     let refused = refused.await.unwrap();
     assert!(refused.error.is_some());
     assert_eq!(refused.frame.notes().items().len(), 1);
+
+    agent.navigate(&tab, &url).await.unwrap();
+    act(NotesAction::Annotate(tab.clone()));
+    see(&mut shown, |frame| {
+        frame.notes().picker(&tab) == Some(&PickerState::Picking)
+    })
+    .await;
+    click(40.0);
+    let first = picked(&see(&mut shown, |frame| picked(frame).is_some()).await).unwrap();
+    let key = |key: &str| {
+        commands
+            .send(NotesCommand::Input(DriveInput::Key { key: key.into() }))
+            .unwrap();
+    };
+    key("ArrowRight");
+    key("Shift+Enter");
+    let second = picked(
+        &see(&mut shown, |frame| {
+            picked(frame).is_some_and(|r| r != first)
+        })
+        .await,
+    )
+    .unwrap();
+    key("ArrowRight");
+    key("ArrowRight");
+    key("Shift+Enter");
+    let third = picked(
+        &see(&mut shown, |frame| {
+            picked(frame).is_some_and(|r| r != second)
+        })
+        .await,
+    )
+    .unwrap();
+    act(NotesAction::Queue {
+        tab: tab.clone(),
+        text: "Match heights".into(),
+    });
+    let frame = see(&mut shown, |frame| frame.notes().drafts_on(&tab) == 3).await;
+    let drafts: Vec<_> = frame
+        .notes()
+        .items()
+        .iter()
+        .filter(|n| n.status == NoteStatus::Draft)
+        .collect();
+    let group = drafts[0].group.as_ref().unwrap();
+    assert!(
+        drafts
+            .iter()
+            .all(|note| note.group.as_ref() == Some(group) && note.text == "Match heights")
+    );
+    let refs: std::collections::HashSet<_> = drafts.iter().map(|n| n.r#ref.as_str()).collect();
+    assert_eq!(
+        refs,
+        [first.as_str(), second.as_str(), third.as_str()]
+            .into_iter()
+            .collect()
+    );
+    assert_eq!(agent.notes().list_notes(false).await.unwrap().len(), 1);
+
     drop(commands);
     let last = timeout(Duration::from_secs(10), async {
         let mut last = None;
@@ -1106,6 +1173,7 @@ async fn a_watched_tabs_note_is_sent_read_and_resolved() {
         x: 40.0,
         y: 18.0,
         count: 1,
+        extend: false,
     };
     commands.send(NotesCommand::Input(click)).ok().unwrap();
     see(&|frame| matches!(frame.notes().picker(&tab), Some(PickerState::Picked { .. }))).await;
@@ -1171,6 +1239,7 @@ async fn a_note_follows_the_last_click_and_ended_notes_take_no_more() {
             x,
             y: 18.0,
             count: 1,
+            extend: false,
         };
         commands.send(NotesCommand::Input(input)).ok().unwrap();
     };
@@ -1242,7 +1311,12 @@ async fn a_disabled_button_is_picked_and_the_next_click_counts() {
     ));
     let act = |action| commands.send(NotesCommand::Act(action)).ok().unwrap();
     let click = |x: f64, count: u8| {
-        let input = DriveInput::Click { x, y: 18.0, count };
+        let input = DriveInput::Click {
+            x,
+            y: 18.0,
+            count,
+            extend: false,
+        };
         commands.send(NotesCommand::Input(input)).ok().unwrap();
     };
     let mut see = async |ready: &dyn Fn(&watched_notes::Update) -> bool| {
@@ -1399,7 +1473,12 @@ async fn a_dialog_during_a_pick_is_left_to_the_agent_once_the_pick_ends() {
         see(&picking).await;
         if end != End::Cancel {
             let [x, y] = [50.0, 18.0];
-            input(DriveInput::Click { x, y, count: 1 });
+            input(DriveInput::Click {
+                x,
+                y,
+                count: 1,
+                extend: false,
+            });
             see(&picked).await;
         }
         if end == End::Reply {
@@ -1429,7 +1508,12 @@ async fn a_dialog_during_a_pick_is_left_to_the_agent_once_the_pick_ends() {
         // The person's pointer goes on over the page, and only the click is
         // told of the dialog.
         input(DriveInput::Move { x, y, pressed });
-        input(DriveInput::Click { x, y, count: 1 });
+        input(DriveInput::Click {
+            x,
+            y,
+            count: 1,
+            extend: false,
+        });
         let (delta_x, delta_y) = (0.0, 10.0);
         input(DriveInput::Wheel {
             x,

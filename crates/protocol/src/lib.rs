@@ -1368,6 +1368,8 @@ pub enum HostEvent {
         revision: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         anchor: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        extend: bool,
     },
     PickCancelled,
     /// An element the note markers point at left the document.
@@ -1530,6 +1532,8 @@ pub enum Event {
         r#ref: String,
         bounds: Bounds,
         revision: u64,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        extend: bool,
     },
     /// The pick ended without an element: cancelled ([`Op::PickCancel`] or
     /// Escape), the page navigated, or the element could not be named.
@@ -3953,7 +3957,7 @@ pub struct OverlayPlacement {
     pub missing: Vec<String>,
 }
 
-/// The one element a marker set outlines ([`Op::SetNoteMarkers`]).
+/// What a marker set outlines ([`Op::SetNoteMarkers`]).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum MarkerOutline {
@@ -3965,7 +3969,13 @@ pub enum MarkerOutline {
     },
     /// The element a pick returned ([`Event::Picked`]) while a note on it is
     /// written. Ignored once the tab has left `revision`.
-    Picked { r#ref: String, revision: u64 },
+    Picked {
+        r#ref: String,
+        revision: u64,
+        /// Earlier picks in selection order, before `ref`.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        others: Vec<String>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -4503,6 +4513,9 @@ pub enum DriveInput {
         y: f64,
         #[serde(default = "one_click")]
         count: u8,
+        /// Extend a running pick (Shift held).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        extend: bool,
     },
     /// Presses and releases the right button there. Ignored during a
     /// left-button gesture.
@@ -6766,6 +6779,7 @@ mod tests {
                 x: 1.0,
                 y: 2.0,
                 count: 1,
+                extend: false,
             },
             popups,
         };
@@ -8469,11 +8483,15 @@ mod tests {
         let picked = MarkerOutline::Picked {
             r#ref: "e4".into(),
             revision: 2,
+            others: Vec::new(),
         };
         assert_eq!(
             serde_json::to_string(&picked).unwrap(),
             r#"{"kind":"picked","ref":"e4","revision":2}"#
         );
+        let legacy =
+            serde_json::from_str::<MarkerOutline>(r#"{"kind":"picked","ref":"e4","revision":2}"#);
+        assert_eq!(legacy.unwrap(), picked);
         let call = HostOp::SetMarkers {
             markers: vec![MarkerTarget {
                 note: "n1".into(),

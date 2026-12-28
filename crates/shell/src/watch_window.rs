@@ -1167,7 +1167,12 @@ impl WatchWindow {
         if let Some([x, y]) = self.pick_at.take()
             && self.recording.read(cx).is_armed()
         {
-            self.input(DriveInput::Click { x, y, count: 1 });
+            self.input(DriveInput::Click {
+                x,
+                y,
+                count: 1,
+                extend: false,
+            });
         }
     }
 
@@ -1784,7 +1789,12 @@ impl WatchWindow {
                         // The words keep the keys until the new pick.
                         window.prevent_default();
                         if event.click_count == 1 {
-                            view.point(DriveInput::Click { x, y, count: 1 });
+                            view.point(DriveInput::Click {
+                                x,
+                                y,
+                                count: 1,
+                                extend: event.modifiers.shift,
+                            });
                         }
                     } else if view.picks_by_click(cx) {
                         view.pick([x, y], window, cx);
@@ -2291,6 +2301,15 @@ impl Render for WatchWindow {
                 if view.annotating() && event.keystroke.key == "escape" {
                     cx.stop_propagation();
                     view.cancel_pick(window, cx);
+                    return;
+                }
+                if view.annotating()
+                    && view.focus.is_focused(window)
+                    && let Some(KeyInput::Drive(input)) = key_input(&event.keystroke)
+                    && matches!(&input, DriveInput::Key { key } if crate::watched_notes::pick_key(key))
+                {
+                    view.point(input);
+                    cx.stop_propagation();
                     return;
                 }
                 if view.control.dialog.is_some() {

@@ -5,15 +5,16 @@
 // `{"kind":"pick","x":..,"y":..,"width":..,"height":..,"cx":..,"cy":..}`
 // (the picked element's border box, and where a pointer click was, in
 // viewport CSS pixels; no `cx`/`cy` for a keyboard click) or `{"kind":"cancel"}`, and
-// is called at most once. The controller has `pick(x, y)`, which picks what is
-// at that viewport point, `cancel()`, which ends the pick like Escape does,
-// `show(visible)`, which hides the highlight for a capture, and `take()`, which returns the picked element once (the engine turns it
-// into its own handle) and then forgets it.
+// is called at most once. The controller has `pick(x, y, extend)`, which picks
+// what is at that viewport point, `cancel()`, which ends it like Escape does,
+// `key(name, extend)`, which navigates or picks, `show(visible)`, which hides
+// the highlight for a capture, and `take()`, which returns the picked
+// element once (the engine turns it into its own handle) and then forgets it.
 //
 // The engine keeps a person's presses from the page and calls `pick` instead:
 // this script hears of none on a disabled control or in a frame, and a
 // listener the page added on `window` before it would run first. Its own
-// `click` handler is for the keyboard, and for a press that was under way.
+// `click` handler also takes a press that was under way.
 //
 // The overlay is one fixed-position host with a closed shadow root and no
 // pointer events, added when the pick starts and removed, with every
@@ -41,6 +42,7 @@
 		'auxclick',
 		'contextmenu',
 		'keydown',
+		'keyup',
 		'scroll',
 		'resize',
 		'pagehide'
@@ -51,6 +53,12 @@
 	const { get: shadowOf } = Object.getOwnPropertyDescriptor(Element.prototype, 'shadowRoot');
 	const rootOf = (el) => Node.prototype.getRootNode.call(el);
 	const rectOf = (el) => Element.prototype.getBoundingClientRect.call(el);
+	const arrows = {
+		ArrowUp: Object.getOwnPropertyDescriptor(Node.prototype, 'parentElement').get,
+		ArrowDown: Object.getOwnPropertyDescriptor(Element.prototype, 'firstElementChild').get,
+		ArrowLeft: Object.getOwnPropertyDescriptor(Element.prototype, 'previousElementSibling').get,
+		ArrowRight: Object.getOwnPropertyDescriptor(Element.prototype, 'nextElementSibling').get
+	};
 
 	const host = doc.createElement('div');
 	const shadow = host.attachShadow({ mode: 'closed' });
@@ -86,6 +94,8 @@
 	let hovered = null;
 	let picked = null;
 	let finished = false;
+	let keyboard = false;
+	const held = new Set();
 
 	// Above a modal dialog or a fullscreen element: no z-index beats the top
 	// layer, a popover shown last is on top of it. Where the engine has no
@@ -119,6 +129,22 @@
 		if (finished) return;
 		finished = true;
 		for (const type of events) win.removeEventListener(type, handle, true);
+		// The pick can end on keydown. Its keyup must not reach the page either.
+		if (held.size) {
+			const released = (e) => {
+				if (e.type === 'keyup') {
+					if (!e.isTrusted || !held.delete(e.code)) return;
+					swallow(e);
+					if (held.size) return;
+				}
+				win.removeEventListener('keyup', released, true);
+				win.removeEventListener('blur', released);
+				win.removeEventListener('pagehide', released);
+			};
+			win.addEventListener('keyup', released, true);
+			win.addEventListener('blur', released);
+			win.addEventListener('pagehide', released);
+		}
 		host.remove();
 		report(JSON.stringify(message));
 	};
@@ -150,12 +176,42 @@
 	// `point` is where a pointer click was, so an engine can name what is
 	// there when this script cannot see it (closed shadow roots show only
 	// their host). A keyboard click has none.
-	const choose = (el, point) => {
+	const choose = (el, point, extend) => {
 		picked = el;
 		const { x, y, width, height } = rectOf(el);
 		const message = { kind: 'pick', x, y, width, height };
+		if (extend) message.extend = true;
 		if (point) [message.cx, message.cy] = point;
 		finish(message);
+	};
+
+	const keyTarget = () => {
+		if (hovered?.isConnected) return hovered;
+		let el = doc.activeElement;
+		while (el && shadowOf.call(el)?.activeElement) el = shadowOf.call(el).activeElement;
+		return el && el !== doc.body && el !== doc.documentElement
+			? el
+			: doc.body?.firstElementChild;
+	};
+
+	const key = (name, extend) => {
+		if (finished) return;
+		if (!host.isConnected || name === 'Escape') {
+			finish({ kind: 'cancel' });
+			return;
+		}
+		const el = keyTarget();
+		if (!el) return;
+		if (name === 'Enter') choose(el, null, extend);
+		else if (arrows[name]) {
+			keyboard = true;
+			hovered = arrows[name].call(el) || el;
+			Element.prototype.scrollIntoView.call(hovered, {
+				block: 'nearest', inline: 'nearest', behavior: 'instant'
+			});
+			raise();
+			show();
+		}
 	};
 
 	const handle = (e) => {
@@ -179,11 +235,14 @@
 				return;
 			case 'pointerover':
 			case 'mouseover':
+				if (keyboard) return;
+				// fall through
 			case 'pointermove':
 			case 'mousemove':
 				{
 					const el = under(e);
 					if (el) {
+						keyboard = false;
 						// A top-layer element may have opened since.
 						if (el !== hovered) raise();
 						hovered = el;
@@ -191,16 +250,21 @@
 					}
 				}
 				return;
-			case 'keydown':
-				if (e.key === 'Escape') {
-					swallow(e);
-					finish({ kind: 'cancel' });
-				}
+			case 'keydown': {
+				if (e.key !== 'Escape' &&
+					(e.altKey || e.ctrlKey || e.metaKey || (!arrows[e.key] && e.key !== 'Enter'))) return;
+				swallow(e);
+				held.add(e.code);
+				key(e.key, e.shiftKey);
+				return;
+			}
+			case 'keyup':
+				if (held.delete(e.code)) swallow(e);
 				return;
 			case 'click': {
 				swallow(e);
 				const el = under(e) || hovered;
-				if (el) choose(el, e.detail > 0 && [e.clientX, e.clientY]);
+				if (el) choose(el, e.detail > 0 && [e.clientX, e.clientY], e.shiftKey);
 				return;
 			}
 			default:
@@ -215,11 +279,12 @@
 	raise();
 
 	return {
+		key,
 		// Always ends the pick: a click no element is under picks the page.
-		pick: (x, y) => {
+		pick: (x, y, extend) => {
 			if (finished) return;
 			const el = at(x, y) || doc.documentElement;
-			if (host.isConnected && el) choose(el, [x, y]);
+			if (host.isConnected && el) choose(el, [x, y], extend);
 			else finish({ kind: 'cancel' });
 		},
 		cancel: () => finish({ kind: 'cancel' }),

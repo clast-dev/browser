@@ -1194,6 +1194,7 @@ async fn a_pick_ends_in_an_event_for_its_tab() {
             height: 40.0,
         },
         revision: snap.revision,
+        extend: false,
     };
     assert_eq!(next(&mut events).await, want);
     // Nothing runs now: a cancel sends nothing.

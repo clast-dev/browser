@@ -198,7 +198,7 @@ impl NotesStart {
 }
 
 /// The person's pointer in the frame while they annotate: it goes to the
-/// picker, and their keys stay with the window.
+/// picker, along with navigation keys when the page has focus.
 pub(in crate::macos) struct Pointer {
     commands: mpsc::UnboundedSender<NotesCommand>,
     gestures: Rc<Gestures>,
@@ -219,11 +219,42 @@ impl Pointer {
                 .window()
                 .and_then(|window| window.firstResponder())
                 .is_some_and(|responder| responder.downcast::<NSTextView>().is_ok());
-            if event.keyCode() != ESCAPE || writing || !self.escape {
+            if writing || !self.escape {
                 return false;
             }
-            let discard = NotesAction::Discard(self.tab.clone());
-            return self.commands.send(NotesCommand::Act(discard)).is_ok();
+            if event.keyCode() == ESCAPE {
+                let discard = NotesAction::Discard(self.tab.clone());
+                return self.commands.send(NotesCommand::Act(discard)).is_ok();
+            }
+            let flags = event.modifierFlags();
+            if flags.intersects(
+                NSEventModifierFlags::Command
+                    | NSEventModifierFlags::Option
+                    | NSEventModifierFlags::Control,
+            ) {
+                return false;
+            }
+            let text = event
+                .characters()
+                .map(|s| s.to_string())
+                .unwrap_or_default();
+            let key = ViewEvent::Key {
+                code: event.keyCode(),
+                text: &text,
+                held: Modifiers {
+                    shift: flags.contains(NSEventModifierFlags::Shift),
+                    ..Modifiers::default()
+                },
+                composing: false,
+            };
+            let mut focus = ViewFocus::new(true);
+            focus.keys = true;
+            if let Some(ViewInput::Drive(input)) = focus.input(key)
+                && matches!(&input, DriveInput::Key { key } if watched_notes::pick_key(key))
+            {
+                return self.commands.send(NotesCommand::Input(input)).is_ok();
+            }
+            return false;
         }
         match kind {
             NSEventType::LeftMouseDragged => return self.gestures.pressed.get(),
@@ -247,7 +278,12 @@ impl Pointer {
                 if event.clickCount() > 1 {
                     return true;
                 }
-                DriveInput::Click { x, y, count: 1 }
+                DriveInput::Click {
+                    x,
+                    y,
+                    count: 1,
+                    extend: event.modifierFlags().contains(NSEventModifierFlags::Shift),
+                }
             }
             NSEventType::ScrollWheel => {
                 let scroll = ViewEvent::Scroll {

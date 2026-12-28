@@ -80,6 +80,7 @@ pub(super) fn exercise_picks(mtm: MainThreadMarker, runtime: &Runtime, run_loop:
     fixture.a_removed_host_cancels_the_pick();
     fixture.a_stale_cancel_does_not_end_a_newer_pick(mtm);
     fixture.enter_on_a_focused_button_picks_that_button();
+    fixture.shift_picks_and_arrow_navigation_leave_the_page_untouched();
     fixture.pagehide_removes_the_overlay_and_ends_the_pick();
     fixture.no_page_sees_the_click_that_picks();
     fixture.the_highlight_reaches_a_disabled_button_and_a_frame();
@@ -526,8 +527,18 @@ impl PickerFixture<'_> {
     }
 
     fn key(&self, kind: NSEventType, characters: &NSString, key_code: u16) {
+        self.key_with_flags(kind, characters, key_code, NSEventModifierFlags::empty());
+    }
+
+    fn key_with_flags(
+        &self,
+        kind: NSEventType,
+        characters: &NSString,
+        key_code: u16,
+        flags: NSEventModifierFlags,
+    ) {
         let event = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
-            kind, NSPoint::ZERO, NSEventModifierFlags::empty(), 0.0,
+            kind, NSPoint::ZERO, flags, 0.0,
             self.window.windowNumber(), None, characters, characters, false, key_code,
         ).unwrap();
         if kind == NSEventType::KeyDown {
@@ -655,9 +666,68 @@ impl PickerFixture<'_> {
             self.key(kind, &enter, 36);
         }
         self.picked_button(&snapshot, "Add one");
-        assert_eq!(self.eval("String(pickerClickDetail)"), "0");
+        assert_eq!(self.eval("String(window.pickerClickDetail)"), "undefined");
         assert_eq!(self.eval(count), before);
         println!("enter_on_a_focused_button_picks_that_button passed");
+    }
+
+    fn shift_picks_and_arrow_navigation_leave_the_page_untouched(&mut self) {
+        self.navigate("note-group.html");
+        assert!(self.window.makeFirstResponder(Some(self.view)));
+        self.eval(r#"
+            document.body.innerHTML = '<main><section><button>One</button><button>Two</button></section><section><button>Three</button></section></main>';
+            window.heard = [];
+            for (const type of ['click', 'keydown', 'keypress', 'keyup']) {
+                addEventListener(type, e => heard.push(e.type), true);
+            }
+            document.querySelector('section + section button').focus();
+            'ok'
+        "#);
+        let snapshot = self.snapshot();
+        let at = self.eval(
+            r#"
+            (() => {
+                const r = document.querySelector('button').getBoundingClientRect();
+                return JSON.stringify([r.x + r.width / 2, r.y + r.height / 2]);
+            })()
+        "#,
+        );
+        self.start();
+        press_times(
+            self.view,
+            self.window,
+            serde_json::from_str(&at).unwrap(),
+            LEFT,
+            1,
+            NSEventModifierFlags::Shift,
+        );
+        let event = wait(self.run_loop, || self.events.try_recv().ok());
+        assert!(
+            matches!(&event.kind, TabEventKind::Picked { r#ref, extend: true, .. }
+            if *r#ref == button_ref(&snapshot.text, "One")),
+            "{event:?}"
+        );
+
+        self.start();
+        for (code, characters, flags) in [
+            (126, "\u{f700}", NSEventModifierFlags::empty()),
+            (123, "\u{f702}", NSEventModifierFlags::empty()),
+            (125, "\u{f701}", NSEventModifierFlags::empty()),
+            (124, "\u{f703}", NSEventModifierFlags::empty()),
+            (36, "\r", NSEventModifierFlags::Shift),
+        ] {
+            for kind in [NSEventType::KeyDown, NSEventType::KeyUp] {
+                self.key_with_flags(kind, &NSString::from_str(characters), code, flags);
+            }
+        }
+        let event = wait(self.run_loop, || self.events.try_recv().ok());
+        assert!(
+            matches!(&event.kind, TabEventKind::Picked { r#ref, extend: true, .. }
+            if *r#ref == button_ref(&snapshot.text, "Two")),
+            "{event:?}"
+        );
+        assert_eq!(self.eval("JSON.stringify(heard)"), "[]");
+        println!("shift_picks_and_arrow_navigation_leave_the_page_untouched passed");
     }
 
     fn pagehide_removes_the_overlay_and_ends_the_pick(&mut self) {
@@ -780,7 +850,14 @@ impl PickerFixture<'_> {
             let anchor = anchor.expect("an anchor");
             assert!(anchor.contains(&format!("\"{id}\"")), "{id}: {anchor}");
             // The second press of a double-click, with the pick over.
-            press_times(self.view, self.window, at, LEFT, 2);
+            press_times(
+                self.view,
+                self.window,
+                at,
+                LEFT,
+                2,
+                NSEventModifierFlags::empty(),
+            );
         }
         assert_eq!(self.eval("JSON.stringify(heard)"), "[]");
         // A press belongs to the pick it was made for, not to the next.
@@ -966,7 +1043,7 @@ fn press_at<const N: usize>(
     at: [f64; 2],
     button: [NSEventType; N],
 ) {
-    press_times(view, window, at, button, 1);
+    press_times(view, window, at, button, 1, NSEventModifierFlags::empty());
 }
 
 fn press_times<const N: usize>(
@@ -975,6 +1052,7 @@ fn press_times<const N: usize>(
     [x, y]: [f64; 2],
     button: [NSEventType; N],
     clicks: isize,
+    flags: NSEventModifierFlags,
 ) {
     let local_y = if view.isFlipped() {
         y
@@ -984,7 +1062,7 @@ fn press_times<const N: usize>(
     let point = view.convertPoint_toView(NSPoint::new(x, local_y), None);
     for kind in button {
         let event = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
-            kind, point, NSEventModifierFlags::empty(), 0.0, window.windowNumber(), None, 0, clicks, 1.0,
+            kind, point, flags, 0.0, window.windowNumber(), None, 0, clicks, 1.0,
         ).unwrap();
         window.sendEvent(&event);
     }
@@ -1002,6 +1080,7 @@ fn picked(
         bounds,
         revision,
         anchor,
+        ..
     } = event.kind
     else {
         panic!("native input did not pick: {event:?}");

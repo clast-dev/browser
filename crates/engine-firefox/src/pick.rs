@@ -45,7 +45,7 @@ const START: &str = "(id, makePicker, project, anchor, report) => {
         const described = reference ? anchor('describe', node) : null;
         report(JSON.stringify({ id, result, reference, anchor: described }));
     });
-    globalThis.clastPick = { id, cancel: pick.cancel, pick: pick.pick };
+    globalThis.clastPick = { id, cancel: pick.cancel, pick: pick.pick, key: pick.key };
 }";
 
 /// Called with the shared scripts, the anchor script's operation, the anchor
@@ -112,6 +112,8 @@ enum Outcome {
         y: f64,
         width: f64,
         height: f64,
+        #[serde(default)]
+        extend: bool,
     },
     Cancel,
 }
@@ -155,6 +157,7 @@ impl Page {
                     y,
                     width,
                     height,
+                    extend,
                 },
                 Some(number),
             ) => {
@@ -171,6 +174,7 @@ impl Page {
                     },
                     revision,
                     anchor: report.anchor.filter(|a| a.len() <= MAX_ANCHOR),
+                    extend,
                 }
             }
             _ => TabEventKind::PickCancelled,
@@ -363,6 +367,25 @@ impl FirefoxContext {
     /// page. Also while the page is about to be replaced: it may stay, and
     /// its picker answers until then.
     pub(crate) async fn pick_takes(&self, context: &str, input: &DriveInput) -> Result<bool> {
+        if let DriveInput::Key(chord) = input
+            && let Some((key, extend)) = chord.picker_key()
+        {
+            let Some(pick) =
+                self.page(context, |page| page.picking.as_ref().map(|pick| pick.id))?
+            else {
+                return Ok(false);
+            };
+            let key = json!(key);
+            let script = format!(
+                "(() => {{
+                    if (globalThis.clastPick?.id === {pick}) clastPick.key({key}, {extend});
+                    return '';
+                }})()"
+            );
+            self.unless_dialog(context, self.evaluate(context, script))
+                .await?;
+            return Ok(true);
+        }
         let up = matches!(input, DriveInput::Up { .. });
         let (pick, at) = {
             let mut tabs = lock(&self.tabs);
@@ -382,11 +405,13 @@ impl FirefoxContext {
                 DriveInput::Up { at, .. } => match page.pick_pressed {
                     None => return Ok(false),
                     // Outside the page, the service lets go of the button.
-                    owner if owner == pick => Some(*at).filter(|[x, y]| *x >= 0.0 && *y >= 0.0),
+                    owner if owner == pick => {
+                        Some((*at, false)).filter(|([x, y], _)| *x >= 0.0 && *y >= 0.0)
+                    }
                     // Its pick is over, and no other one gets it.
                     _ => None,
                 },
-                DriveInput::Click { at, .. } => Some(*at),
+                DriveInput::Click { at, extend, .. } => Some((*at, *extend)),
                 DriveInput::RightClick { .. } => None,
                 _ => return Ok(false),
             };
@@ -396,10 +421,10 @@ impl FirefoxContext {
             return Ok(false);
         }
         let mut picked = Ok(String::new());
-        if let (Some(pick), Some([x, y])) = (pick, at) {
+        if let (Some(pick), Some(([x, y], extend))) = (pick, at) {
             let script = format!(
                 "(() => {{
-                    if (globalThis.clastPick?.id === {pick}) clastPick.pick({x}, {y});
+                    if (globalThis.clastPick?.id === {pick}) clastPick.pick({x}, {y}, {extend});
                     return '';
                 }})()"
             );

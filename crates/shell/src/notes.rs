@@ -221,6 +221,7 @@ enum PickerUpdate<'a> {
         tab: &'a str,
         reference: &'a str,
         revision: u64,
+        extend: bool,
     },
     Cancelled(&'a str),
     Clear(&'a str),
@@ -235,11 +236,13 @@ impl<'a> PickerUpdate<'a> {
                 tab,
                 r#ref,
                 revision,
+                extend,
                 ..
             } => Self::Picked {
                 tab,
                 reference: r#ref,
                 revision: *revision,
+                extend: *extend,
             },
             Event::PickCancelled { tab } => Self::Cancelled(tab),
             Event::NavigationCommitted { tab, .. } | Event::TabClosed { tab } => Self::Clear(tab),
@@ -320,7 +323,8 @@ enum MovePicker {
 pub(super) struct Annotation {
     picker: MovePicker,
     pub(super) picks: u64,
-    targets: Vec<TargetBox>,
+    selections: Vec<Vec<TargetBox>>,
+    queued: Option<QueuedGroup>,
     /// How often the person scrolled a watched page, which does not report
     /// where its elements went.
     scrolls: u64,
@@ -328,7 +332,121 @@ pub(super) struct Annotation {
     clicked: u64,
 }
 
+#[derive(Clone, PartialEq)]
+struct QueuedGroup {
+    first: String,
+    text: String,
+    references: HashSet<String>,
+}
+
 impl Annotation {
+    fn selection(&self) -> &[TargetBox] {
+        self.selections.last().map_or(&[], Vec::as_slice)
+    }
+
+    fn picked(&mut self, target: TargetBox, extend: bool) {
+        self.pick_ended();
+        self.picks += 1;
+        if self
+            .selection()
+            .last()
+            .is_some_and(|last| last.revision != target.revision)
+        {
+            self.selections.clear();
+            self.queued = None;
+        }
+        if self
+            .queued
+            .as_ref()
+            .is_some_and(|group| group.references.contains(&target.reference))
+        {
+            return;
+        }
+        let selection = self.selection();
+        let selected = selection
+            .iter()
+            .position(|old| old.reference == target.reference);
+        let mut next = selection.to_vec();
+        match selected {
+            Some(index) if extend && selection.len() > 1 => {
+                next.remove(index);
+            }
+            Some(index) => {
+                // Refresh geometry, but keep the selection and its undo step.
+                self.selections.last_mut().unwrap()[index] = target;
+                return;
+            }
+            None => {
+                if !extend {
+                    next.pop();
+                }
+                next.push(target);
+            }
+        }
+        self.selections.push(next);
+    }
+
+    fn picker_state(&self) -> PickerState {
+        self.selection()
+            .last()
+            .map_or(PickerState::Picking, |target| PickerState::Picked {
+                reference: target.reference.clone(),
+                revision: target.revision,
+            })
+    }
+
+    fn next_draft<'a>(
+        &'a self,
+        text: &'a str,
+    ) -> Option<(&'a TargetBox, Option<&'a str>, &'a str)> {
+        let target = self.selection().first()?;
+        Some(match &self.queued {
+            Some(group) => (target, Some(&group.first), &group.text),
+            None => (target, None, text),
+        })
+    }
+
+    fn drafted(&mut self, note: String, text: &str) {
+        self.selections.drain(..self.selections.len() - 1);
+        let target = self.selections[0].remove(0);
+        let group = self.queued.get_or_insert_with(|| QueuedGroup {
+            first: note,
+            text: text.to_owned(),
+            references: HashSet::new(),
+        });
+        group.references.insert(target.reference);
+    }
+
+    fn add_refused(&self, mut error: clast_browser_sdk::Error) -> clast_browser_sdk::Error {
+        if let (Some(group), clast_browser_sdk::Error::Service(error)) = (&self.queued, &mut error)
+        {
+            let added = group.references.len();
+            error.message = format!(
+                "Added {added} of {} elements. {}",
+                added + self.selection().len(),
+                error.message
+            );
+        }
+        error
+    }
+
+    async fn queue(&mut self, client: &mut Client, tab: &Tab, text: &str) -> Result<()> {
+        while let Some((target, first, words)) = self.next_draft(text) {
+            let note = create_draft(
+                client,
+                tab,
+                first,
+                &target.reference,
+                target.revision,
+                words,
+            )
+            .await
+            .map_err(|error| self.add_refused(error))?;
+            self.drafted(note, text);
+        }
+        Ok(())
+    }
+
     fn armed(&self) -> bool {
         self.picker == MovePicker::Armed
     }
@@ -354,7 +472,15 @@ impl Annotation {
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 impl Annotation {
     pub(super) fn moves(&self) -> usize {
-        self.targets.len().saturating_sub(1)
+        self.selections.len().saturating_sub(1)
+    }
+
+    pub(super) fn selected(&self) -> usize {
+        self.selection().len()
+    }
+
+    pub(super) fn partly_added(&self) -> bool {
+        self.queued.is_some()
     }
 }
 
@@ -460,14 +586,16 @@ impl NotesFrame {
     #[cfg(all(test, any(target_os = "macos", target_os = "linux", windows)))]
     pub(crate) fn pick_for_test(&mut self, tab: &Tab, bounds: clast_browser_sdk::Bounds) {
         let annotation = self.annotations.entry(tab.0.clone()).or_default();
-        annotation.picks += 1;
-        let reference = format!("e{}", annotation.picks);
-        annotation.targets.push(TargetBox {
-            reference: reference.clone(),
-            revision: 1,
-            bounds,
-            scrolls: annotation.scrolls,
-        });
+        let reference = format!("e{}", annotation.picks + 1);
+        annotation.picked(
+            TargetBox {
+                reference: reference.clone(),
+                revision: 1,
+                bounds,
+                scrolls: annotation.scrolls,
+            },
+            false,
+        );
         let state = PickerState::Picked {
             reference,
             revision: 1,
@@ -534,7 +662,7 @@ impl NotesFrame {
             return false;
         };
         annotation.scrolls += 1;
-        let target = annotation.targets.last();
+        let target = annotation.selection().last();
         target.is_some_and(|target| target.scrolls + 1 == annotation.scrolls)
     }
 
@@ -549,7 +677,7 @@ impl NotesFrame {
     #[cfg(any(target_os = "macos", target_os = "linux", windows, test))]
     pub(crate) fn target_moved(&self, tab: &Tab) -> bool {
         self.annotations.get(&tab.0).is_some_and(|annotation| {
-            let target = annotation.targets.last();
+            let target = annotation.selection().last();
             target.is_some_and(|target| target.scrolls != annotation.scrolls)
         })
     }
@@ -599,7 +727,7 @@ impl NotesFrame {
 
     #[cfg(any(target_os = "macos", target_os = "linux", windows, test))]
     pub(crate) fn target(&self, tab: &Tab) -> Option<&TargetBox> {
-        self.annotations.get(&tab.0)?.targets.last()
+        self.annotations.get(&tab.0)?.selection().last()
     }
 
     /// The connection that picked is gone, and its picks with it.
@@ -614,26 +742,33 @@ impl NotesFrame {
         self.annotations.entry(tab.0.clone()).or_default().picker = MovePicker::Armed;
     }
 
-    pub(crate) fn previous_target(&self, tab: &Tab) -> Option<&TargetBox> {
-        self.annotations.get(&tab.0)?.targets.iter().rev().nth(1)
+    fn previous_selection(&self, tab: &Tab) -> Option<&[TargetBox]> {
+        Some(
+            self.annotations
+                .get(&tab.0)?
+                .selections
+                .iter()
+                .rev()
+                .nth(1)?,
+        )
     }
 
     fn undo_move(&mut self, tab: &Tab, revision: Option<u64>) {
         let Some(annotation) = self.annotations.get_mut(&tab.0) else {
             return;
         };
-        annotation.targets.pop();
-        let state = match annotation.targets.last() {
-            Some(target) if Some(target.revision) == revision => PickerState::Picked {
-                reference: target.reference.clone(),
-                revision: target.revision,
-            },
-            _ => {
-                annotation.targets.clear();
-                PickerState::Picking
-            }
-        };
-        self.picker.insert(tab.0.clone(), state);
+        if annotation.selections.len() < 2 {
+            return;
+        }
+        annotation.selections.pop();
+        if annotation
+            .selection()
+            .last()
+            .is_some_and(|target| Some(target.revision) != revision)
+        {
+            annotation.selections.clear();
+        }
+        self.picker.insert(tab.0.clone(), annotation.picker_state());
     }
 
     pub fn capture(&self, id: &str) -> Option<&Arc<Vec<u8>>> {
@@ -734,6 +869,17 @@ impl NotesFrame {
             return Some(MarkerOutline::Picked {
                 r#ref: reference.clone(),
                 revision: *revision,
+                others: self
+                    .annotations
+                    .get(&tab.0)
+                    .map_or_else(Vec::new, |annotation| {
+                        let selection = annotation.selection();
+                        selection
+                            .iter()
+                            .take(selection.len().saturating_sub(1))
+                            .map(|target| target.reference.clone())
+                            .collect()
+                    }),
             });
         }
         let opened = &self.opened_on(tab)?.note;
@@ -855,39 +1001,32 @@ impl NotesFrame {
                 tab,
                 reference,
                 revision,
+                extend,
             } => match self.picker.get(tab) {
                 Some(PickerState::Picking | PickerState::Picked { .. })
                     if self.picker.get(tab) == Some(&PickerState::Picking)
                         || self.annotations.get(tab).is_some_and(Annotation::armed) =>
                 {
-                    if let Event::Picked { bounds, .. } = event
+                    let state = if let Event::Picked { bounds, .. } = event
                         && let Some(annotation) = self.annotations.get_mut(tab)
                     {
-                        annotation.pick_ended();
-                        annotation.picks += 1;
-                        let target = TargetBox {
-                            reference: reference.into(),
-                            revision,
-                            bounds: *bounds,
-                            scrolls: annotation.clicked,
-                        };
-                        match annotation.targets.last_mut() {
-                            Some(last)
-                                if (&last.reference, last.revision, last.bounds)
-                                    == (&target.reference, revision, *bounds) =>
-                            {
-                                *last = target;
-                            }
-                            _ => annotation.targets.push(target),
-                        }
-                    }
-                    self.picker.insert(
-                        tab.to_owned(),
+                        annotation.picked(
+                            TargetBox {
+                                reference: reference.into(),
+                                revision,
+                                bounds: *bounds,
+                                scrolls: annotation.clicked,
+                            },
+                            extend,
+                        );
+                        annotation.picker_state()
+                    } else {
                         PickerState::Picked {
                             reference: reference.to_owned(),
                             revision,
-                        },
-                    );
+                        }
+                    };
+                    self.picker.insert(tab.to_owned(), state);
                 }
                 Some(PickerState::Cancelling) => {
                     self.picker.remove(tab);
@@ -952,6 +1091,38 @@ impl NotesFrame {
         {
             repick.picking = false;
         }
+    }
+}
+
+async fn create_draft(
+    client: &mut Client,
+    tab: &Tab,
+    first: Option<&str>,
+    reference: &str,
+    revision: u64,
+    text: &str,
+) -> Result<String> {
+    let mut screenshot = true;
+    loop {
+        let saved = match first {
+            Some(first) => {
+                client
+                    .notes()
+                    .create_grouped_note(first, tab, reference, revision, text, screenshot)
+                    .await
+            }
+            None => {
+                client
+                    .notes()
+                    .create_note(tab, reference, revision, text, screenshot)
+                    .await
+            }
+        };
+        // A missing reply does not tell us whether the draft was saved.
+        if !screenshot || !matches!(&saved, Err(clast_browser_sdk::Error::Service(_))) {
+            return saved.map(|note| note.note);
+        }
+        screenshot = false;
     }
 }
 
@@ -1095,21 +1266,28 @@ impl Session {
                 return Ok(());
             }
             NotesAction::UndoMove(tab) => {
-                let Some(previous) = self.notes.previous_target(&tab) else {
+                let Some(previous) = self.notes.previous_selection(&tab) else {
                     return Ok(());
                 };
-                let scope = clast_browser_sdk::SnapshotScope {
-                    root: Some(clast_browser_sdk::Target::Ref(previous.reference.clone())),
-                    depth: Some(0),
-                    ..Default::default()
-                };
-                let revision = self
-                    .tabs
-                    .requests()
-                    .snapshot_scoped(&tab, scope)
-                    .await
-                    .ok()
-                    .map(|snap| snap.revision);
+                let mut revision = None;
+                for target in previous {
+                    let scope = clast_browser_sdk::SnapshotScope {
+                        root: Some(clast_browser_sdk::Target::Ref(target.reference.clone())),
+                        depth: Some(0),
+                        ..Default::default()
+                    };
+                    revision = self
+                        .tabs
+                        .requests()
+                        .snapshot_scoped(&tab, scope)
+                        .await
+                        .ok()
+                        .map(|snap| snap.revision)
+                        .filter(|revision| *revision == target.revision);
+                    if revision.is_none() {
+                        break;
+                    }
+                }
                 self.notes.undo_move(&tab, revision);
                 self.schedule_markers();
                 return Ok(());
@@ -1197,27 +1375,21 @@ impl Session {
                 let Some(PickerState::Picked {
                     reference,
                     revision,
-                }) = self.notes.picker(&tab)
+                }) = self.notes.picker.get(&tab.0)
                 else {
                     return Ok(());
                 };
-                // Pinned with a screenshot of the element (#822), so the
-                // agent sees what was picked. A failed capture never costs
-                // the person their note: it is pinned without one, and only
-                // an error that also fails that attempt surfaces.
-                if self
-                    .tabs
-                    .requests()
-                    .notes()
-                    .create_note(&tab, reference, *revision, &text, true)
-                    .await
-                    .is_err()
-                {
-                    self.tabs
-                        .requests()
-                        .notes()
-                        .create_note(&tab, reference, *revision, &text, false)
-                        .await?;
+                let requests = self.tabs.requests();
+                if let Some(annotation) = self.notes.annotations.get_mut(&tab.0) {
+                    if let Err(error) = annotation.queue(requests, &tab, &text).await {
+                        self.notes
+                            .picker
+                            .insert(tab.0.clone(), annotation.picker_state());
+                        self.refresh_notes().await;
+                        return Err(error);
+                    }
+                } else {
+                    create_draft(requests, &tab, None, reference, *revision, &text).await?;
                 }
                 self.notes.picker.remove(&tab.0);
                 if self
@@ -1872,7 +2044,8 @@ mod tests {
             frame.outline(&t1, Some("n1")),
             Some(MarkerOutline::Picked {
                 r#ref: "e4".into(),
-                revision: 3
+                revision: 3,
+                others: Vec::new(),
             })
         );
         frame.picker.insert("t1".into(), PickerState::Picking);
@@ -2004,6 +2177,7 @@ mod tests {
                 height: 1.,
             },
             revision: 1,
+            extend: false,
         };
         let ended = Event::PickCancelled { tab: "t1".into() };
         // It can be of the page before this one, whose pick goes on.
@@ -2237,6 +2411,7 @@ mod tests {
             tab: "a".into(),
             r#ref: name.into(),
             revision: 7,
+            extend: false,
             bounds: Bounds {
                 x,
                 y: 10.,
@@ -2255,7 +2430,7 @@ mod tests {
             state != before,
             "a repeat pick must reach the focused editor"
         );
-        assert!(state.previous_target(&tab).is_none());
+        assert!(state.previous_selection(&tab).is_none());
         state.apply_picker_event(&pick("second", 200.));
         assert!(
             matches!(state.picker(&tab), Some(PickerState::Picked { reference, .. }) if reference == "second")
@@ -2272,6 +2447,135 @@ mod tests {
         assert_eq!(state.picker(&tab), Some(&PickerState::Picking));
     }
 
+    #[test]
+    fn annotation_toggles_targets_and_plain_clicks_replace_only_the_last() {
+        let mut frame = NotesFrame::default();
+        let tab = Tab("a".into());
+        frame.picker.insert(tab.0.clone(), PickerState::Picking);
+        let pick = |frame: &mut NotesFrame, reference: &str, extend| {
+            frame.arm_move(&tab);
+            frame.apply_picker_event(&Event::Picked {
+                tab: tab.0.clone(),
+                r#ref: reference.into(),
+                bounds: Bounds {
+                    x: 10.,
+                    y: 10.,
+                    width: 40.,
+                    height: 20.,
+                },
+                revision: 1,
+                extend,
+            });
+        };
+        let selected = |frame: &NotesFrame| {
+            frame.annotations["a"]
+                .selection()
+                .iter()
+                .map(|target| target.reference.clone())
+                .collect::<Vec<_>>()
+        };
+        pick(&mut frame, "e1", false);
+        pick(&mut frame, "e1", true);
+        assert_eq!(
+            selected(&frame),
+            ["e1"],
+            "a selection keeps its only target"
+        );
+        pick(&mut frame, "e2", true);
+        pick(&mut frame, "e3", true);
+        pick(&mut frame, "e1", false);
+        assert_eq!(selected(&frame), ["e1", "e2", "e3"]);
+        assert_eq!(frame.annotations["a"].moves(), 2);
+        pick(&mut frame, "e2", true);
+        assert_eq!(selected(&frame), ["e1", "e3"]);
+        frame.undo_move(&tab, Some(1));
+        assert_eq!(selected(&frame), ["e1", "e2", "e3"]);
+        pick(&mut frame, "e4", false);
+        assert_eq!(selected(&frame), ["e1", "e2", "e4"]);
+        assert_eq!(frame.target(&tab).unwrap().reference, "e4");
+        assert_eq!(
+            frame.outline(&tab, None),
+            Some(MarkerOutline::Picked {
+                r#ref: "e4".into(),
+                revision: 1,
+                others: vec!["e1".into(), "e2".into()],
+            })
+        );
+        frame.undo_move(&tab, None);
+        assert!(
+            selected(&frame).is_empty(),
+            "a stale ref invalidates the selection"
+        );
+    }
+
+    #[test]
+    fn a_partly_added_selection_retries_only_the_unsaved_drafts_in_the_same_group() {
+        let mut annotation = Annotation::default();
+        let target = |reference: &str| TargetBox {
+            reference: reference.into(),
+            revision: 1,
+            bounds: Bounds {
+                x: 10.,
+                y: 10.,
+                width: 40.,
+                height: 20.,
+            },
+            scrolls: 0,
+        };
+        for reference in ["e1", "e2", "e3"] {
+            annotation.picked(target(reference), true);
+        }
+        let next = |annotation: &Annotation| {
+            annotation
+                .next_draft("Match heights")
+                .map(|(target, first, text)| {
+                    (
+                        target.reference.clone(),
+                        first.map(str::to_owned),
+                        text.to_owned(),
+                    )
+                })
+        };
+        assert_eq!(
+            next(&annotation),
+            Some(("e1".into(), None, "Match heights".into()))
+        );
+        annotation.drafted("n1".into(), "Match heights");
+        let error = annotation.add_refused(clast_browser_sdk::Error::Service(
+            clast_browser_sdk::ErrorBody {
+                code: ErrorCode::BadRequest,
+                message: "Please retry.".into(),
+            },
+        ));
+        assert!(
+            error.to_string().contains("Added 1 of 3 elements."),
+            "{error}"
+        );
+        assert_eq!(annotation.moves(), 0, "Undo cannot restore an added draft");
+        let remaining = |annotation: &Annotation| {
+            annotation
+                .selection()
+                .iter()
+                .map(|target| target.reference.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(remaining(&annotation), ["e2", "e3"]);
+        annotation.picked(target("e1"), true);
+        assert_eq!(remaining(&annotation), ["e2", "e3"]);
+        assert_eq!(
+            next(&annotation),
+            Some(("e2".into(), Some("n1".into()), "Match heights".into()))
+        );
+        annotation.drafted("n2".into(), "Match heights");
+        assert_eq!(
+            next(&annotation),
+            Some(("e3".into(), Some("n1".into()), "Match heights".into()))
+        );
+        annotation.drafted("n3".into(), "Match heights");
+        assert!(remaining(&annotation).is_empty());
+        assert!(next(&annotation).is_none());
+    }
+
     /// #352: a watched page does not say where a scroll moved its elements.
     #[test]
     fn a_target_is_placed_only_while_the_page_stays_as_it_was_at_its_click() {
@@ -2281,6 +2585,7 @@ mod tests {
             tab: "a".into(),
             r#ref: name.into(),
             revision: 7,
+            extend: false,
             bounds: Bounds {
                 x: 10.,
                 y: 10.,
@@ -2322,6 +2627,7 @@ mod tests {
             tab: tab.0.clone(),
             r#ref: name.into(),
             revision: 7,
+            extend: false,
             bounds: Bounds {
                 x: 10.,
                 y: 10.,
@@ -2367,6 +2673,7 @@ mod tests {
             tab: "t1".into(),
             r#ref: "e42".into(),
             revision: 7,
+            extend: false,
             bounds: Bounds {
                 x: 0.,
                 y: 0.,
@@ -2402,6 +2709,7 @@ mod tests {
             tab: "t1".into(),
             r#ref: "e43".into(),
             revision: 7,
+            extend: false,
             bounds: Bounds {
                 x: 0.,
                 y: 0.,

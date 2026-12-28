@@ -820,6 +820,7 @@ async fn relay(
                 r#ref,
                 bounds: b,
                 revision,
+                extend,
                 ..
             } => HostEvent::Picked {
                 r#ref,
@@ -831,6 +832,7 @@ async fn relay(
                 },
                 revision,
                 anchor: Some(FAKE_ANCHOR.into()),
+                extend,
             },
             TabEventKind::PickCancelled => HostEvent::PickCancelled,
             _ => continue,
@@ -1754,6 +1756,7 @@ async fn note_markers_outline_an_opened_note_or_the_picked_element() {
             Some(MarkerOutline::Picked {
                 r#ref: r#ref.clone(),
                 revision,
+                others: Vec::new(),
             }),
         )
         .await
@@ -1771,12 +1774,87 @@ async fn note_markers_outline_an_opened_note_or_the_picked_element() {
             .set_note_markers_outlined(
                 &tab,
                 std::slice::from_ref(&note),
-                Some(MarkerOutline::Picked { r#ref, revision }),
+                Some(MarkerOutline::Picked {
+                    r#ref,
+                    revision,
+                    others: Vec::new(),
+                }),
             )
             .await
             .unwrap();
         assert!(last_markers().iter().all(|marker| !marker.outline));
     }
+    host.quit().await;
+}
+
+#[tokio::test]
+async fn note_markers_outline_and_number_the_picked_group_in_order() {
+    let env = start().await;
+    let token = env.hosted_workspace().await;
+    let host = env.host(&token).await;
+    let mut client = env.client(&token).await;
+    let mut events = env.client(&token).await.subscribe().await.unwrap();
+    let tab = client.open_tab(None).await.unwrap();
+    let local_revision = host.revision(&tab.0).await;
+    let mut selected = Vec::new();
+    let mut revision = 0;
+    for (index, reference) in ["e12", "e2", "e10"].into_iter().enumerate() {
+        host.sender
+            .event(
+                &tab.0,
+                HostEvent::Picked {
+                    r#ref: reference.into(),
+                    bounds: clast_browser_sdk::Bounds {
+                        x: 10.,
+                        y: 10.,
+                        width: 40.,
+                        height: 20.,
+                    },
+                    revision: local_revision,
+                    anchor: None,
+                    extend: index != 0,
+                },
+            )
+            .await
+            .unwrap();
+        let Event::Picked {
+            r#ref,
+            revision: picked_revision,
+            extend,
+            ..
+        } = next_event(&mut events, |e| matches!(e, Event::Picked { .. })).await
+        else {
+            unreachable!()
+        };
+        assert_eq!(extend, index != 0);
+        revision = picked_revision;
+        selected.push(r#ref);
+    }
+    let r#ref = selected.pop().unwrap();
+    let reply = client
+        .notes()
+        .set_note_markers_outlined(
+            &tab,
+            &["1".into()],
+            Some(MarkerOutline::Picked {
+                r#ref,
+                revision,
+                others: selected,
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply.missing, ["1"], "a selection number is not a note");
+    let Some(HostOp::SetMarkers { markers }) = host.calls().pop() else {
+        panic!("expected marker replacement");
+    };
+    assert_eq!(
+        markers
+            .iter()
+            .map(|m| (m.r#ref.as_str(), m.note.as_str(), m.outline))
+            .collect::<Vec<_>>(),
+        [("e12", "1", true), ("e2", "2", true), ("e10", "3", true)]
+    );
     host.quit().await;
 }
 
@@ -2199,6 +2277,7 @@ async fn what_an_app_holds_is_hidden_in_replies_about_the_tab() {
                     },
                     revision: 1,
                     anchor: Some(FAKE_ANCHOR.replace("Project settings", "Key Hunter22")),
+                    extend: false,
                 }],
                 _ => vec![],
             };
@@ -5220,6 +5299,7 @@ async fn a_driven_hosted_tab_is_captured_at_the_persons_rate() {
         x: 1.0,
         y: 1.0,
         count: 1,
+        extend: false,
     };
     let count = || shots.load(Ordering::SeqCst);
 
@@ -5350,6 +5430,7 @@ fn click() -> DriveInput {
         x: 1.0,
         y: 1.0,
         count: 1,
+        extend: false,
     }
 }
 

@@ -83,7 +83,12 @@ impl Env {
 }
 
 fn click(x: f64, y: f64) -> DriveInput {
-    DriveInput::Click { x, y, count: 1 }
+    DriveInput::Click {
+        x,
+        y,
+        count: 1,
+        extend: false,
+    }
 }
 
 fn code<T: std::fmt::Debug>(result: clast_browser_sdk::Result<T>) -> Option<ErrorCode> {
@@ -589,6 +594,7 @@ async fn bad_input_and_agents_are_refused_before_any_takeover() {
             x: 1.0,
             y: 1.0,
             count: 3,
+            extend: false,
         },
         DriveInput::Text {
             text: String::new(),

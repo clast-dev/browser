@@ -1,4 +1,7 @@
-use std::cell::{Cell, RefCell};
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashSet,
+};
 
 use clast_browser_engine::{
     Bounds, EngineError, MAX_ANCHOR, MarkerPlacement, MarkerTarget, PickedRefs, Result, TabEvent,
@@ -7,6 +10,7 @@ use clast_browser_engine::{
 use objc2::rc::{Retained, Weak};
 use objc2::runtime::{NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{DefinedClass, MainThreadOnly, Message, define_class, msg_send};
+use objc2_app_kit::{NSEvent, NSEventModifierFlags};
 use objc2_foundation::NSString;
 use objc2_web_kit::{
     WKContentWorld, WKScriptMessage, WKScriptMessageHandler, WKUserContentController, WKUserScript,
@@ -37,6 +41,7 @@ pub(super) struct PickerState {
     /// The person's buttons that are down for a pick, each with its pick. It
     /// has none for a later press of the click that ended one.
     pressed: RefCell<Vec<(isize, Option<u64>)>>,
+    keys: RefCell<HashSet<u16>>,
     /// The newest press was such a one.
     took: Cell<bool>,
     picked: RefCell<PickedRefs>,
@@ -61,6 +66,8 @@ enum Outcome {
         y: f64,
         width: f64,
         height: f64,
+        #[serde(default)]
+        extend: bool,
     },
     Cancel,
 }
@@ -114,6 +121,7 @@ impl Picker {
             events,
             active: Cell::new(None),
             pressed: RefCell::default(),
+            keys: RefCell::default(),
             took: Cell::default(),
             picked: RefCell::default(),
             markers: Markers::default(),
@@ -223,11 +231,51 @@ impl Picker {
     }
 
     /// Has pick `id` pick what is at the viewport point, unless it is over.
-    pub(super) fn pick(&self, view: &WKWebView, id: u64, [x, y]: [f64; 2]) {
+    pub(super) fn pick(&self, view: &WKWebView, id: u64, [x, y]: [f64; 2], extend: bool) {
         if self.matches(id) {
-            let script = format!("globalThis.__clastPicker?.pick({id}, {x}, {y}) ?? 'ok'");
+            let script =
+                format!("globalThis.__clastPicker?.pick({id}, {x}, {y}, {extend}) ?? 'ok'");
             page::evaluate_script(view, &script, |_| {});
         }
+    }
+
+    pub(super) fn key_down(&self, view: &WKWebView, event: &NSEvent) -> bool {
+        let state = self.ivars();
+        let mut keys = state.keys.borrow_mut();
+        let code = event.keyCode();
+        if event.isARepeat() && keys.contains(&code) {
+            return true;
+        }
+        keys.remove(&code);
+        let Some(active) = state.active.get() else {
+            return false;
+        };
+        let flags = event.modifierFlags();
+        if flags.intersects(
+            NSEventModifierFlags::Command
+                | NSEventModifierFlags::Control
+                | NSEventModifierFlags::Option,
+        ) {
+            return false;
+        }
+        let name = match code {
+            36 | 76 => "Enter",
+            123 => "ArrowLeft",
+            124 => "ArrowRight",
+            125 => "ArrowDown",
+            126 => "ArrowUp",
+            _ => return false,
+        };
+        keys.insert(code);
+        let id = active.id;
+        let extend = flags.contains(NSEventModifierFlags::Shift);
+        let script = format!("globalThis.__clastPicker?.key({id}, '{name}', {extend}) ?? 'ok'");
+        page::evaluate_script(view, &script, |_| {});
+        true
+    }
+
+    pub(super) fn key_up(&self, event: &NSEvent) -> bool {
+        self.ivars().keys.borrow_mut().remove(&event.keyCode())
     }
 
     pub(super) fn invalidate(&self, view: &WKWebView) {
@@ -338,6 +386,7 @@ impl Picker {
                     y,
                     width,
                     height,
+                    extend,
                 },
                 Some(reference),
             ) => {
@@ -369,6 +418,7 @@ impl Picker {
                     },
                     revision: active.revision,
                     anchor,
+                    extend,
                 }
             }
             _ => TabEventKind::PickCancelled,

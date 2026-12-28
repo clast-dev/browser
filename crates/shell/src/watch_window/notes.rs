@@ -109,6 +109,7 @@ struct Editor {
     boundaries: Vec<SharedString>,
     /// The person chose Add or Cancel.
     settled: bool,
+    partly_added: bool,
 }
 
 struct Viewer {
@@ -126,8 +127,9 @@ impl Editor {
 
     fn settle(&mut self, settled: bool, cx: &mut App) {
         self.settled = settled;
-        self.input
-            .update(cx, |input, cx| input.set_readonly(settled, cx));
+        self.input.update(cx, |input, cx| {
+            input.set_readonly(settled || self.partly_added, cx)
+        });
     }
 }
 
@@ -579,19 +581,27 @@ impl WatchWindow {
             return;
         };
         let (picks, moves) = (annotation.picks, annotation.moves());
+        let partly_added = annotation.partly_added();
         let target = notes.target(&self.tab).cloned();
         // The worker still answers what it had when the watch ended.
         if self.ended.is_some() || target.is_none() && self.notes.editor.is_none() {
             return;
         }
         let editor = self.notes.editor.get_or_insert_with(|| Editor {
-            input: cx.new(|cx| TextareaState::new(window, cx).placeholder("Write a note…")),
+            input: cx.new(|cx| {
+                TextareaState::new(window, cx).placeholder("Write a note… Shift-click to add")
+            }),
             target: None,
             picks: 0,
             boundaries: Vec::new(),
             settled: false,
+            partly_added: false,
         });
-        let changed = editor.target != target;
+        if editor.partly_added != partly_added {
+            editor.partly_added = partly_added;
+            editor.settle(editor.settled, cx);
+        }
+        let changed = editor.target != target || editor.boundaries.len() != moves;
         if changed {
             let text = editor.input.read(cx).value();
             editor.boundaries.resize(moves, text);
@@ -830,6 +840,13 @@ impl WatchWindow {
         let empty = editor.unfinished(cx).is_none();
         let can_change = self.can_change_note();
         let can_undo = can_change && !editor.boundaries.is_empty();
+        let selected = self
+            .notes
+            .frame
+            .notes()
+            .annotations
+            .get(&self.tab.0)
+            .map_or(0, |a| a.selected());
         let button = |id: &'static str, label: &'static str| {
             let button = Button::new(id).debug_selector(|| id.into()).label(label);
             match tight {
@@ -881,6 +898,19 @@ impl WatchWindow {
                     view.undo_move(window, cx);
                 }
             }))
+            .capture_key_down(cx.listener(|view, event: &gpui::KeyDownEvent, window, cx| {
+                let key = &event.keystroke;
+                let modifiers = key.modifiers;
+                if key.key == "p"
+                    && modifiers.control
+                    && modifiers.alt
+                    && !modifiers.shift
+                    && !modifiers.platform
+                {
+                    view.focus.focus(window, cx);
+                    cx.stop_propagation();
+                }
+            }))
             .on_key_down(cx.listener(|view, event: &gpui::KeyDownEvent, window, cx| {
                 // One of its buttons has the keys.
                 if event.keystroke.key == "escape" {
@@ -888,11 +918,12 @@ impl WatchWindow {
                     view.cancel_pick(window, cx);
                 }
             }))
+            .children((selected > 1).then(|| div().text_sm().child(format!("{selected} elements"))))
             .child(
                 div().flex_1().min_h(theme::ui(20.)).child(
                     Textarea::new(&editor.input)
                         .aria_label("Note text")
-                        .readonly(editor.settled)
+                        .readonly(editor.settled || editor.partly_added)
                         .h(relative(1.))
                         .w_full(),
                 ),

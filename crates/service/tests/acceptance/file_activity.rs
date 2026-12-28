@@ -757,6 +757,7 @@ async fn chromium_says_whether_a_person_had_the_tab_that_asks() {
         x: 30.0,
         y: 18.0,
         count: 1,
+        extend: false,
     };
     for by_person in [false, true] {
         match by_person {

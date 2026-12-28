@@ -236,7 +236,7 @@ fn key(window: &NSWindow, c: &str, code: u16, modifiers: NSEventModifierFlags) {
     // The note editor handles its commands in an application event monitor,
     // before the window's responder chain, even in a background fixture.
     let editor_command = modifiers.contains(NSEventModifierFlags::Command)
-        && matches!(c, "z" | "\r")
+        && matches!(c, "p" | "z" | "\r")
         && field_editor(window).is_some();
     if crate::native_focus::focus_tests_enabled() || editor_command {
         NSApplication::sharedApplication(MainThreadMarker::new().unwrap()).sendEvent(&event);
@@ -1122,6 +1122,42 @@ async fn native_picker_queues_a_note_and_draws_its_marker(
         key(&native, "v", 9, NSEventModifierFlags::Command);
     }
     let first = picking(cx).unwrap();
+    javascript(
+        &page,
+        "document.querySelector('button').focus({ preventScroll: true }); 'ok'",
+    )
+    .await;
+    key(
+        &native,
+        "p",
+        35,
+        NSEventModifierFlags::Command | NSEventModifierFlags::Option,
+    );
+    wait_for(cx, "Pick Again gives WebKit the keys", |_| {
+        page_has_focus(&page).then_some(())
+    })
+    .await;
+    key(&native, "\r", 36, NSEventModifierFlags::Shift);
+    wait_for(
+        cx,
+        "Shift+Enter picks and returns focus to the composer",
+        |cx| {
+            let next = picking(cx)?;
+            (matches!(next, PickerState::Picked { .. })
+                && next != first
+                && editing().as_deref() == Some("Check the counter heading"))
+            .then_some(())
+        },
+    )
+    .await;
+    wait_for_next_frame(cx, window).await;
+    capture_note_state(cx, &native, "note-group-composing").await;
+    key(&native, "z", 6, NSEventModifierFlags::Command);
+    wait_for(cx, "Undo restores the first pick", |cx| {
+        (picking(cx).as_ref() == Some(&first)).then_some(())
+    })
+    .await;
+    wait_for_next_frame(cx, window).await;
     let point = javascript(&page, "(() => { const r = document.querySelector('button').getBoundingClientRect(); return [r.x + 5, r.y + 5].join(','); })()").await;
     let (x, y) = point.split_once(',').unwrap();
     if !native.isKeyWindow() {

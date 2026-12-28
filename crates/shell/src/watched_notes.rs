@@ -224,11 +224,11 @@ impl Annotator {
         let done = match work {
             Work::Command(Command::Act(action)) => self.act(action).await,
             Work::Command(Command::Input(input)) => {
-                let click = matches!(input, DriveInput::Click { .. });
+                let chooses = chooses_target(&input);
                 match self.input(input).await {
                     // The refusal is written for an agent. A click that does
                     // nothing says why, and a move or a scroll does not.
-                    Err(error) if error.code() == Some(ErrorCode::DialogOpen) => match click {
+                    Err(error) if error.code() == Some(ErrorCode::DialogOpen) => match chooses {
                         true => Err(Error::Service(ErrorBody {
                             code: ErrorCode::DialogOpen,
                             message: DIALOG_OPEN.into(),
@@ -349,7 +349,7 @@ impl Annotator {
                     .await
                     .map(drop)
             }
-            DriveInput::Click { .. } => {
+            input if chooses_target(&input) => {
                 if self.clicked || !self.session.notes.picking(&self.tab) {
                     return Ok(());
                 }
@@ -370,6 +370,7 @@ impl Annotator {
                 self.moved |= self.session.notes.scrolled(&self.tab);
                 self.drive(input).await
             }
+            DriveInput::Key { .. } if !self.session.notes.picking(&self.tab) => Ok(()),
             input => self.drive(input).await,
         }
     }
@@ -409,4 +410,16 @@ impl Annotator {
             }
         }
     }
+}
+
+fn chooses_target(input: &DriveInput) -> bool {
+    matches!(input, DriveInput::Click { .. })
+        || matches!(input, DriveInput::Key { key } if matches!(key.as_str(), "Enter" | "Shift+Enter"))
+}
+
+pub(super) fn pick_key(key: &str) -> bool {
+    matches!(
+        key.strip_prefix("Shift+").unwrap_or(key),
+        "ArrowUp" | "ArrowDown" | "ArrowLeft" | "ArrowRight" | "Enter"
+    )
 }

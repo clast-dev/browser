@@ -14,7 +14,7 @@ use std::rc::Rc;
 
 use super::{
     Shell,
-    page_slot::{chrome_view, round_corners, slot_frame},
+    page_slot::{chrome_view, focus_chrome, round_corners, slot_frame},
     theme,
     watch::InputMonitor,
 };
@@ -98,6 +98,7 @@ define_class!(
 
 pub(super) struct Composer {
     card: Retained<Card>,
+    count: Retained<NSTextField>,
     undo: Retained<NSButton>,
     add: Retained<NSButton>,
     target: Option<TargetBox>,
@@ -125,7 +126,7 @@ impl Composer {
         Some(self.card.ivars().text().trim().to_owned()).filter(|text| !text.is_empty())
     }
 
-    fn new(chrome: &NSView, tab: Tab, cx: &mut Context<Shell>) -> Self {
+    fn new(chrome: &NSView, tab: Tab, window: &Window, cx: &mut Context<Shell>) -> Self {
         let mtm = MainThreadMarker::new().expect("AppKit layout");
         let shell = cx.weak_entity();
         let app = cx.to_async();
@@ -140,7 +141,17 @@ impl Composer {
             NSSize::new(WIDTH - 20., 60.),
         ));
         field.setUsesSingleLineMode(false);
-        field.setPlaceholderString(Some(&NSString::from_str("Write a note…")));
+        field.setPlaceholderString(Some(&NSString::from_str(
+            "Write a note… Shift-click to add",
+        )));
+        field.setToolTip(Some(&NSString::from_str(
+            "Shift-click to add or remove elements. ⌥⌘P picks with the keyboard.",
+        )));
+        let count = NSTextField::labelWithString(&NSString::from_str(""), mtm);
+        count.setFrame(NSRect::new(
+            NSPoint::new(10., 88.),
+            NSSize::new(WIDTH - 20., 19.),
+        ));
         let card = Card::alloc(mtm).set_ivars(Editor {
             field,
             send,
@@ -153,6 +164,7 @@ impl Composer {
         theme::set_layer_color(&card, theme::SURFACE_2, false);
         theme::set_layer_color(&card, theme::LINE_STRONG, true);
         card.addSubview(&card.ivars().field);
+        card.addSubview(&count);
         let button = |label: &str, action, x| {
             // SAFETY: Each selector is a one-button action on Card above.
             let button = unsafe {
@@ -172,6 +184,9 @@ impl Composer {
         let add = button("Add", sel!(addNote:), 190.);
         chrome.addSubview_positioned_relativeTo(&card, NSWindowOrderingMode::Above, None);
         let view = card.clone();
+        let shell = cx.weak_entity();
+        let window = window.window_handle();
+        let app = cx.to_async();
         let keys = InputMonitor::new(NSEventMask::KeyDown, move |event| {
             if view.isHidden()
                 || view.window().map(|w| w.windowNumber()) != Some(event.windowNumber())
@@ -191,6 +206,24 @@ impl Composer {
                 || flags.contains(NSEventModifierFlags::Shift)
             {
                 return false;
+            }
+            if flags.contains(NSEventModifierFlags::Option)
+                && !flags.contains(NSEventModifierFlags::Control)
+                && event
+                    .charactersIgnoringModifiers()
+                    .is_some_and(|s| s.to_string().eq_ignore_ascii_case("p"))
+            {
+                let _ = window.update(&mut app.clone(), |_, window, cx| {
+                    let _ = shell.update(cx, |shell, cx| {
+                        if shell.watched_notes().is_some() {
+                            focus_chrome(window);
+                            shell.focus.focus(window, cx);
+                        } else {
+                            shell.focus_page(window, cx);
+                        }
+                    });
+                });
+                return true;
             }
             if event.keyCode() == 36 {
                 editor.add();
@@ -243,6 +276,7 @@ impl Composer {
             outline,
             observer,
             card,
+            count,
             undo,
             add,
             target: None,
@@ -302,7 +336,12 @@ impl Shell {
         let Some(annotation) = notes.annotations.get(&tab.0) else {
             return;
         };
-        let (picks, moves) = (annotation.picks, annotation.moves());
+        let (picks, moves, selected, partly_added) = (
+            annotation.picks,
+            annotation.moves(),
+            annotation.selected(),
+            annotation.partly_added(),
+        );
         let target = notes.target(tab).cloned();
         if target.is_none() && !self.note_editors().contains_key(&tab.0) {
             return;
@@ -313,20 +352,32 @@ impl Shell {
         let editor = self
             .note_editors_mut()
             .entry(tab.0.clone())
-            .or_insert_with(|| Composer::new(chrome, tab.clone(), cx));
+            .or_insert_with(|| Composer::new(chrome, tab.clone(), window, cx));
         let changed = editor.target != target;
-        let focus = changed || editor.picks != picks || editor.card.isHidden();
-        editor.picks = picks;
         let controls = editor.card.ivars();
+        let history_changed = controls.boundaries.borrow().len() != moves;
+        let focus = changed || history_changed || editor.picks != picks || editor.card.isHidden();
+        editor.picks = picks;
+        controls
+            .boundaries
+            .borrow_mut()
+            .resize_with(moves, || controls.text());
         if changed {
             editor.outline.set(None);
-            // Going back must reveal the text from the earlier move, not
-            // replace it with what was typed after that move.
-            controls
-                .boundaries
-                .borrow_mut()
-                .resize_with(moves, || controls.text());
             editor.target.clone_from(&target);
+        }
+        if controls.field.isEditable() == partly_added {
+            controls.field.setEditable(!partly_added);
+        }
+        controls.field.setFrameSize(NSSize::new(
+            WIDTH - 20.,
+            if selected > 1 { 41. } else { 60. },
+        ));
+        editor.count.setHidden(selected < 2);
+        if selected > 1 {
+            editor
+                .count
+                .setStringValue(&NSString::from_str(&format!("{selected} elements")));
         }
         editor.undo.setEnabled(moves > 0);
         editor.add.setEnabled(target.is_some());

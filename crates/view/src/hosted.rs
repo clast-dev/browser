@@ -821,6 +821,7 @@ impl HostedViews {
                 bounds,
                 revision,
                 anchor,
+                extend,
             } => HostEvent::Picked {
                 r#ref,
                 bounds: Bounds {
@@ -831,6 +832,7 @@ impl HostedViews {
                 },
                 revision: revision + base,
                 anchor,
+                extend,
             },
             TabEventKind::PickCancelled => HostEvent::PickCancelled,
             TabEventKind::NoteAnchorLost => HostEvent::NoteAnchorLost,
