@@ -684,10 +684,11 @@ impl SessionsView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let answer = |delete: bool| {
+            let about = row.id.clone();
             cx.listener(move |view: &mut Self, click: &ClickEvent, _, cx| {
                 // The second of a double click would answer the next question,
-                // about another space.
-                if click.click_count() > 1 {
+                // and the keys can ask about another space before this draws.
+                if click.click_count() > 1 || view.deleting() != Some(about.as_str()) {
                     return;
                 }
                 let change = view.delete_space(delete, cx);
@@ -695,6 +696,11 @@ impl SessionsView {
             })
         };
         div()
+            // A press on a button of one question never answers the next one.
+            .id(SharedString::from(format!(
+                "delete-{}@{}",
+                row.id, row.created_ms
+            )))
             .debug_selector(|| "delete-space".to_owned())
             .flex_shrink_0()
             .flex()

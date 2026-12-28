@@ -409,7 +409,8 @@ struct Form {
     of: Option<u64>,
     input: Entity<InputState>,
     devices: Vec<Device>,
-    error: Option<String>,
+    /// The text that was refused, and why.
+    error: Option<(SharedString, String)>,
     _events: Subscription,
     _devices: Option<Task<()>>,
 }
@@ -780,7 +781,8 @@ impl ServersView {
     /// Asks where `clast-browser` is on the chosen server, if it needs that.
     pub fn name_path_of_chosen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some((id, None)) = self.target(cx)
-            && self.failure_of(id, cx).is_some_and(|f| f.needs_path)
+            && let Some(failure) = self.failure_of(id, cx)
+            && self.takes_path(id, failure, cx)
         {
             self.open_path_form(id, window, cx);
         }
@@ -795,9 +797,21 @@ impl ServersView {
         }
     }
 
-    /// The sessions of each server.
-    pub fn views(&self) -> impl Iterator<Item = &Entity<SessionsView>> {
-        self.sections.iter().map(|section| &section.sessions)
+    /// Whether the person can name where `clast-browser` is, or name another
+    /// place than before.
+    fn takes_path(&self, id: u64, failure: &Failure, cx: &App) -> bool {
+        let entry = self.servers.read(cx).entry(id);
+        failure.needs_path || entry.is_some_and(|entry| entry.server.browser.is_some())
+    }
+
+    /// The sessions of each server, and whether they are folded away.
+    pub fn views<'a>(
+        &'a self,
+        cx: &'a App,
+    ) -> impl Iterator<Item = (&'a Entity<SessionsView>, bool)> {
+        let servers = self.servers.read(cx);
+        let view = |section: &'a Section| (&section.sessions, !servers.is_open(section.id));
+        self.sections.iter().map(view)
     }
 
     fn toggle(&mut self, id: u64, cx: &mut Context<Self>) {
@@ -862,12 +876,17 @@ impl ServersView {
         cx: &mut Context<Self>,
     ) {
         let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
-        let events = cx.subscribe_in(&input, window, |view, _, event, _, cx| {
-            if matches!(event, InputEvent::PressEnter { .. }) {
-                view.submit(cx);
-            }
+        let events = cx.subscribe_in(&input, window, |view, _, event, _, cx| match event {
+            InputEvent::PressEnter { .. } => view.submit(cx),
+            InputEvent::Change => view.edited(cx),
+            InputEvent::Focus | InputEvent::Blur => {}
         });
-        input.update(cx, |input, cx| input.focus(window, cx));
+        let entry = of.and_then(|id| self.servers.read(cx).entry(id));
+        let path = entry.and_then(|entry| entry.server.browser.clone());
+        input.update(cx, |input, cx| {
+            input.set_value(path.unwrap_or_default(), window, cx);
+            input.focus(window, cx);
+        });
         self.form = Some(Form {
             of,
             input,
@@ -890,8 +909,17 @@ impl ServersView {
         if let Some(place) = neighbor(form.devices.len(), at, forward) {
             let name = form.devices[place].name.clone();
             (form.input).update(cx, |input, cx| input.set_value(name, window, cx));
-            cx.notify();
+            self.edited(cx);
         }
+    }
+
+    /// Why the last text was refused is not about this one.
+    fn edited(&mut self, cx: &mut Context<Self>) {
+        if let Some(form) = &mut self.form {
+            let text = form.input.read(cx).value();
+            form.error.take_if(|(refused, _)| *refused != text);
+        }
+        cx.notify();
     }
 
     fn submit(&mut self, cx: &mut Context<Self>) {
@@ -905,7 +933,7 @@ impl ServersView {
         });
         match (done, &mut self.form) {
             (Err(why), Some(form)) => {
-                form.error = Some(why);
+                form.error = Some((text, why));
                 cx.notify();
             }
             _ if self.layout == Layout::Page => {
@@ -1028,6 +1056,7 @@ impl ServersView {
                             input.focus(window, cx);
                         });
                     }
+                    view.edited(cx);
                 }))
                 .child(
                     div()
@@ -1079,7 +1108,7 @@ impl ServersView {
                     .rounded(theme::RADIUS_SM),
             )
             .child(match &form.error {
-                Some(why) => note(why.clone().into(), theme::WARNING),
+                Some((_, why)) => note(why.clone().into(), theme::WARNING),
                 None => note(about.into(), theme::FG_3),
             })
             .when(!form.devices.is_empty(), |form| {
@@ -1230,7 +1259,7 @@ impl ServersView {
 
     /// Why the server gives no sessions, and what the person can do.
     fn failure(&self, id: u64, failure: &Failure, cx: &mut Context<Self>) -> AnyElement {
-        let needs_path = failure.needs_path;
+        let takes_path = self.takes_path(id, failure, cx);
         div()
             .debug_selector(|| "server-failure".to_owned())
             .flex()
@@ -1259,7 +1288,7 @@ impl ServersView {
                                 ),
                         ),
                     )
-                    .when(needs_path, |buttons| {
+                    .when(takes_path, |buttons| {
                         buttons.child(
                             div().debug_selector(|| "server-path".to_owned()).child(
                                 Button::new("server-path")
@@ -1480,8 +1509,13 @@ mod tests {
             ),
         ] {
             add(&view, refused, window);
-            let error = |view: &ServersView| view.form.as_ref().unwrap().error.clone();
+            let error = |view: &ServersView| {
+                let (_, why) = view.form.as_ref()?.error.clone()?;
+                Some(why)
+            };
             assert_eq!(window.read(|cx| error(view.read(cx))).as_deref(), Some(why));
+            window.simulate_input("x");
+            assert_eq!(window.read(|cx| error(view.read(cx))), None);
         }
         window.simulate_keystrokes("escape");
         assert!(window.read(|cx| view.read(cx).form.is_none()));
@@ -1636,6 +1670,15 @@ mod tests {
         window.run_until_parked();
         let kept = servers::load(dir.path()).unwrap();
         assert_eq!(kept[0].browser.as_deref(), Some("~/bin/clast-browser"));
+        // There is something else, whatever the server says of it.
+        answer(&view, 0, failure(false), window);
+        click(window, "server-path");
+        window.simulate_input("2");
+        window.simulate_keystrokes("enter");
+        window.run_until_parked();
+        let kept = servers::load(dir.path()).unwrap();
+        assert_eq!(kept[0].browser.as_deref(), Some("~/bin/clast-browser2"));
+        events.borrow_mut().truncate(2);
         assert!(
             matches!(
                 events.take()[..],

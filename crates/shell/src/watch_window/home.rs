@@ -385,15 +385,18 @@ impl HomeWindow {
 
     /// Takes back what the person ended last, on whichever computer. Without
     /// one, as after they left the page and came back, it is the chosen
-    /// session, or the only one that is about to end.
+    /// session, or the only one that is about to end, of those that show.
     fn undo_last(&self, cx: &mut Context<Self>) {
-        let mut views = vec![self.view.clone()];
-        views.extend(self.servers.read(cx).views().cloned());
-        let last = views.iter().max_by_key(|view| view.read(cx).undo_until());
+        let mut views = vec![(&self.view, false)];
+        views.extend(self.servers.read(cx).views(cx));
+        let all = views.iter().map(|(view, _)| *view);
+        let last = all.max_by_key(|view| view.read(cx).undo_until());
         let last = last.filter(|view| view.read(cx).undo_until().is_some());
-        let chosen = || views.iter().find(|view| view.read(cx).chosen_ends(cx));
+        let shown = || views.iter().filter(|(_, folded)| !folded);
+        let shown = || shown().map(|(view, _)| *view);
+        let chosen = || shown().find(|view| view.read(cx).chosen_ends(cx));
         let only = || {
-            let mut ending = views.iter().filter(|view| view.read(cx).ending() > 0);
+            let mut ending = shown().filter(|view| view.read(cx).ending() > 0);
             ending.next().filter(|_| ending.next().is_none())
         };
         let view = last.or_else(chosen).or_else(only).cloned();
@@ -659,7 +662,7 @@ impl Render for HomeWindow {
 mod tests {
     use std::path::Path;
 
-    use gpui::{Keystroke, TestAppContext, VisualTestContext, point, px, size};
+    use gpui::{Keystroke, MouseButton, TestAppContext, VisualTestContext, point, px, size};
     use gpui_component::Root;
 
     use super::super::shown;
@@ -1059,7 +1062,7 @@ mod tests {
         assert!(undo.bottom() < px(130.), "{undo:?}");
         let left = |cx: &mut VisualTestContext| {
             home.read_with(cx, |home, cx| {
-                let there = home.servers.read(cx).views().next().unwrap().read(cx);
+                let there = home.servers.read(cx).views(cx).next().unwrap().0.read(cx);
                 (
                     home.view.read(cx).undo_until().is_some(),
                     there.undo_until().is_some(),
@@ -1102,7 +1105,7 @@ mod tests {
         let (home, _state, mut asked, cx) = open_with(["devbox", "buildbox"], cx);
         let ended = |cx: &mut VisualTestContext| {
             home.read_with(cx, |home, cx| {
-                let there = home.servers.read(cx).views().next().unwrap().read(cx);
+                let there = home.servers.read(cx).views(cx).next().unwrap().0.read(cx);
                 [home.view.read(cx), there].map(|view| view.undo_until().is_some())
             })
         };
@@ -1134,7 +1137,7 @@ mod tests {
         press(cx, "delete");
         let asks = |cx: &mut VisualTestContext| {
             home.read_with(cx, |home, cx| {
-                let there = home.servers.read(cx).views().next().unwrap().read(cx);
+                let there = home.servers.read(cx).views(cx).next().unwrap().0.read(cx);
                 [home.view.read(cx), there].map(|view| view.deleting().is_some())
             })
         };
@@ -1156,7 +1159,7 @@ mod tests {
         press(cx, "enter");
         let ends = |cx: &mut VisualTestContext| {
             home.read_with(cx, |home, cx| {
-                let there = home.servers.read(cx).views().next().unwrap().read(cx);
+                let there = home.servers.read(cx).views(cx).next().unwrap().0.read(cx);
                 there.undo_until().is_some()
             })
         };
@@ -1188,6 +1191,52 @@ mod tests {
         answer(&home, vec![session("there", "active", None)], cx);
         press(cx, "ctrl-z");
         assert_eq!(asked.try_recv().unwrap().1, Change::CancelEnd("w2".into()));
+
+        // Nor one that does not show.
+        home.update(cx, |home, cx| {
+            let still = vec![session("w1", "active", None)];
+            home.take(Update::Listed(1, Ok(still)), cx);
+        });
+        answer(&home, vec![session("there", "ending", None)], cx);
+        let there = home.read_with(cx, |home, cx| {
+            home.servers.read(cx).views(cx).next().unwrap().0.clone()
+        });
+        click(cx, "server-devbox");
+        press(cx, "ctrl-z");
+        click(cx, "server-devbox");
+        // It gives nothing while the service is at it.
+        let undone = there.update(cx, |view, cx| view.undo(cx));
+        assert_eq!(undone, Some(Change::CancelEnd("there".into())));
+    }
+
+    #[gpui::test]
+    fn a_press_on_one_question_never_answers_the_next(cx: &mut TestAppContext) {
+        let (home, _state, mut asked, cx) = open_with(["devbox", "buildbox"], cx);
+        let spaces = ["w1", "w2"].map(|id| session(id, "active", Some("/src/shop")));
+        home.update(cx, |home, cx| {
+            home.take(Update::Listed(1, Ok(spaces.to_vec())), cx);
+        });
+        press(cx, "down");
+        press(cx, "delete");
+        let asks = |cx: &mut VisualTestContext| {
+            home.read_with(cx, |home, cx| {
+                home.view.read(cx).deleting().map(str::to_owned)
+            })
+        };
+        let first = asks(cx).unwrap();
+        let at = cx.debug_bounds("confirm-delete-space").unwrap().center();
+        cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
+        home.update(cx, |home, cx| {
+            home.step(true, cx);
+            home.view.update(cx, |view, cx| view.end_selected(cx));
+        });
+        cx.run_until_parked();
+        let second = asks(cx).unwrap();
+        assert_ne!(first, second);
+        cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+        assert!(asked.try_recv().is_err());
+        assert_eq!(asks(cx), Some(second));
     }
 
     #[gpui::test]
@@ -1293,7 +1342,7 @@ mod tests {
         };
         let there = |cx: &mut VisualTestContext| {
             home.read_with(cx, |home, cx| {
-                home.servers.read(cx).views().next().unwrap().clone()
+                home.servers.read(cx).views(cx).next().unwrap().0.clone()
             })
         };
         click(cx, "confirm-delete-space");

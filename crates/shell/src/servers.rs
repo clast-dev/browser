@@ -159,7 +159,10 @@ impl Failure {
             Some(RemoteFailure::NoBridge | RemoteFailure::Protocol) => ("needs an update", true),
             _ => ("no answer", false),
         };
-        let mut message = format!("{}.", error.to_string().trim_end_matches('.'));
+        let mut message = error.to_string();
+        if !message.ends_with(['.', '?', '!']) {
+            message.push('.');
+        }
         if reason == Some(RemoteFailure::Ssh) {
             message.push_str(&format!(
                 " Make sure that “ssh {server}” works in a terminal and asks nothing."
