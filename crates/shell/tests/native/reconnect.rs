@@ -96,6 +96,7 @@ async fn check(
     // The window's own tries fail meanwhile: it finds no service to start.
     cx.background_executor().timer(Duration::from_secs(2)).await;
     assert_eq!(cx.read_entity(&shell, tabs), None);
+    capture(cx, window, "service-not-found").await;
 
     // The next service has the same state directory, as an agent's command
     // starts it, and a session of an agent.
