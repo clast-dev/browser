@@ -400,9 +400,14 @@ impl Shell {
         let max_height = self.section_height(SECTION_HEIGHT);
         let place = Place::Sidebar(self.sidebar_width());
         let (open, acts) = (self.sessions.open, self.can_act());
+        let nothing = match self.connected {
+            true => "No sessions",
+            false => "Not connected",
+        };
         self.sessions.view.update(cx, |view, _| {
             view.open = open;
             view.acts = acts;
+            view.nothing = nothing.into();
             view.watched = watched;
             view.max_height = max_height;
             view.hint = Rc::new(move |text, face, window, cx| {
