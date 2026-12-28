@@ -6,7 +6,7 @@
 
 use std::rc::Rc;
 
-use gpui::{Context, Entity, Subscription, Window, prelude::*};
+use gpui::{App, Context, Entity, FocusHandle, Subscription, Window, prelude::*};
 
 use super::sidebar_hint::{self, Place};
 use super::{Installed, Shell};
@@ -65,7 +65,7 @@ impl ServersUi {
                 shell.forget_watch_error(Some(*server));
                 cx.notify();
             }
-            ServersEvent::Closed => shell.take_keys(window, cx),
+            ServersEvent::Closed => shell.give_keys_back(window, cx),
         });
         Self {
             view,
@@ -74,7 +74,63 @@ impl ServersUi {
     }
 }
 
+/// What the person typed into before they went to the form.
+pub(super) enum Keys {
+    Page,
+    Field(FocusHandle),
+}
+
 impl Shell {
+    fn keys(&self, window: &Window, cx: &App) -> Option<Keys> {
+        let focused = window.focused(cx);
+        if self.page_should_have_focus
+            || self.private_page_has_keys
+            || focused.as_ref() == Some(&self.page_keys.read(cx).focus)
+        {
+            return Some(Keys::Page);
+        }
+        let field = focused.filter(|focused| *focused != self.focus);
+        field.map(Keys::Field)
+    }
+
+    /// Call it when a press takes the keys for the window: the form opens only
+    /// after that.
+    pub(super) fn remember_keys(&mut self, window: &Window, cx: &App) {
+        let form = (self.servers.as_ref()).is_some_and(|ui| ui.view.read(cx).is_asking());
+        // With it open, most presses are on it or beside it.
+        if !form || self.page_or_address_has_keys(window, cx) {
+            self.keys_before_form = self.keys(window, cx);
+        }
+    }
+
+    fn page_or_address_has_keys(&self, window: &Window, cx: &App) -> bool {
+        matches!(self.keys(window, cx), Some(Keys::Page)) || self.address_has_focus(window, cx)
+    }
+
+    /// The form closed.
+    fn give_keys_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let before = self.keys_before_form.take();
+        if self.page_or_address_has_keys(window, cx) {
+            // The person went on there while it was open.
+            return;
+        }
+        self.take_keys(window, cx);
+        let covered = self.settings_open() || self.history_open() || self.viewer.is_some();
+        match before {
+            Some(Keys::Field(field)) => field.focus(window, cx),
+            Some(Keys::Page) if covered || self.home_visible() => {}
+            Some(Keys::Page) if self.watched().is_some() => {
+                if self.driving() {
+                    let focus = self.page_keys.read(cx).focus.clone();
+                    focus.focus(window, cx);
+                    self.watch_view.focus_page();
+                }
+            }
+            Some(Keys::Page) => self.focus_page(window, cx),
+            None => {}
+        }
+    }
+
     pub(super) fn add_server(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(servers) = &self.servers {
             let view = servers.view.clone();
@@ -353,6 +409,67 @@ mod tests {
         assert_eq!(shell.read_with(cx, |shell, _| shell.error.clone()), None);
     }
 
+    #[gpui::test]
+    fn the_keys_go_back_to_where_they_were_before_the_form(cx: &mut TestAppContext) {
+        cx.update(crate::ui::init);
+        let runtime = tokio::runtime::Builder::new_current_thread();
+        let runtime = { runtime }.build().unwrap();
+        let tasks = runtime.handle().clone();
+        let servers = cx.new(|cx| Servers::new(None, tasks, ssh, cx));
+        let (actions, _commands) = mpsc::channel(8);
+        let (shell, cx) = cx.add_window_view(|window, cx| {
+            let (_, updates) = mpsc::channel(1);
+            let mut shell = Shell::new(window, cx, actions, updates, None);
+            shell.connected = true;
+            shell.frame.opened(Tab("t1".into()));
+            shell.servers = Some(ServersUi::on(servers, window, cx));
+            shell
+        });
+        cx.simulate_resize(gpui::size(gpui::px(900.), gpui::px(700.)));
+        cx.run_until_parked();
+        let click = |cx: &mut gpui::VisualTestContext, name: &'static str| {
+            let at = cx.debug_bounds(name).expect(name).center();
+            cx.simulate_click(at, gpui::Modifiers::none());
+            cx.run_until_parked();
+        };
+        let add = |cx: &mut gpui::VisualTestContext| {
+            click(cx, "add-server-hint");
+            cx.simulate_input("dev");
+            assert!(cx.debug_bounds("server-form").is_some());
+        };
+        let address = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, cx| shell.read(cx).address_has_focus(window, cx))
+        };
+        let page = |cx: &mut gpui::VisualTestContext| {
+            shell.read_with(cx, |shell, _| shell.page_should_have_focus)
+        };
+
+        cx.update(|window, cx| shell.update(cx, |shell, cx| shell.focus_address(window, cx)));
+        add(cx);
+        assert!(!address(cx));
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(address(cx) && !page(cx));
+
+        cx.update(|window, cx| shell.update(cx, |shell, cx| shell.focus_page(window, cx)));
+        cx.run_until_parked();
+        add(cx);
+        assert!(!page(cx));
+        // The first press on a button takes the keys from the field already.
+        click(cx, "server-form");
+        click(cx, "save-server");
+        assert!(cx.debug_bounds("server-form").is_none());
+        assert!(page(cx) && !address(cx));
+
+        // The person goes on elsewhere while it is open.
+        add(cx);
+        cx.update(|window, cx| shell.update(cx, |shell, cx| shell.focus_address(window, cx)));
+        let view = shell.read_with(cx, |shell, _| shell.servers.as_ref().unwrap().view.clone());
+        view.update(cx, |view, cx| view.close_form(cx));
+        cx.run_until_parked();
+        assert!(address(cx) && !page(cx));
+    }
+
     /// Setting another login up changes nothing for the open connection.
     #[test]
     fn the_login_is_the_one_that_the_connection_was_made_with() {
@@ -515,6 +632,27 @@ mod tests {
             window.update(cx, |shell, _, _| shell.driving()).unwrap()
         });
         assert_eq!(asked_here(), 0);
+        // The keys go back to its page after the form.
+        let keys = |cx: &mut TestAppContext| {
+            let has = |shell: &mut Shell, window: &mut Window, cx: &mut Context<Shell>| {
+                shell.page_keys.read(cx).focus.is_focused(window)
+            };
+            window.update(cx, has).unwrap()
+        };
+        window
+            .update(cx, |shell, window, cx| {
+                let focus = shell.page_keys.read(cx).focus.clone();
+                focus.focus(window, cx);
+                shell.remember_keys(window, cx);
+                shell.take_keys(window, cx);
+                shell.add_server(window, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert!(!keys(cx));
+        cx.update_entity(&view, |view, cx| view.close_form(cx));
+        cx.run_until_parked();
+        assert!(keys(cx));
         // Its service comes back and goes again, with another tab each time.
         window
             .update(cx, |shell, window, cx| {

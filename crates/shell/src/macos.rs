@@ -814,6 +814,9 @@ pub struct Shell {
     focus_page_on_mount: bool,
     page_should_have_focus: bool,
     page_had_focus_on_mouse_down: bool,
+    /// Whether AppKit gives the keys to the personal WebKit page on screen.
+    private_page_has_keys: bool,
+    keys_before_form: Option<servers::Keys>,
     workspace_token: Option<String>,
     actions: mpsc::Sender<Command>,
     /// From the watched tab of a server, whose stream is no part of the
@@ -914,6 +917,7 @@ impl Shell {
                         shell.page_should_have_focus = true;
                         shell.focus.focus(window, cx);
                     }
+                    shell.private_page_has_keys = shell.private_webkit_has_focus(window);
                     false
                 })
                 .unwrap_or(false)
@@ -1023,6 +1027,8 @@ impl Shell {
             focus_page_on_mount: false,
             page_should_have_focus: false,
             page_had_focus_on_mouse_down: false,
+            private_page_has_keys: false,
+            keys_before_form: None,
             workspace_token: None,
             actions,
             server_updates,
@@ -2662,6 +2668,7 @@ impl Render for Shell {
                     .capture_any_mouse_down(cx.listener(|shell, _, window, cx| {
                         // Native page clicks are delivered directly to WebKit. A
                         // click in GPUI chrome returns native input to GPUI.
+                        shell.remember_keys(window, cx);
                         shell.page_had_focus_on_mouse_down = shell.page_should_have_focus;
                         shell.page_should_have_focus = false;
                         shell.focus_page_on_mount = false;
