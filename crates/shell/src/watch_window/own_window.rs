@@ -1696,13 +1696,16 @@ mod tests {
             .view
             .read_with(window.cx, |view, _| view.files.clone());
         let (answers, mut answered) = mpsc::unbounded_channel();
-        let (url, filename) = ("https://one.test/a.pdf".into(), "a.pdf".into());
+        let (url, filename) = (
+            "https://one.test/a.pdf".into(),
+            format!("{}.pdf", "W".repeat(90)),
+        );
         files.update(window.cx, |files, cx| {
             files.answer_to(answers);
             let news = News::Asked {
                 request: 7,
                 tab: Tab("t0".into()),
-                origin: "https://one.test".into(),
+                origin: format!("https://{}.test", "w".repeat(60)),
                 want: AppWant::Download { url, filename },
             };
             files.hear(news, cx);
@@ -1718,6 +1721,8 @@ mod tests {
                 window.cx.run_until_parked();
                 let area = window.cx.debug_bounds("own-page").unwrap();
                 let card = window.cx.debug_bounds("file-card").unwrap();
+                let save = window.cx.debug_bounds("file-save").unwrap();
+                assert!(card.contains(&save.bottom_right()), "{percent}: {save:?}");
                 assert!(area.contains(&card.origin), "{percent}: {card:?}");
                 assert!(area.contains(&card.bottom_right()), "{percent}: {card:?}");
             }
@@ -1730,6 +1735,12 @@ mod tests {
         window.cx.simulate_keystrokes("ctrl-l");
         assert!(!window.page_has_keys());
         let no = window.cx.debug_bounds("file-no").unwrap().center();
+        window.cx.simulate_click(no, Modifiers::none());
+        assert!(answered.try_recv().is_err(), "it was not for this question");
+        window
+            .cx
+            .executor()
+            .advance_clock(std::time::Duration::from_secs(1));
         window.cx.simulate_click(no, Modifiers::none());
         window.cx.run_until_parked();
         assert_eq!(answered.try_recv(), Ok((7, AppAnswer::Refuse)));

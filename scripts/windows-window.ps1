@@ -16,8 +16,10 @@ $state = Join-Path $env:TEMP "clast-window-$PID"
 $port = 8731
 # A page with a file field and a file to save, on a port of their own.
 $filesPort = 8732
-$files = Join-Path $env:TEMP "clast-files-$PID"
-$saved = Join-Path $env:USERPROFILE "Downloads/clast-notes-$PID.bin"
+$note = "$([guid]::NewGuid().ToString('N')).bin"
+$files = Join-Path $env:TEMP "clast-files-$note"
+$downloads = (New-Object -ComObject Shell.Application).NameSpace('shell:Downloads').Self.Path
+$saved = Join-Path $downloads $note
 
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 Add-Type -ReferencedAssemblies System.Drawing.Primitives, System.Drawing.Common, System.Runtime.InteropServices, System.Threading.Thread, System.Collections, System.Private.Windows.GdiPlus, System.Private.Windows.Core @'
@@ -235,7 +237,7 @@ try {
   $env:CLAST_BROWSER_STATE_DIR = $state
   $server = Start-Process python -PassThru -WindowStyle Hidden -ArgumentList '-m', 'http.server', $port, '--bind', '127.0.0.1', '--directory', "`"$(Join-Path $repo 'fixtures')`""
   New-Item -ItemType Directory $files | Out-Null
-  Set-Content "$files/clast-notes-$PID.bin" 'apple'
+  Set-Content "$files/$note" 'apple'
   Set-Content "$files/pick.html" '<title>Pick a file</title><input type=file onchange="files[0].text().then(text => document.title = `Got ${text.trim()}`)">'
   $fileServer = Start-Process python -PassThru -WindowStyle Hidden -ArgumentList '-m', 'http.server', $filesPort, '--bind', '127.0.0.1', '--directory', "`"$files`""
   Await 'the files are served' { Test-Connection 127.0.0.1 -TcpPort $filesPort -Quiet } | Out-Null
@@ -389,7 +391,7 @@ try {
   Check 'the agent lists its own tab only' (([regex]::Matches($seen, 'linux-watch\.html')).Count -eq 1) $seen
   # The address of a file asks where to put it. Save is the card's last button.
   [Desk]::Press(0x11, 0x4C)
-  TypeAddress "127.0.0.1:$filesPort/clast-notes-$PID.bin"
+  TypeAddress "127.0.0.1:$filesPort/$note"
   [Desk]::Press(0x0D)
   Start-Sleep 3
   Capture 'own-download-asks'
@@ -407,7 +409,7 @@ try {
   [Desk]::Press(0x09); [Desk]::Press(0x20)
   Await 'the file dialog opens' { [Desk]::FindWindow('#32770', [NullString]::Value) -ne [IntPtr]::Zero } | Out-Null
   Start-Sleep 1
-  Set-Clipboard (Resolve-Path "$files/clast-notes-$PID.bin").Path
+  Set-Clipboard (Resolve-Path "$files/$note").Path
   [Desk]::Press(0x11, 0x56)
   Start-Sleep 1
   Capture 'own-file-dialog'
