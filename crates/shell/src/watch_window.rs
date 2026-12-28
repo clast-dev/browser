@@ -35,6 +35,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::time::timeout;
 
 mod address;
+mod agent_files;
 mod background;
 mod files;
 mod history;
@@ -52,6 +53,7 @@ mod usage;
 
 use address::{AddressBar, Shortcut};
 use background::Background;
+use files::Files;
 use home::{HomeWindow, Selected};
 use notes::Notes;
 use own::OwnDriver;
@@ -771,6 +773,9 @@ struct WatchWindow {
     /// element, and its tabs take notes.
     chromium: bool,
     notes: Notes,
+    /// What agents' tabs want to save and to read: those of the watched
+    /// session, if it is on this computer, and then what is left of others.
+    files: Vec<Entity<Files>>,
     _recording_events: [Subscription; 2],
     send: mpsc::UnboundedSender<Command>,
     /// The watch and drive tasks of `tab`.
@@ -799,7 +804,11 @@ impl WatchWindow {
             // view only seconds later. The person's control ends right here.
             let view = cx.weak_entity();
             window.on_window_should_close(cx, move |window, cx| {
-                view.update(cx, |view, cx| view.detach(window, cx)).ok();
+                view.update(cx, |view, cx| {
+                    view.detach(window, cx);
+                    view.stop_files(cx);
+                })
+                .ok();
                 true
             });
             focus.focus(window, cx);
@@ -863,6 +872,7 @@ impl WatchWindow {
             pick_at: None,
             chromium: false,
             notes,
+            files: Vec::new(),
             _recording_events: recording_events,
             send: connection.send.clone(),
             tasks: Vec::new(),
@@ -874,6 +884,7 @@ impl WatchWindow {
         view.attach(connection, window, cx);
         if !own {
             view.listen_for_tabs(tab_updates, window, cx);
+            view.start_files(window, cx);
             match &view.link.server {
                 None => view.learn_session(cx),
                 Some(on) => {
@@ -1295,6 +1306,7 @@ impl WatchWindow {
             _ if unsent.is_some() => unsent,
             _ => {
                 self.detach(window, cx);
+                self.stop_files(cx);
                 self.recording
                     .update(cx, |recording, cx| recording.discard(window, cx));
                 let chosen = match target {
@@ -1354,6 +1366,7 @@ impl WatchWindow {
         }
         self.detach(window, cx);
         self.tab = Tab(tab.id.clone());
+        self.show_files(cx);
         self.ended = None;
         self.recording_error = None;
         self.pick_at = None;
@@ -2809,6 +2822,7 @@ impl Render for WatchWindow {
             .child(self.with_notes(page, window, cx))
             .children(self.capture_viewer())
             .children(over)
+            .children(self.low_files_card(window, cx))
     }
 }
 

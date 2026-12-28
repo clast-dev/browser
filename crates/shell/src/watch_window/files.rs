@@ -1,8 +1,9 @@
-//! What the pages of the person's own tabs want to save and to read. The
-//! service asks this app about each download and each file field, and a card
-//! over the page asks the person. The card takes no room from the page, which
+//! What the pages of the person's own tabs, and of an agent's session they
+//! watch, want to save and to read. The service asks this app about each
+//! download and each file field, and a card over the page asks the person. The card takes no room from the page, which
 //! would lay itself out again.
 
+use std::collections::HashSet;
 use std::convert::Infallible;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
@@ -11,8 +12,8 @@ use clast_browser_sdk::{
     AppAnswer, AppHost, AppRequestEnd, AppWant, Endpoint, Error, Event, SecretValue, Tab,
 };
 use gpui::{
-    ClickEvent, Context, EventEmitter, PathPromptOptions, Role, SharedString, Task, Window, div,
-    prelude::*,
+    ClickEvent, Context, EventEmitter, Global, PathPromptOptions, Role, SharedString, Task,
+    WeakEntity, Window, div, prelude::*,
 };
 use gpui_component::{
     Disableable as _, Icon, Sizable as _,
@@ -26,9 +27,9 @@ use crate::ui::theme;
 
 /// The wait before it attaches again after it lost the service, which hangs
 /// up on an app that falls behind.
-const ATTACH_AGAIN: Duration = Duration::from_secs(1);
+pub(super) const ATTACH_AGAIN: Duration = Duration::from_secs(1);
 /// How long the service may take to accept this app.
-const ATTACHED_WITHIN: Duration = Duration::from_secs(3);
+pub(super) const ATTACHED_WITHIN: Duration = Duration::from_secs(3);
 /// How long a question is on show before its buttons work: a click meant for
 /// the one before it, or for the page, answers nothing.
 const SETTLED_AFTER: Duration = Duration::from_millis(500);
@@ -57,6 +58,8 @@ pub(super) enum News {
         /// The origin of the document that asked, `null` for an opaque one.
         origin: String,
         want: AppWant,
+        /// The person had the tab, not an agent.
+        by_person: bool,
     },
     /// It is over: answered, too late, or its page or its tab went.
     Ended { request: u64, end: AppRequestEnd },
@@ -103,22 +106,37 @@ pub(super) async fn relay(
     std::future::pending().await
 }
 
-/// Until the service hangs up. `false` if it is too old to say how a download
-/// went: then it refuses all, as it does without an app.
-async fn follow(
+/// Until the service hangs up. `false` if there is nothing more to follow:
+/// nobody can answer any more and no download runs, or the service is too old
+/// to say how a download went. Then it refuses all, as it does without an app.
+pub(super) async fn follow(
     mut app: AppHost,
     answers: &mut mpsc::UnboundedReceiver<Answer>,
     tell: &impl Fn(News),
 ) -> bool {
-    loop {
+    let mut answering = true;
+    let mut saving = HashSet::new();
+    while answering || !saving.is_empty() {
         tokio::select! {
-            Some((request, answer)) = answers.recv() => {
+            answer = answers.recv(), if answering => {
+                let Some((request, answer)) = answer else {
+                    answering = false;
+                    if !saving.is_empty() {
+                        // Without a connection its end follows.
+                        let _ = app.stop_answering().await;
+                    }
+                    continue;
+                };
                 let files = matches!(answer, AppAnswer::Files { .. });
+                let saves = matches!(answer, AppAnswer::Save { .. });
                 let refuses = answer == AppAnswer::Refuse;
                 let taken = app.answer(request, answer).await.is_ok();
                 if !taken && !refuses {
                     // An answer the service cannot use leaves the page waiting.
                     let _ = app.answer(request, AppAnswer::Refuse).await;
+                }
+                if taken && saves {
+                    saving.insert(request);
                 }
                 // How a download went comes later, and only if it was taken.
                 if files || !taken && !refuses {
@@ -127,16 +145,26 @@ async fn follow(
             }
             event = app.next() => match event {
                 Ok(Some(Event::AppRequested { by_person: None, .. })) => return false,
+                Ok(Some(Event::AppRequested { .. })) if !answering => {}
                 Ok(Some(Event::AppRequested { request, want: AppWant::Unknown, .. })) => {
                     let _ = app.answer(request, AppAnswer::Refuse).await;
                 }
-                Ok(Some(Event::AppRequested { request, tab, origin, want, .. })) => {
-                    tell(News::Asked { request, tab: Tab(tab), origin, want });
+                Ok(Some(Event::AppRequested {
+                    request,
+                    tab,
+                    origin,
+                    want,
+                    by_person: Some(by_person),
+                    ..
+                })) => {
+                    let tab = Tab(tab);
+                    tell(News::Asked { request, tab, origin, want, by_person });
                 }
                 Ok(Some(Event::AppRequestEnded { request, reason: end })) => {
                     tell(News::Ended { request, end });
                 }
                 Ok(Some(Event::AppDownloadEnded { request, saved })) => {
+                    saving.remove(&request);
                     tell(News::Done { request, ok: saved });
                 }
                 Ok(Some(_)) => {}
@@ -144,6 +172,7 @@ async fn follow(
             }
         }
     }
+    false
 }
 
 struct Item {
@@ -185,6 +214,8 @@ enum Why {
     Late,
     /// The page went, or the person said no, while the dialog was up.
     Over,
+    /// The person stopped watching the session while the dialog was up.
+    Left,
 }
 
 impl Item {
@@ -229,7 +260,9 @@ impl Item {
                 _ => "a file",
             };
             return match self.state {
-                State::Failed(Why::Over) => format!("{site} no longer waits for {files}."),
+                State::Failed(Why::Over | Why::Left) => {
+                    format!("{site} no longer waits for {files}.")
+                }
                 State::Failed(_) => format!("{site} did not get {files}."),
                 _ => format!("{site} asks for {files}."),
             };
@@ -254,6 +287,9 @@ impl Item {
             }
             State::Failed(Why::Over) => {
                 format!("“{name}” was not saved: its page no longer offers it.")
+            }
+            State::Failed(Why::Left) => {
+                format!("“{name}” was not saved: you stopped watching its tab.")
             }
         }
     }
@@ -297,12 +333,20 @@ fn free_name(folder: &Path, name: &str, taken: &[PathBuf]) -> PathBuf {
 /// The person answered: the page can have the keys again.
 pub(super) struct Answered;
 
-/// The questions of the person's own tabs and what came of them, oldest first,
+/// Whoever saved a file: none takes the name of another's running download.
+#[derive(Default)]
+struct Savers(Vec<WeakEntity<Files>>);
+
+impl Global for Savers {}
+
+/// The questions of one session's tabs and what came of them, oldest first,
 /// with the card that tells of one. They outlast the window that shows them.
 pub(super) struct Files {
     items: Vec<Item>,
     last_id: u64,
     answers: Option<mpsc::UnboundedSender<Answer>>,
+    /// The person does not watch the session any more.
+    stopped: bool,
     /// Where a plain Save goes.
     folder: Option<PathBuf>,
     /// Whether the window shows the tabs now, and the one on show.
@@ -322,6 +366,7 @@ impl Files {
             items: Vec::new(),
             last_id: 0,
             answers: None,
+            stopped: false,
             folder,
             open: false,
             shown: None,
@@ -348,6 +393,27 @@ impl Files {
         (self.open, self.shown, self.front_since) = (false, None, None);
     }
 
+    /// The person does not watch the session any more. Its open questions are
+    /// up to other apps, and its downloads go on.
+    pub fn stop(&mut self, cx: &mut Context<Self>) {
+        (self.answers, self.stopped) = (None, true);
+        for at in (0..self.items.len()).rev() {
+            if self.items[at].is_question() {
+                self.over(at, Why::Left, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Whether there is nothing to tell, now or later.
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    pub fn has_card(&self) -> bool {
+        self.front().is_some()
+    }
+
     /// Whether `tab` has a question that waits for the person.
     pub fn asks(&self, tab: &Tab) -> bool {
         self.items
@@ -362,12 +428,17 @@ impl Files {
                 tab,
                 origin,
                 want,
+                by_person,
             } => {
+                if self.stopped {
+                    return;
+                }
                 self.last_id += 1;
                 let id = self.last_id;
                 // Only for a click in the page the person sees, and one dialog
                 // at a time.
-                let by_itself = matches!(want, AppWant::Files { .. })
+                let by_itself = by_person
+                    && matches!(want, AppWant::Files { .. })
                     && self.shown.as_ref() == Some(&tab)
                     && !self.has_dialog();
                 self.items.push(Item {
@@ -561,12 +632,23 @@ impl Files {
     }
 
     /// Where downloads are or go.
-    fn taken(&self) -> Vec<PathBuf> {
-        let taken = self.items.iter().filter_map(|item| match &item.state {
+    fn places(&self) -> impl Iterator<Item = PathBuf> {
+        self.items.iter().filter_map(|item| match &item.state {
             State::Saving(path) | State::Saved(path) => Some(path.clone()),
             _ => None,
-        });
-        taken.collect()
+        })
+    }
+
+    /// The same for all sessions.
+    fn taken(&self, cx: &Context<Self>) -> Vec<PathBuf> {
+        let mut taken: Vec<_> = self.places().collect();
+        let savers = cx.try_global::<Savers>().into_iter().flat_map(|all| &all.0);
+        for other in savers.filter(|other| other.entity_id() != cx.entity_id()) {
+            if let Some(other) = other.upgrade() {
+                taken.extend(other.read(cx).places());
+            }
+        }
+        taken
     }
 
     /// Saves a download under a name that is free in the person's folder.
@@ -578,7 +660,7 @@ impl Files {
         let Some(name) = name else { return };
         // If this fails, so does the save, which then says so.
         let _ = std::fs::create_dir_all(folder);
-        let path = free_name(folder, name, &self.taken());
+        let path = free_name(folder, name, &self.taken(cx));
         self.save_at(id, path, false, cx);
     }
 
@@ -596,6 +678,10 @@ impl Files {
             },
         );
         self.becomes(at, State::Saving(path), cx);
+        let this = cx.weak_entity();
+        let savers = &mut cx.default_global::<Savers>().0;
+        savers.retain(|saver| *saver != this && saver.upgrade().is_some());
+        savers.push(this);
     }
 
     /// `id` stays a question, and the card says why.
@@ -790,7 +876,7 @@ impl Files {
         if changed.is_some_and(|changed| changed >= opened)
             && let (Some(folder), Some(name)) = (path.parent(), path.file_name())
         {
-            path = free_name(folder, &name.to_string_lossy(), &self.taken());
+            path = free_name(folder, &name.to_string_lossy(), &self.taken(cx));
             return self.save_at(id, path, false, cx);
         }
         self.save_at(id, path, changed.is_some(), cx);
@@ -826,7 +912,9 @@ impl Render for Files {
             .bottom(theme::ui(8.))
             .flex()
             .justify_end()
-            .items_start();
+            .items_start()
+            .text_color(theme::FG)
+            .text_size(theme::ui(theme::TEXT_SM));
         let front = self.front().map(|item| item.id);
         if front != self.front_since.map(|(id, _)| id) {
             let now = cx.background_executor().now();
@@ -934,6 +1022,7 @@ impl Files {
                 tab: Tab("t0".into()),
                 origin: "null".into(),
                 want: AppWant::Download { url, filename },
+                by_person: true,
             },
             cx,
         );
@@ -1001,12 +1090,17 @@ mod tests {
         }
 
         fn asks(&mut self, request: u64, tab: &str, want: AppWant) {
+            self.asks_for(request, tab, want, true);
+        }
+
+        fn asks_for(&mut self, request: u64, tab: &str, want: AppWant, by_person: bool) {
             let (tab, origin) = (Tab(tab.into()), "https://shop.example".into());
             self.hear(News::Asked {
                 request,
                 tab,
                 origin,
                 want,
+                by_person,
             });
         }
 
@@ -1121,6 +1215,10 @@ mod tests {
         card.asks(1, "t2", files(true));
         assert!(!card.cx.did_prompt_for_paths());
         assert_eq!(card.says(), "Another tab: shop.example asks for files.");
+        card.asks_for(9, "t1", files(false), false);
+        assert!(!card.cx.did_prompt_for_paths(), "an agent's click");
+        card.click(Files::refuse);
+        assert_eq!(card.answers(), [(9, AppAnswer::Refuse)]);
         card.asks(2, "t1", files(false));
         assert!(card.cx.did_prompt_for_paths());
         card.cx.simulate_path_prompt_response(|options| {
@@ -1228,6 +1326,43 @@ mod tests {
         assert_eq!(card.answers(), []);
         let late = "“a.pdf” was not saved: the question waited too long for an answer.";
         assert_eq!(card.says(), late);
+    }
+
+    #[gpui::test]
+    fn questions_end_with_the_watch_and_downloads_do_not(cx: &mut TestAppContext) {
+        let mut card = card(cx);
+        card.download(1, "t1", "a.pdf");
+        card.click(Files::save);
+        card.download(2, "t1", "b.pdf");
+        card.download(3, "t1", "c.pdf");
+        card.click(Files::ask_with_dialog);
+        card.answers();
+        card.files.update(card.cx, |files, cx| files.stop(cx));
+        card.download(4, "t1", "late.pdf");
+        assert_eq!(card.says(), "Downloading “a.pdf”…");
+        assert_eq!(card.answers(), []);
+        if !DIALOG_CLOSES {
+            let path = card.folder.path().join("b.pdf");
+            card.cx.simulate_new_path_selection(|_| Some(path));
+            card.cx.run_until_parked();
+            let why = "“b.pdf” was not saved: you stopped watching its tab.";
+            assert_eq!(card.says(), why);
+            card.click(Files::dismiss);
+        }
+
+        // Another session's download takes another name.
+        let folder = card.folder.path().to_owned();
+        let other = card.cx.new(|_| Files::new(Some(folder.clone())));
+        let taken = other.update(card.cx, |other, cx| other.taken(cx));
+        assert_eq!(taken, [folder.join("a.pdf")]);
+        card.hear(News::Done {
+            request: 1,
+            ok: true,
+        });
+        assert!(card.says().starts_with("“a.pdf” is in "));
+        assert!(!card.files.read_with(card.cx, |files, _| files.is_empty()));
+        card.click(Files::dismiss);
+        assert!(card.files.read_with(card.cx, |files, _| files.is_empty()));
     }
 
     #[test]
