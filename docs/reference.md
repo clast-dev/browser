@@ -3298,14 +3298,15 @@ these keys.
 
 The Notes panel shows a group in one card. The coverage line counts open,
 answered and resolved targets. Choose a note ID to see that member's request,
-captures and history, and to scroll to its element. Its status mark also shows
-when the element is missing. Resolve each member after reviewing its answer.
+captures and history, and to scroll to its element. The mark of an open member
+also shows when its element is missing. Resolve each member after reviewing its answer.
 The shown member's original and returned pictures load first. Load earlier
 answers from **Show history**.
 
 When the editable members still have the same words, **Save for all** edits
 each one at its own request revision. **Only n2**, for example, saves only
-that member. If a member refuses the edit, the panel names it and keeps the
+that member. If another member has different words, Save changes only those
+that share the text. If a member refuses the edit, the panel names it and keeps the
 words in the editor.
 
 1. `Client::notes().create_note(tab, ref, revision, text, screenshot)` (feature
@@ -3381,7 +3382,8 @@ words in the editor.
    for a failed capture or a viewport fallback. An older service captures again.
 
 The Notes panel shows one card per group. Its header counts the elements and
-shows how many are answered (●), open (○), resolved (✓), or missing (!).
+shows how many are answered (●), open (○), resolved (✓), or open with their
+element missing (!).
 It also counts answers without a picture. Each member's button opens its own
 evidence and actions. The shown member has a blue border and semibold text.
 

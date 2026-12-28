@@ -821,17 +821,13 @@ impl NotesView {
         }
     }
 
+    /// The editable members with the words of `note`, which one edit can change.
     fn group_edits(&self, note: &Note) -> Vec<(String, u64)> {
-        let mut members = Vec::new();
-        for member in self.frame.notes().group_members(note) {
-            if let Some(revision) = editable_revision(member) {
-                if member.text != note.text {
-                    return Vec::new();
-                }
-                members.push((member.note.clone(), revision));
-            }
-        }
+        let members = self.frame.notes().group_members(note);
         members
+            .filter(|member| member.text == note.text)
+            .filter_map(|member| Some((member.note.clone(), editable_revision(member)?)))
+            .collect()
     }
 
     fn submit_note_edit(&mut self, follow_up: bool, only_one: bool, cx: &mut Context<Self>) {
@@ -1093,11 +1089,13 @@ impl NotesView {
             _ => "This note changed while you were editing. You can keep your changes in a private follow-up.",
         });
         let disabled = !self.can_submit(edit, cx) || note.request_revision.is_none();
-        let all = if follow_up {
+        let alike = if follow_up {
             0
         } else {
             self.group_edits(note).len()
         };
+        let members = self.frame.notes().group_members(note);
+        let all = alike == members.filter(|m| editable_revision(m).is_some()).count();
         div()
             .flex()
             .flex_col()
@@ -1159,8 +1157,10 @@ impl NotesView {
                             "Saving…".to_owned()
                         } else if follow_up {
                             "Save as draft".to_owned()
-                        } else if all > 1 {
-                            format!("Save for all {all}")
+                        } else if alike > 1 && all {
+                            format!("Save for all {alike}")
+                        } else if alike > 1 {
+                            format!("Save for {alike} with this text")
                         } else {
                             "Save".to_owned()
                         })
@@ -1169,7 +1169,7 @@ impl NotesView {
                             view.submit_note_edit(follow_up, false, cx);
                         })),
                     )
-                    .when(all > 1, |row| {
+                    .when(alike > 1, |row| {
                         row.child(
                             Button::new("note-save-one")
                                 .debug_selector(|| "note-save-one".into())
@@ -1518,6 +1518,7 @@ impl NotesView {
                             .outline()
                             .accessibility_label(format!("{}, {state}{picture}", member.note))
                             .selected(selected)
+                            .toggled(selected)
                             .map(|button| {
                                 if selected {
                                     button.border_1().border_color(theme::INFO).font_semibold()
@@ -2057,17 +2058,16 @@ enum MemberState {
     Answered,
     Open,
     Resolved,
+    /// Still open, without its element. The card says so for the others.
     Missing,
 }
 
 impl MemberState {
     fn of(frame: &Frame, note: &Note) -> Self {
-        if frame.notes().missing(note) && !frame.note_elsewhere(note) {
-            return Self::Missing;
-        }
         match note.status {
             NoteStatus::Answered => Self::Answered,
             NoteStatus::Resolved => Self::Resolved,
+            _ if frame.notes().missing(note) && !frame.note_elsewhere(note) => Self::Missing,
             _ => Self::Open,
         }
     }
@@ -2351,7 +2351,7 @@ mod tests {
     }
 
     #[test]
-    fn group_coverage_counts_missing_separately_and_reports_answers_without_pictures() {
+    fn group_coverage_counts_each_status_and_answers_without_pictures() {
         let mut frame = grouped(&[
             NoteStatus::Open,
             NoteStatus::Acknowledged,
@@ -2378,7 +2378,7 @@ mod tests {
         let members: Vec<_> = frame.notes().items().iter().collect();
         assert_eq!(
             group_coverage(&frame, &members),
-            "● 1 answered · ○ 2 open · ✓ 1 resolved · ! 1 missing · 1 without a picture"
+            "● 2 answered · ○ 2 open · ✓ 1 resolved · 1 without a picture"
         );
         assert_eq!(group_coverage(&frame, &members[..2]), "○ 2 open");
     }
@@ -2434,6 +2434,23 @@ mod tests {
         assert!(matches!(events.borrow().last(),
             Some(NotesEvent::Act(NotesAction::Edit { note, request_revision: 1, text }))
                 if note == "n1" && text == "Original text!"
+        ));
+    }
+
+    #[gpui::test]
+    fn members_with_the_same_words_save_together_when_another_differs(cx: &mut TestAppContext) {
+        let mut frame = grouped(&[NoteStatus::Open; 3]);
+        let mut notes = frame.notes().items().to_vec();
+        notes[0].text = "Only here".into();
+        frame.notes = NotesFrame::for_panel_test(notes, None);
+        frame.notes.open(Some("n2".into()));
+        let (_, events, mut window) = panel(cx, &frame, true);
+        click(&mut window, "note-edit-n2");
+        window.simulate_input("!");
+        click(&mut window, "note-save");
+        assert!(matches!(events.borrow().last(),
+            Some(NotesEvent::Act(NotesAction::EditGroup { members, .. }))
+                if members == &[("n2".into(), 2), ("n3".into(), 3)]
         ));
     }
 
