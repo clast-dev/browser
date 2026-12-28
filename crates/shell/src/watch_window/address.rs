@@ -59,6 +59,11 @@ impl AddressBar {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn loads(&self) -> u64 {
+        self.loads
+    }
+
     pub(super) fn clear_error(&mut self) {
         self.error = None;
     }
@@ -138,18 +143,24 @@ impl WatchWindow {
         self.compose(Composer::unmark, cx);
         self.close_popup(cx);
         self.address_bar.error = None;
-        self.address_bar.loads += 1;
         self.send_load(input);
         cx.notify();
     }
 
     pub(super) fn stop_loading(&mut self) {
         if self.can_drive() && self.control.loading {
-            self.send_load(DriveInput::Stop);
+            let id = self.address_bar.loads;
+            self.send
+                .send(Command::Load {
+                    id,
+                    input: DriveInput::Stop,
+                })
+                .ok();
         }
     }
 
-    fn send_load(&self, input: DriveInput) {
+    pub(super) fn send_load(&mut self, input: DriveInput) {
+        self.address_bar.loads += 1;
         let id = self.address_bar.loads;
         self.send.send(Command::Load { id, input }).ok();
     }

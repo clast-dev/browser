@@ -110,6 +110,10 @@ async fn read_sessions(
             .await
             .ok()
             .and_then(Result::ok);
+        let sessions = sessions.map(|mut sessions| {
+            sessions.retain(|session| !super::own::is_own(session));
+            sessions
+        });
         listed.send_replace(sessions.clone());
         if events.send(Event::Sessions(sessions)).is_err() {
             return;
@@ -257,6 +261,7 @@ impl Background {
             endpoint: self.endpoint.clone(),
             session,
             created_ms: None,
+            own: false,
             tasks: self.tasks.clone(),
             svg: self.svg.clone(),
         }

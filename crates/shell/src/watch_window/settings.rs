@@ -19,10 +19,11 @@ use tokio::sync::mpsc;
 use tokio::time::timeout;
 
 use super::home::{HomeWindow, NO_ANSWER, NOT_RUNNING, OTHER_STATE_DIR, failure};
+use super::own_window::OwnWindow;
 use super::{content_width, replace_view};
 use crate::sessions::{POLL_EVERY, SessionKey};
 use crate::settings::Section;
-use crate::settings_search::Target;
+use crate::settings_search::{Entry, Target};
 use crate::ui::settings::{Offer, Own, SettingsEvent, SettingsView};
 use crate::ui::theme;
 
@@ -39,6 +40,7 @@ const OFFER: Offer = Offer {
         Section::Appearance,
         Section::Sessions,
         Section::Agents,
+        Section::Search,
         Section::Journal,
         Section::Service,
     ],
@@ -48,6 +50,8 @@ const OFFER: Offer = Offer {
         Target::Key(Key::AgentOpen),
         Target::Key(Key::CursorRefActions),
         Target::Login,
+        // Half of them choose between engines.
+        Target::Prefixes,
         #[cfg(windows)]
         Target::AgentApps,
         #[cfg(windows)]
@@ -70,6 +74,9 @@ const OFFER: Offer = Offer {
             "Which coding agents use this browser, and how often a tab you watch or drive is drawn."
         }
         Section::Agents => "How often a tab you watch or drive is drawn.",
+        Section::Search => {
+            "Where the address bar of your own tabs sends text that is not an address."
+        }
         Section::Service => "When the browser service stops on its own.",
         _ => section.description(),
     },
@@ -80,6 +87,19 @@ const OFFER: Offer = Offer {
     // comes or goes while another thread uses one, as this window does (#830).
     reduce_motion: || false,
 };
+
+/// Whether a setting is on this screen.
+pub(super) fn offers(entry: &Entry) -> bool {
+    OFFER.has(entry)
+}
+
+/// Where the screen was opened, and where closing it goes.
+pub(super) enum Back {
+    /// The session marked in the list.
+    Sessions(Option<SessionKey>),
+    /// Opened for a setting, if there is one, from the person's own tabs.
+    OwnTabs(Option<&'static Entry>),
+}
 
 /// What the window learns of the service's settings.
 #[derive(Debug)]
@@ -142,8 +162,7 @@ pub(super) struct SettingsWindow {
     ask: mpsc::UnboundedSender<()>,
     tasks: tokio::runtime::Handle,
     svg: SvgRenderer,
-    /// The session marked in the list the person came from.
-    selected: Option<SessionKey>,
+    back: Back,
     /// Why nobody knows which saved values the service uses, or why there
     /// are no settings.
     message: Option<SharedString>,
@@ -157,7 +176,7 @@ impl SettingsWindow {
         state_dir: PathBuf,
         tasks: tokio::runtime::Handle,
         svg: SvgRenderer,
-        selected: Option<SessionKey>,
+        back: Back,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -184,7 +203,7 @@ impl SettingsWindow {
             ask,
             tasks,
             svg,
-            selected,
+            back,
             message: None,
             _listener: listener,
         }
@@ -230,6 +249,9 @@ impl SettingsWindow {
         })
         .detach();
         cx.observe(&view, |_, _, cx| cx.notify()).detach();
+        if let Back::OwnTabs(Some(entry)) = self.back {
+            view.update(cx, |view, cx| view.jump(entry, window, cx));
+        }
         self.view = Some(view.clone());
         view
     }
@@ -245,10 +267,18 @@ impl SettingsWindow {
 
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (endpoint, tasks) = (self.endpoint.clone(), self.tasks.clone());
-        let (svg, selected) = (self.svg.clone(), self.selected.clone());
-        replace_view(window, cx, |window, cx| {
-            HomeWindow::new(endpoint, tasks, svg, selected, window, cx)
-        });
+        let svg = self.svg.clone();
+        match &self.back {
+            Back::Sessions(selected) => {
+                let selected = selected.clone();
+                replace_view(window, cx, |window, cx| {
+                    HomeWindow::new(endpoint, tasks, svg, selected, window, cx)
+                });
+            }
+            Back::OwnTabs(_) => replace_view(window, cx, |window, cx| {
+                OwnWindow::new(endpoint, tasks, svg, false, window, cx)
+            }),
+        }
     }
 }
 
@@ -318,9 +348,12 @@ impl Render for SettingsWindow {
                             .ghost()
                             .small()
                             .icon(IconName::Close)
-                            .tooltip("Back to sessions (Ctrl+,)")
+                            .tooltip(match self.back {
+                                Back::Sessions(_) => "Back to sessions (Ctrl+,)",
+                                Back::OwnTabs(_) => "Back to your tabs (Ctrl+,)",
+                            })
                             .tooltip_placement(Placement::Bottom)
-                            .accessibility_label("Back to sessions")
+                            .accessibility_label("Close settings")
                             .on_click(cx.listener(|host, _, window, cx| {
                                 host.save_and_close(window, cx);
                             })),
@@ -667,6 +700,7 @@ esac
                     Section::Appearance => "settings-Appearance",
                     Section::Sessions => "settings-Sessions",
                     Section::Agents => "settings-Agents",
+                    Section::Search => "settings-Search",
                     Section::Journal => "settings-Journal",
                     _ => "settings-Service",
                 };

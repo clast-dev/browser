@@ -37,15 +37,19 @@ mod background;
 mod history;
 mod home;
 mod notes;
+mod own;
+mod own_window;
 mod popup;
 mod settings;
 mod strip;
+mod suggestions;
 mod usage;
 
 use address::{AddressBar, Shortcut};
 use background::Background;
 use home::HomeWindow;
 use notes::Notes;
+use own::OwnDriver;
 use strip::StripTab;
 
 use clast_browser_kit::tab_control::sdk::{DialogDriver, Watched};
@@ -83,6 +87,9 @@ const COMPACT_BELOW: f32 = 480.;
 const ICON_BELOW: f32 = 380.;
 /// And the narrowest has an arrow for Sessions.
 const ARROW_BELOW: f32 = 320.;
+
+/// How long a window keeps its size before the page of an own tab follows.
+const RESIZED_AFTER: Duration = Duration::from_millis(150);
 
 /// Leaving the watched tab drops its window view, and the clip with it.
 const UNSAVED_CLIP: &str = "Save or discard the recording before you leave this tab.";
@@ -155,6 +162,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     endpoint,
                     session,
                     created_ms: None,
+                    own: false,
                     tasks,
                     svg,
                 };
@@ -199,7 +207,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     });
     // The runtime takes its tasks along. A worker still gives back its grant.
     runtime.block_on(async {
-        let _ = tokio::time::timeout(EXIT_WAIT, notes::workers_done()).await;
+        let done = async { tokio::join!(notes::workers_done(), own::workers_done()) };
+        let _ = timeout(EXIT_WAIT, done).await;
     });
     result.replace(Ok(()))
 }
@@ -290,6 +299,9 @@ struct Link {
     /// When the session was made, once known: the list marks it when the
     /// person comes back.
     created_ms: Option<u64>,
+    /// The person's own tabs: the endpoint acts for them in the session, and
+    /// no agent has these.
+    own: bool,
     tasks: tokio::runtime::Handle,
     svg: SvgRenderer,
 }
@@ -323,6 +335,25 @@ impl Link {
         let (control, control_updates) = watch::channel(Control::default());
         let (send, receive) = mpsc::unbounded_channel();
         let (copied, copies) = mpsc::unbounded_channel();
+        let (endpoint, session) = (self.endpoint.clone(), self.session.clone());
+        let window = Controls {
+            state: Mutex::default(),
+            updates: control,
+            copied,
+        };
+        // Dropped with its task, the driver's connection hands the tab back.
+        let drives = match self.own {
+            true => self.tasks.spawn(drive(
+                OwnDriver::new(endpoint, session, tab.clone()),
+                receive,
+                window,
+            )),
+            false => self.tasks.spawn(drive(
+                DialogDriver::new(endpoint, session, tab.clone()),
+                receive,
+                window,
+            )),
+        };
         let tasks = vec![
             self.tasks.spawn(read_frames(
                 self.endpoint.clone(),
@@ -331,14 +362,7 @@ impl Link {
                 self.svg.clone(),
                 frames,
             )),
-            self.tasks.spawn(drive(
-                self.endpoint.clone(),
-                self.session.clone(),
-                tab.clone(),
-                receive,
-                control,
-                copied,
-            )),
+            drives,
         ];
         Connection {
             send,
@@ -537,20 +561,10 @@ impl tab_control::Window for Controls {
 }
 
 async fn drive(
-    endpoint: Endpoint,
-    session: String,
-    tab: Tab,
+    mut driver: impl tab_control::Drive,
     mut commands: mpsc::UnboundedReceiver<Command>,
-    updates: watch::Sender<Control>,
-    copied: mpsc::UnboundedSender<Option<String>>,
+    window: Controls,
 ) {
-    // Dropped with this task, the connection hands the tab back.
-    let mut driver = DialogDriver::new(endpoint, session, tab);
-    let window = Controls {
-        state: Mutex::default(),
-        updates,
-        copied,
-    };
     tab_control::drive(&mut driver, &window, &mut commands).await;
 }
 
@@ -645,26 +659,34 @@ struct WatchWindow {
     /// Feeds `tab`'s updates in. Dropping it stops them.
     listener: Option<Task<()>>,
     tab_listener: Option<Task<()>>,
+    /// The page area an own tab was last sized for, and what sizes it next.
+    laid_out: Option<Size<Pixels>>,
+    layout: Option<Task<()>>,
 }
 
 impl WatchWindow {
     fn new(link: Link, tab: Tab, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        window.set_window_title("Clast Browser — Watched tab");
-        // The app can outlive the window, and gpui drops a closed window's
-        // view only seconds later. The person's control ends right here.
-        let view = cx.weak_entity();
-        window.on_window_should_close(cx, move |window, cx| {
-            view.update(cx, |view, cx| view.detach(window, cx)).ok();
-            true
-        });
         let focus = cx.focus_handle();
-        focus.focus(window, cx);
         let (listed, tab_updates) = watch::channel(None);
-        link.tasks.spawn(poll_tabs(
-            link.endpoint.clone(),
-            link.session.clone(),
-            listed,
-        ));
+        let own = link.own;
+        // One of the person's own tabs is a part of their window, which has
+        // the list and says what gets the focus.
+        if !own {
+            window.set_window_title("Clast Browser — Watched tab");
+            // The app can outlive the window, and gpui drops a closed window's
+            // view only seconds later. The person's control ends right here.
+            let view = cx.weak_entity();
+            window.on_window_should_close(cx, move |window, cx| {
+                view.update(cx, |view, cx| view.detach(window, cx)).ok();
+                true
+            });
+            focus.focus(window, cx);
+            link.tasks.spawn(poll_tabs(
+                link.endpoint.clone(),
+                link.session.clone(),
+                listed,
+            ));
+        }
         let connection = link.open(&tab);
         let notes = Notes::new(false, window, cx);
         let recording = cx.new(|_| RecordingView::default());
@@ -723,11 +745,72 @@ impl WatchWindow {
             tasks: Vec::new(),
             listener: None,
             tab_listener: None,
+            laid_out: None,
+            layout: None,
         };
-        view.listen_for_tabs(tab_updates, window, cx);
         view.attach(connection, window, cx);
-        view.learn_session(cx);
+        if !own {
+            view.listen_for_tabs(tab_updates, window, cx);
+            view.learn_session(cx);
+        }
         view
+    }
+
+    /// One of the person's own tabs, in a page area of `size`. They have it
+    /// from the start, and `load` is where it goes first.
+    fn own(
+        link: Link,
+        tab: Tab,
+        size: Size<Pixels>,
+        load: Option<DriveInput>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut view = Self::new(link, tab, window, cx);
+        view.lay_out(size);
+        view.take_own();
+        if let Some(input) = load {
+            view.load_own(input, cx);
+        }
+        view
+    }
+
+    /// Asks for an own tab, unless the person has it. Something else took it:
+    /// another window that drives a tab, or an input that failed.
+    fn take_own(&mut self) {
+        if !self.control.driving && self.pending.is_none() && self.ended.is_none() {
+            self.pending = Some(Pending::TakeControl);
+            self.send.send(Command::TakeControl).ok();
+        }
+    }
+
+    /// Sends an own tab to another page, also while the person's control is
+    /// on its way.
+    fn load_own(&mut self, input: DriveInput, cx: &mut Context<Self>) {
+        self.take_own();
+        self.compose(Composer::unmark, cx);
+        self.close_popup(cx);
+        self.address_bar.clear_error();
+        self.send_load(input);
+        cx.notify();
+    }
+
+    /// Gives an own tab's page the size of its area.
+    fn lay_out(&mut self, size: Size<Pixels>) {
+        self.layout = None;
+        self.laid_out = Some(size);
+        let size = [f64::from(size.width), f64::from(size.height)];
+        self.send.send(Command::View { size, scale: 1. }).ok();
+    }
+
+    /// The same once the person is done resizing the window.
+    fn lay_out_soon(&mut self, size: Size<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        self.layout = (self.laid_out != Some(size)).then(|| {
+            cx.spawn_in(window, async move |this, cx| {
+                cx.background_executor().timer(RESIZED_AFTER).await;
+                this.update(cx, |view, _| view.lay_out(size)).ok();
+            })
+        });
     }
 
     /// Which browser it is. And a notification and the command line
@@ -922,7 +1005,7 @@ impl WatchWindow {
             (Notice::Notes, self.notes.error.as_deref()),
             (
                 Notice::Waiting,
-                matches!(self.pending, Some(Pending::TakeControl))
+                (matches!(self.pending, Some(Pending::TakeControl)) && !self.link.own)
                     .then_some("Waiting for the agent's current action to finish."),
             ),
             (
@@ -1035,6 +1118,7 @@ impl WatchWindow {
                         endpoint,
                         session,
                         created_ms: None,
+                        own: false,
                         tasks,
                         svg,
                     };
@@ -1504,7 +1588,11 @@ impl WatchWindow {
         let kind = opened.dialog.kind;
         let (title, accept, dismiss) = dialog_labels(kind);
         let enabled = self.can_answer();
-        let panel_width = (content_width(window) - theme::ui(32.)).min(theme::ui(520.));
+        let room = match self.link.own {
+            true => self.page_bounds.get().size.width,
+            false => content_width(window),
+        };
+        let panel_width = (room - theme::ui(32.)).min(theme::ui(520.));
         let inset = theme::ui(8.);
         let prompt = self
             .prompt
@@ -1797,6 +1885,9 @@ impl WatchWindow {
                         });
                         view.focus.focus(window, cx);
                         view.input(DriveInput::Down { x, y, count });
+                    } else if view.link.own {
+                        view.focus.focus(window, cx);
+                        view.take_own();
                     }
                 }),
             )
@@ -1848,8 +1939,17 @@ impl WatchWindow {
                 canvas(
                     |_, _, _| {},
                     move |bounds, (), window, cx| {
+                        let own = view.read(cx).link.own;
+                        let before = view.read(cx).page_bounds.replace(bounds);
+                        if own && before != bounds {
+                            let view = view.clone();
+                            window.defer(cx, move |window, cx| {
+                                view.update(cx, |view, cx| {
+                                    view.lay_out_soon(bounds.size, window, cx);
+                                });
+                            });
+                        }
                         let state = view.read(cx);
-                        let before = state.page_bounds.replace(bounds);
                         // A dialog is laid out for the page area.
                         if before.size != bounds.size && state.control.dialog.is_some() {
                             let view = view.clone();
@@ -2023,7 +2123,11 @@ impl EntityInputHandler for WatchWindow {
 
 impl Render for WatchWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        window.set_rem_size(theme::ui(REM));
+        let own = self.link.own;
+        // The window around an own tab keeps the rem of the shared screens.
+        if !own {
+            window.set_rem_size(theme::ui(REM));
+        }
         let width = window.viewport_size().width;
         if std::mem::replace(&mut self.drawn_width, width) != width {
             // GPUI scrolls by the last layout, so ask again after this one.
@@ -2062,6 +2166,7 @@ impl Render for WatchWindow {
         let notice = self
             .notice()
             .map(|(notice, text)| (notice, text.to_owned()));
+        let notice_shown = notice.is_some();
         let offer = self
             .hand_back_offer
             .as_ref()
@@ -2181,8 +2286,18 @@ impl Render for WatchWindow {
             .flex_none()
             .bg(rgb(0x263346))
             .text_color(rgb(0xf1f5f9))
-            .child(toolbar_row)
-            .when(!notes_need_room, |toolbar| {
+            // Over the page, which would follow its area's size.
+            .when(own, |toolbar| {
+                toolbar
+                    .occlude()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
+                    .pt_2()
+            })
+            .children((!own).then_some(toolbar_row))
+            .when(!notes_need_room && !own, |toolbar| {
                 toolbar
                     .child(self.strip_row(cx))
                     .child(self.address_row(window, cx))
@@ -2260,6 +2375,10 @@ impl Render for WatchWindow {
                 )
             }));
         let own_keys = self.notes.has_keys(window, cx);
+        let (above, over) = match own {
+            true => (None, notice_shown.then_some(toolbar)),
+            false => (Some(toolbar), None),
+        };
         let page = self.page(window, cx);
         div()
             .relative()
@@ -2329,6 +2448,9 @@ impl Render for WatchWindow {
                     return;
                 }
                 if !view.can_reach_page() {
+                    if view.link.own {
+                        view.take_own();
+                    }
                     return;
                 }
                 // Windows reports AltGr as Ctrl and Alt, so its characters
@@ -2362,7 +2484,7 @@ impl Render for WatchWindow {
                 }
                 cx.stop_propagation();
             }))
-            .child(toolbar)
+            .children(above)
             .children(self.recording.read(cx).is_open().then(|| {
                 // It scrolls where the toolbar leaves it too little room.
                 div()
@@ -2374,6 +2496,7 @@ impl Render for WatchWindow {
             .children(self.lost_notes(cx))
             .child(self.with_notes(page, window, cx))
             .children(self.capture_viewer())
+            .children(over)
     }
 }
 
@@ -2559,6 +2682,7 @@ mod tests {
             },
             session: "w1".into(),
             created_ms: None,
+            own: false,
             tasks: runtime.handle().clone(),
             svg: cx.update(|cx| cx.svg_renderer()),
         };

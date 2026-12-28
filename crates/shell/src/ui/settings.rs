@@ -70,7 +70,7 @@ impl Offer {
         keys.filter(|&key| !self.without.contains(&Target::Key(key)))
     }
 
-    fn has(&self, entry: &Entry) -> bool {
+    pub(crate) fn has(&self, entry: &Entry) -> bool {
         self.sections.contains(&entry.section) && !self.without.contains(&entry.target)
     }
 
@@ -717,8 +717,9 @@ impl SettingsView {
                             })
                             .children(self.service_controls(own.row, cx))
                             .when(self.section == Section::Search, |page| {
+                                let listed = !self.offer.without.contains(&Target::Prefixes);
                                 page.child(self.engines_card(cx))
-                                    .child(self.address_prefixes())
+                                    .when(listed, |page| page.child(self.address_prefixes()))
                             })
                     }),
             );

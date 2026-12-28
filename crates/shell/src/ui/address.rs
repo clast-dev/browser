@@ -80,6 +80,8 @@ pub(crate) struct AddressView {
     edit: Option<Edit>,
     facts: AddressFacts,
     hint: Hint,
+    /// What the window can do with a suggestion.
+    offers: fn(&Suggestion) -> bool,
     _input: Subscription,
     _value: Subscription,
     _blur: Subscription,
@@ -146,10 +148,16 @@ impl AddressView {
             facts: AddressFacts::default(),
             hint: hint
                 .unwrap_or(|text, window, cx| Tooltip::new(text.to_owned()).build(window, cx)),
+            offers: |_| true,
             _input: events,
             _value: value,
             _blur: blur,
         }
+    }
+
+    /// Leaves out the suggestions that `offers` refuses.
+    pub fn offer_only(&mut self, offers: fn(&Suggestion) -> bool) {
+        self.offers = offers;
     }
 
     pub fn show(&mut self, facts: AddressFacts) {
@@ -310,7 +318,7 @@ impl AddressView {
             edit._history_task = history;
             edit._remote_task = remote_task;
             edit._remote = remote;
-            edit.merge(facts, self.prefix.as_ref());
+            edit.merge(facts, self.prefix.as_ref(), self.offers);
             cx.notify();
         }
     }
@@ -345,7 +353,7 @@ impl AddressView {
                 SuggestionUpdate::History(history) => edit.history = history,
                 SuggestionUpdate::Queries(queries) => edit.queries = queries,
             }
-            edit.merge(facts, self.prefix.as_ref());
+            edit.merge(facts, self.prefix.as_ref(), self.offers);
             cx.notify();
             return true;
         }
@@ -442,7 +450,12 @@ impl AddressView {
 }
 
 impl Edit {
-    fn merge(&mut self, facts: SuggestionFacts<'_>, prefix: Option<&Prefix>) {
+    fn merge(
+        &mut self,
+        facts: SuggestionFacts<'_>,
+        prefix: Option<&Prefix>,
+        offers: fn(&Suggestion) -> bool,
+    ) {
         let selected = self.selected.map(|index| &self.rows[index]);
         let mut rows = if let Some(prefix) = prefix {
             suggest::prefixed(prefix, &self.text, &self.queries)
@@ -457,6 +470,7 @@ impl Edit {
                 crate::sessions::unix_ms(),
             )
         };
+        rows.retain(offers);
         let switches = rows.iter_mut().filter_map(|row| match row {
             Suggestion::Setting { entry, checked } => {
                 let Target::Key(key) = entry.target else {
@@ -670,6 +684,20 @@ mod tests {
             ));
             assert_eq!(view.rows().1, Some(1));
             assert_eq!(view.selected("atlas"), Some(&picked));
+        });
+    }
+
+    #[gpui::test]
+    fn a_window_shows_only_the_suggestions_it_can_follow(cx: &mut TestAppContext) {
+        let (view, _, cx) = field(cx);
+        let webkit = |row: &Suggestion| matches!(row, Suggestion::Prefix(Prefix::WebKit));
+        type_text(&view, "webk", cx);
+        view.update_in(cx, |view, window, cx| {
+            open_edit(view, &[], window, cx);
+            assert!(view.rows().0.iter().any(webkit));
+            view.offer_only(|row| !matches!(row, Suggestion::Prefix(Prefix::WebKit)));
+            open_edit(view, &[], window, cx);
+            assert!(!view.rows().0.iter().any(webkit));
         });
     }
 

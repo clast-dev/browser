@@ -19,7 +19,9 @@ use tokio::sync::mpsc;
 use tokio::time::timeout;
 
 use super::history::HistoryWindow;
-use super::settings::SettingsWindow;
+use super::own;
+use super::own_window::OwnWindow;
+use super::settings::{Back, SettingsWindow};
 use super::strip::next_poll;
 use super::usage::UsageWindow;
 use super::{Link, WatchWindow, connect_driver, hint, replace_view};
@@ -247,7 +249,10 @@ impl HomeWindow {
         match update {
             Update::Listed(connection, listing) => {
                 let (sessions, message) = match listing {
-                    Ok(sessions) => (Some(sessions), None),
+                    Ok(mut sessions) => {
+                        sessions.retain(|session| !own::is_own(session));
+                        (Some(sessions), None)
+                    }
                     Err(message) => (None, Some(message.into())),
                 };
                 if message.is_some() {
@@ -282,7 +287,8 @@ impl HomeWindow {
     }
 
     /// Tab and the arrows choose a session, Enter and Space watch it, Delete
-    /// ends it, R revives it and Ctrl+Z takes the last end back.
+    /// ends it, R revives it and Ctrl+Z takes the last end back. Ctrl+T opens
+    /// a tab of the person's own.
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let modifiers = event.keystroke.modifiers;
         let control = modifiers == Modifiers::control();
@@ -291,8 +297,9 @@ impl HomeWindow {
             "tab" => view.update(cx, |view, cx| view.step(!modifiers.shift, cx)),
             "down" => view.update(cx, |view, cx| view.step(true, cx)),
             "up" => view.update(cx, |view, cx| view.step(false, cx)),
-            "h" | "u" | "z" | "," if control && event.is_held => {}
+            "h" | "u" | "z" | "," | "t" if control && event.is_held => {}
             "," if control => self.show_settings(window, cx),
+            "t" if control => self.show_own_tabs(true, window, cx),
             "h" if control => self.show_history(true, window, cx),
             "u" if control => self.show_usage(window, cx),
             "z" if control => view.update(cx, |view, cx| view.undo_last(cx)),
@@ -305,6 +312,14 @@ impl HomeWindow {
             _ => return,
         }
         cx.stop_propagation();
+    }
+
+    fn show_own_tabs(&self, new_tab: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let (endpoint, tasks) = (self.endpoint.clone(), self.tasks.clone());
+        let svg = self.svg.clone();
+        replace_view(window, cx, |window, cx| {
+            OwnWindow::new(endpoint, tasks, svg, new_tab, window, cx)
+        });
     }
 
     fn show_history(&self, by_keys: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -331,7 +346,8 @@ impl HomeWindow {
         let (endpoint, tasks) = (self.endpoint.clone(), self.tasks.clone());
         let (svg, selected) = (self.svg.clone(), self.view.read(cx).selected.clone());
         replace_view(window, cx, |window, cx| {
-            SettingsWindow::new(endpoint, state_dir, tasks, svg, selected, window, cx)
+            let back = Back::Sessions(selected);
+            SettingsWindow::new(endpoint, state_dir, tasks, svg, back, window, cx)
         });
     }
 
@@ -340,6 +356,7 @@ impl HomeWindow {
             endpoint: self.endpoint.clone(),
             session: session.id.clone(),
             created_ms: Some(session.created_ms),
+            own: false,
             tasks: self.tasks.clone(),
             svg: self.svg.clone(),
         };
@@ -389,6 +406,9 @@ impl Render for HomeWindow {
                             .text_color(theme::FG_3)
                             .child("Agent sessions"),
                     )
+                    .child(button("own-tabs", "Your tabs").on_click(
+                        cx.listener(|home, _, window, cx| home.show_own_tabs(false, window, cx)),
+                    ))
                     .child(
                         button("usage", "Usage").on_click(
                             cx.listener(|home, _, window, cx| home.show_usage(window, cx)),
