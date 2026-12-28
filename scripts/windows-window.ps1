@@ -147,6 +147,25 @@ function ClickPage($x, $y) {
   [Desk]::Click([int]($page.Right - ($script:width - $x) * $page.Scale), [int]($page.Top + $y * $page.Scale))
 }
 
+# Types an address of the fixture's server on the German layout.
+function TypeAddress($text) {
+  foreach ($letter in $text.ToCharArray()) {
+    switch ($letter) {
+      ':' { [Desk]::Press(0x10, 0xBE) }
+      '/' { [Desk]::Press(0x10, 0x37) }
+      '.' { [Desk]::Press(0xBE) }
+      '-' { [Desk]::Press(0xBD) }
+      default { [Desk]::Press([int][char]::ToUpper($letter)) }
+    }
+  }
+}
+
+# Whether the fixture's marker has the blue that text in its field gives it.
+function MarkerIsBlue {
+  $page = FindPage
+  if ($page) { ([Desk]::Pixel([int]($page.Right - 48 * $page.Scale), [int]($page.Top + 44 * $page.Scale)) -band 0xFF) -lt 100 }
+}
+
 # Whether the service keeps a visit of the fixture.
 function Visited { [bool](Select-String -Quiet -SimpleMatch 'linux-watch.html' "$state/history.jsonl" -ErrorAction SilentlyContinue) }
 
@@ -341,6 +360,27 @@ try {
   Capture 'session-ended'
   [Desk]::Press(0x11, 0x5A)
   Await 'Ctrl+Z takes the end back' { -not ((Browser sessions list) -match '\bending\b') } | Out-Null
+
+  # A tab of the person's own. The keys after Ctrl+T are for it, however long
+  # its session takes to start.
+  [Desk]::Press(0x11, 0x54)
+  TypeAddress "127.0.0.1:$port/linux-watch.html"
+  Capture 'own-address'
+  [Desk]::Press(0x0D)
+  Await 'an address opens in a tab of the person' { $app.Refresh(); $app.MainWindowTitle -match '^Watched tab fixture' -and (FindPage) } 40 | Out-Null
+  Start-Sleep 1
+  Check 'the page starts without text' (-not (MarkerIsBlue)) ''
+  [Desk]::Press(0x09); [Desk]::Press(0x48); [Desk]::Press(0x49)
+  Await 'the page gets the keys' { MarkerIsBlue } | Out-Null
+  Capture 'own-page'
+  $seen = Browser tabs
+  Check 'the agent lists its own tab only' (([regex]::Matches($seen, 'linux-watch\.html')).Count -eq 1) $seen
+  [Desk]::Press(0x11, 0x57)
+  Await 'Ctrl+W closes the tab' { $app.Refresh(); $app.MainWindowTitle -eq 'Clast Browser' -and -not (FindPage) } | Out-Null
+  Capture 'own-closed'
+  ClickAt 26 21
+  Start-Sleep 1
+  Capture 'own-left'
 
   # With its icon in the taskbar the app outlives the window.
   $script:arrow = Await 'the taskbar has the icon' { Icon }
