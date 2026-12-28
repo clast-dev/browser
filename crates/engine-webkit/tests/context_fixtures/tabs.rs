@@ -1,3 +1,4 @@
+use std::slice::from_ref;
 use std::time::Duration;
 
 use clast_browser_engine::{Context, EVENT_BUFFER, Engine, EngineError, TabEventKind};
@@ -159,7 +160,7 @@ async fn a_page_opens_one_tab_per_click_and_none_on_load(engine: &WebKitEngine) 
         .unwrap();
     let page = context.snapshot(&opener).await.unwrap();
     let line = page.text.lines().find(|l| l.contains("Open two")).unwrap();
-    assert_eq!(refused().await, [opener.clone()], "the window on load");
+    assert_eq!(refused().await, from_ref(&opener), "the window on load");
     context.click(&opener, ref_of(line)).await.unwrap();
     let tabs = tabs_until(&context, |tabs| {
         tabs.iter().any(|(_, info)| info.url.ends_with("?one"))
@@ -181,7 +182,7 @@ async fn a_page_opens_one_tab_per_click_and_none_on_load(engine: &WebKitEngine) 
     assert_eq!(urls, ["popup-on-load.html", "popup-target.html?one"]);
     assert_eq!(
         refused().await,
-        [opener.clone()],
+        from_ref(&opener),
         "the click's second window"
     );
 
