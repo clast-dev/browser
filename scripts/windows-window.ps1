@@ -38,6 +38,7 @@ public static class Desk {
   [DllImport("user32.dll")] static extern int GetMenuItemCount(IntPtr m);
   [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetMenuString(IntPtr m, uint i, StringBuilder t, int n, uint f);
   [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
   [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
   [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr LoadKeyboardLayout(string id, uint f);
   [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindow(string c, string t);
@@ -409,8 +410,12 @@ try {
   Await 'the page with a file field shows' { $app.Refresh(); $app.MainWindowTitle -match '^Pick a file' } | Out-Null
   Start-Sleep 1
   [Desk]::Press(0x09); [Desk]::Press(0x20)
-  Await 'the file dialog opens' { [Desk]::FindWindow('#32770', [NullString]::Value) -ne [IntPtr]::Zero } | Out-Null
-  Start-Sleep 1
+  # Its window is there seconds before it shows and takes keys.
+  Await 'the file dialog opens' {
+    $dialog = [Desk]::FindWindow('#32770', [NullString]::Value)
+    $dialog -ne [IntPtr]::Zero -and [Desk]::GetForegroundWindow() -eq $dialog
+  } 60 | Out-Null
+  Start-Sleep 2
   Set-Clipboard (Resolve-Path "$files/$note").Path
   [Desk]::Press(0x11, 0x56)
   Start-Sleep 1
