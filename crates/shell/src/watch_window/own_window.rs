@@ -17,6 +17,7 @@ use gpui_component::{
 use gpui_kit_assets::IconName;
 
 use super::address::{self, Shortcut};
+use super::files::Files;
 use super::home::HomeWindow;
 use super::own::{self, OwnTabs};
 use super::settings::{Back, SettingsWindow};
@@ -69,6 +70,7 @@ pub(super) struct OwnWindow {
     tabs: Entity<TabsView>,
     address: Entity<AddressView>,
     home: Entity<HomeView>,
+    files: Entity<Files>,
     /// The tab on show, and its page once it has one to show.
     shown: Option<Tab>,
     page: Option<Entity<WatchWindow>>,
@@ -122,6 +124,9 @@ impl OwnWindow {
         });
         let dir = endpoint.state_dir.clone();
         let home = cx.new(|_| HomeView::new(dir.as_deref()));
+        let files = own.read(cx).files().clone();
+        cx.on_release(|view, cx| view.files.update(cx, |files, _| files.leave()))
+            .detach();
         let subscriptions = vec![
             cx.observe_in(&own, window, |view, _, window, cx| view.sync(window, cx)),
             cx.subscribe_in(&tabs, window, Self::tabs_event),
@@ -144,6 +149,10 @@ impl OwnWindow {
                     view.focus_address(false, window, cx);
                 }
             }),
+            cx.observe(&files, |_, _, cx| cx.notify()),
+            cx.subscribe_in(&files, window, |view, _, _, window, cx| {
+                view.focus_page(window, cx);
+            }),
             Self::intercept_keys(window, cx),
         ];
         let mut view = Self {
@@ -155,6 +164,7 @@ impl OwnWindow {
             tabs,
             address,
             home,
+            files,
             shown: None,
             page: None,
             expecting: false,
@@ -276,6 +286,8 @@ impl OwnWindow {
         self.at_home = self.shows_home(cx);
         self.sync_home(cx);
         self.refresh_suggestions(SuggestionUpdate::Refresh, cx);
+        let shown = self.shown.clone().filter(|_| !self.expecting);
+        self.files.update(cx, |files, cx| files.show(shown, cx));
         cx.notify();
     }
 
@@ -811,6 +823,7 @@ impl OwnWindow {
                     TabItem {
                         // The person has all of these, always.
                         held: false,
+                        asks: self.files.read(cx).asks(&row.tab),
                         ..TabItem::of_window(row, None, false, active)
                     }
                 })
@@ -1055,7 +1068,8 @@ impl Render for OwnWindow {
                             .flex_1()
                             .min_h_0()
                             .child(measured.absolute().inset_0())
-                            .children(below),
+                            .children(below)
+                            .child(self.files.clone()),
                     ),
             )
     }
@@ -1065,11 +1079,12 @@ impl Render for OwnWindow {
 mod tests {
     use clast_browser_kit::tab_control::Command;
     use clast_browser_kit::tabs::Load;
-    use clast_browser_sdk::Event;
+    use clast_browser_sdk::{AppAnswer, AppWant, Event};
     use gpui::{EntityInputHandler as _, TestAppContext, VisualTestContext, point};
     use gpui_component::Root;
     use tokio::sync::mpsc;
 
+    use super::super::files::News;
     use super::super::own::tests::Asked;
     use super::super::shown;
     use super::*;
@@ -1672,6 +1687,54 @@ mod tests {
         };
         in_view("ctrl-shift-tab", "tab-t39");
         in_view("ctrl-tab", "tab-t0");
+    }
+
+    #[gpui::test]
+    fn a_question_about_a_file_marks_its_tab_and_gives_the_keys_back(cx: &mut TestAppContext) {
+        let mut window = open(cx, &[ONE, TWO]);
+        let files = window
+            .view
+            .read_with(window.cx, |view, _| view.files.clone());
+        let (answers, mut answered) = mpsc::unbounded_channel();
+        let (url, filename) = ("https://one.test/a.pdf".into(), "a.pdf".into());
+        files.update(window.cx, |files, cx| {
+            files.answer_to(answers);
+            let news = News::Asked {
+                request: 7,
+                tab: Tab("t0".into()),
+                origin: "https://one.test".into(),
+                want: AppWant::Download { url, filename },
+            };
+            files.hear(news, cx);
+        });
+        let page = window.cx.debug_bounds("own-page").unwrap();
+        for percent in crate::INTERFACE_SIZES {
+            window
+                .cx
+                .update(|_, cx| theme::set_interface_size(percent, cx));
+            for (width, height) in [(420., 260.), (960., 650.)] {
+                let size = gpui::size(gpui::px(width), gpui::px(height));
+                window.cx.simulate_resize(size);
+                window.cx.run_until_parked();
+                let area = window.cx.debug_bounds("own-page").unwrap();
+                let card = window.cx.debug_bounds("file-card").unwrap();
+                assert!(area.contains(&card.origin), "{percent}: {card:?}");
+                assert!(area.contains(&card.bottom_right()), "{percent}: {card:?}");
+            }
+        }
+        window.cx.update(|_, cx| theme::set_interface_size(100, cx));
+        window.cx.run_until_parked();
+        assert_eq!(window.cx.debug_bounds("own-page"), Some(page));
+        assert!(files.read_with(window.cx, |files, _| files.asks(&Tab("t0".into()))));
+
+        window.cx.simulate_keystrokes("ctrl-l");
+        assert!(!window.page_has_keys());
+        let no = window.cx.debug_bounds("file-no").unwrap().center();
+        window.cx.simulate_click(no, Modifiers::none());
+        window.cx.run_until_parked();
+        assert_eq!(answered.try_recv(), Ok((7, AppAnswer::Refuse)));
+        assert!(window.cx.debug_bounds("file-card").is_none());
+        assert!(window.page_has_keys());
     }
 
     #[gpui::test]

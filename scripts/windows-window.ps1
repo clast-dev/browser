@@ -14,6 +14,10 @@ $shell = Join-Path $repo "target/$Build/clast-browser-shell.exe"
 $out = New-Item -ItemType Directory -Force (Join-Path $repo 'target/windows-window')
 $state = Join-Path $env:TEMP "clast-window-$PID"
 $port = 8731
+# A page with a file field and a file to save, on a port of their own.
+$filesPort = 8732
+$files = Join-Path $env:TEMP "clast-files-$PID"
+$saved = Join-Path $env:USERPROFILE "Downloads/clast-notes-$PID.bin"
 
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 Add-Type -ReferencedAssemblies System.Drawing.Primitives, System.Drawing.Common, System.Runtime.InteropServices, System.Threading.Thread, System.Collections, System.Private.Windows.GdiPlus, System.Private.Windows.Core @'
@@ -225,11 +229,16 @@ function CloseWindow {
   Check 'the app stays without a window' (-not $app.HasExited) ''
 }
 
-$server = $app = $null
+$server = $fileServer = $app = $null
 try {
   [void][Desk]::SetProcessDPIAware()
   $env:CLAST_BROWSER_STATE_DIR = $state
   $server = Start-Process python -PassThru -WindowStyle Hidden -ArgumentList '-m', 'http.server', $port, '--bind', '127.0.0.1', '--directory', "`"$(Join-Path $repo 'fixtures')`""
+  New-Item -ItemType Directory $files | Out-Null
+  Set-Content "$files/clast-notes-$PID.bin" 'apple'
+  Set-Content "$files/pick.html" '<title>Pick a file</title><input type=file onchange="files[0].text().then(text => document.title = `Got ${text.trim()}`)">'
+  $fileServer = Start-Process python -PassThru -WindowStyle Hidden -ArgumentList '-m', 'http.server', $filesPort, '--bind', '127.0.0.1', '--directory', "`"$files`""
+  Await 'the files are served' { Test-Connection 127.0.0.1 -TcpPort $filesPort -Quiet } | Out-Null
   Await 'the fixture is served' { Test-Connection 127.0.0.1 -TcpPort $port -Quiet } | Out-Null
   $env:CLAST_BROWSER_TOKEN = (Browser workspace) -replace '.*='
   $tab = Browser open "http://127.0.0.1:$port/linux-watch.html"
@@ -378,6 +387,33 @@ try {
   Capture 'own-page'
   $seen = Browser tabs
   Check 'the agent lists its own tab only' (([regex]::Matches($seen, 'linux-watch\.html')).Count -eq 1) $seen
+  # The address of a file asks where to put it. Save is the card's last button.
+  [Desk]::Press(0x11, 0x4C)
+  TypeAddress "127.0.0.1:$filesPort/clast-notes-$PID.bin"
+  [Desk]::Press(0x0D)
+  Start-Sleep 3
+  Capture 'own-download-asks'
+  $size = [Box]::new(); [void][Desk]::GetClientRect($script:window, [ref]$size)
+  ClickAt ($size.R - 38) 98
+  Await 'Save puts the download in Downloads' { (Get-Content $saved -ErrorAction SilentlyContinue) -eq 'apple' } | Out-Null
+  Start-Sleep 1
+  Capture 'own-download-saved'
+  # A file field opens the system's dialog, which takes a path as typed.
+  [Desk]::Press(0x11, 0x4C)
+  TypeAddress "127.0.0.1:$filesPort/pick.html"
+  [Desk]::Press(0x0D)
+  Await 'the page with a file field shows' { $app.Refresh(); $app.MainWindowTitle -match '^Pick a file' } | Out-Null
+  Start-Sleep 1
+  [Desk]::Press(0x09); [Desk]::Press(0x20)
+  Await 'the file dialog opens' { [Desk]::FindWindow('#32770', [NullString]::Value) -ne [IntPtr]::Zero } | Out-Null
+  Start-Sleep 1
+  Set-Clipboard (Resolve-Path "$files/clast-notes-$PID.bin").Path
+  [Desk]::Press(0x11, 0x56)
+  Start-Sleep 1
+  Capture 'own-file-dialog'
+  [Desk]::Press(0x0D)
+  Await 'the page gets the chosen file' { $app.Refresh(); $app.MainWindowTitle -match '^Got apple' } | Out-Null
+  Capture 'own-file-chosen'
   [Desk]::Press(0x11, 0x57)
   Await 'Ctrl+W closes the tab' { $app.Refresh(); $app.MainWindowTitle -eq 'Clast Browser' -and -not (FindPage) } | Out-Null
   Capture 'own-closed'
@@ -424,7 +460,7 @@ try {
   Check 'the icon went with it' (-not (Icon)) (Icon)
 } finally {
   if (Test-Path "$out/shell.log") { Get-Content "$out/shell.log" }
-  foreach ($process in $app, $server) { if ($process -and -not $process.HasExited) { $process.Kill($true) } }
+  foreach ($process in $app, $server, $fileServer) { if ($process -and -not $process.HasExited) { $process.Kill($true) } }
   # The service of this run, which the first call started.
   Get-CimInstance Win32_Process -Filter "Name='clast-browser.exe'" |
     Where-Object { $_.CommandLine -like "*$state*" } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
@@ -434,6 +470,7 @@ try {
     Copy-Item "$state/service.log" "$out/service.log"
     Get-Content "$state/service.log" -Tail 40
   }
+  Remove-Item $files, $saved -Recurse -Force -ErrorAction SilentlyContinue
   Remove-Item $state -Recurse -Force -ErrorAction SilentlyContinue
 }
 # The refused call above left its own exit code.

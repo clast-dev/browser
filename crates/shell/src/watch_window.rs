@@ -34,6 +34,7 @@ use tokio::time::timeout;
 
 mod address;
 mod background;
+mod files;
 mod history;
 mod home;
 mod notes;

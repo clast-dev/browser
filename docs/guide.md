@@ -72,11 +72,18 @@ agents. Your tabs stay open meanwhile.
 | --- | --- |
 | Go somewhere | Type an address or a search, or pick a suggestion with the arrows and Enter or with the pointer. The start page lists the dev servers on this computer. |
 | Search a site directly | Add a search engine and a keyword in **Settings → Search**, then type the keyword and the query. |
+| Save a download or choose a file | A card at the top right of the page asks. **Save** puts the file in your Downloads folder, under a new name if the name is taken. A page that asks for a file opens the system's dialog. |
 | Use the keyboard | Ctrl+T and Ctrl+W open and close a tab, Ctrl+Tab and Ctrl+Shift+Tab switch. Ctrl+L goes to the address, Alt+Left and Alt+Right through the history, and F5 or Ctrl+R reloads. |
 
 Your tabs and their sign-ins last until you quit the app or the service stops.
-Downloads and file pickers do not work in them yet, and you cannot annotate
-their pages or hand them to an agent.
+So does a download that still runs. You cannot annotate their pages or hand
+them to an agent yet.
+
+An answer about a file is due within two minutes. After that the download is
+not saved, or the page gets a cancel. A question ends when its page goes on to
+another one, and a download you said yes to goes on when you close its tab.
+Choosing a folder is not supported. On Linux the file dialog comes from
+`xdg-desktop-portal`, which most desktops have. **Save** works without it.
 
 ## Find your way around the Mac app
 
