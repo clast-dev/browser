@@ -68,6 +68,7 @@ async fn the_badge_survives_a_reload_and_goes_with_the_reporter() {
         x: 60.0,
         y: 120.0,
         count: 1,
+        extend: false,
     };
     owner
         .browser()

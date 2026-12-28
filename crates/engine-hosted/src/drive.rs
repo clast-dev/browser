@@ -6,7 +6,16 @@ use clast_browser_protocol as wire;
 pub(crate) fn wire_input(input: &DriveInput) -> wire::DriveInput {
     use wire::DriveInput as W;
     match input.clone() {
-        DriveInput::Click { at: [x, y], count } => W::Click { x, y, count },
+        DriveInput::Click {
+            at: [x, y],
+            count,
+            extend,
+        } => W::Click {
+            x,
+            y,
+            count,
+            extend,
+        },
         DriveInput::RightClick { at: [x, y] } => W::RightClick { x, y },
         DriveInput::Wheel([x, y], [delta_x, delta_y]) => W::Wheel {
             x,

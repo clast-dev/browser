@@ -714,6 +714,7 @@ mod tests {
         let click = DriveInput::Click {
             at: [40., 40.],
             count: 1,
+            extend: false,
         };
         let context = browser.context_for(tab).unwrap();
         context.drive(tab, &click).await.unwrap();

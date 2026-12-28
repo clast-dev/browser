@@ -600,6 +600,9 @@ pub enum TabEventKind {
         bounds: Bounds,
         revision: u64,
         anchor: Option<String>,
+        extend: bool,
+        /// The nearest sibling with a box is alongside the picked element.
+        in_row: bool,
     },
     /// The pick ended without an element: cancelled, the page navigated, or
     /// the element could not be named.
@@ -703,6 +706,7 @@ pub enum DriveInput {
     Click {
         at: [f64; 2],
         count: u8,
+        extend: bool,
     },
     /// Presses and releases the right button once.
     RightClick {

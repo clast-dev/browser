@@ -1072,6 +1072,7 @@ mod tests {
                         x: 40.,
                         y: 40.,
                         count: 1,
+                        extend: false,
                     }))
                     .unwrap()
             };
@@ -1173,6 +1174,7 @@ mod tests {
                 x: 40.,
                 y: 40.,
                 count: 1,
+                extend: false,
             };
             watch.drive.send(DriveCommand::Input(click)).unwrap();
             let opened = loop {
@@ -1286,6 +1288,7 @@ mod tests {
             x: 40.,
             y: 40.,
             count: 1,
+            extend: false,
         });
         input(DriveInput::Compose {
             text: "a".into(),

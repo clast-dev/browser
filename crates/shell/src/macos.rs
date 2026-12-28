@@ -3723,7 +3723,7 @@ mod tests {
                             width: 9.,
                             height: 9.,
                         };
-                        frame.notes.pick_for_test(&tab, bounds);
+                        frame.notes.pick_for_test(&tab, bounds, false);
                     }
                     let update = crate::watched_notes::Update {
                         frame,

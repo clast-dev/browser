@@ -64,6 +64,7 @@ const CAPABILITIES: &[Capability] = &[
     // For the person's notes. No agent of a tab may pick or drive.
     Capability::Drive,
     Capability::Pick,
+    Capability::PickExtend,
     Capability::Markers,
     Capability::Anchor,
     Capability::AnchorLookup,
@@ -553,6 +554,8 @@ impl Shared {
                 bounds,
                 revision,
                 anchor,
+                extend,
+                in_row,
             } => {
                 self.tell(&page).await?;
                 self.with(&page, |known| known.picking = Pick::None);
@@ -566,6 +569,8 @@ impl Shared {
                     },
                     revision,
                     anchor,
+                    extend,
+                    in_row,
                 };
                 self.sender.event(&tab, picked).await
             }
@@ -1095,9 +1100,17 @@ impl Shared {
             HostOp::LookupAnchor { anchor } => HostResult::AnchorMatch {
                 outcome: ctx.lookup_anchor(page, anchor).await?,
             },
-            HostOp::Drive { input, .. } => match ctx.drive(page, &pointer_input(input)?).await? {
-                Driven::Text(text) => HostResult::Text { text },
-                _ => HostResult::Done,
+            HostOp::Drive { input, .. } => match annotation_input(input)? {
+                DriveInput::Key(key) => {
+                    if self.with(page, |known| known.picking) == Some(Pick::Running) {
+                        ctx.drive_picker_key(page, key).await?;
+                    }
+                    HostResult::Done
+                }
+                input => match ctx.drive(page, &input).await? {
+                    Driven::Text(text) => HostResult::Text { text },
+                    _ => HostResult::Done,
+                },
             },
             HostOp::Viewport => {
                 let [width, height] = ctx.viewport(page).await?;
@@ -1210,11 +1223,20 @@ fn missing(op: &HostOp) -> Capability {
     }
 }
 
-/// The input that reaches a tab through the service: the person's pointer
+/// The person's pointer and picker keys reach the tab through the service
 /// while they annotate. The window sends everything else itself.
-fn pointer_input(input: &WireInput) -> EngineResult<DriveInput> {
+fn annotation_input(input: &WireInput) -> EngineResult<DriveInput> {
     Ok(match *input {
-        WireInput::Click { x, y, count } => DriveInput::Click { at: [x, y], count },
+        WireInput::Click {
+            x,
+            y,
+            count,
+            extend,
+        } => DriveInput::Click {
+            at: [x, y],
+            count,
+            extend,
+        },
         WireInput::Down { x, y, count } => DriveInput::Down { at: [x, y], count },
         WireInput::Move { x, y, pressed } => DriveInput::Move {
             at: [x, y],
@@ -1227,6 +1249,13 @@ fn pointer_input(input: &WireInput) -> EngineResult<DriveInput> {
             delta_x,
             delta_y,
         } => DriveInput::Wheel([x, y], [delta_x, delta_y]),
+        WireInput::Key { ref key } => {
+            let chord: clast_browser_engine::Chord = key.parse().map_err(EngineError::Engine)?;
+            if chord.picker_key().is_none() {
+                return Err(EngineError::Unsupported(Capability::Drive));
+            }
+            DriveInput::Key(chord)
+        }
         // Cancels a composition; the notes take the tab with one.
         WireInput::Compose { ref text, .. } if text.is_empty() => DriveInput::Compose {
             text: String::new(),

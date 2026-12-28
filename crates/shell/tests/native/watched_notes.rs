@@ -123,6 +123,44 @@ pub(super) async fn check(
     wait_for_next_frame(cx, window).await;
     capture(&native, "watched-note-composing");
     key(&native, "x", 7, NSEventModifierFlags::empty());
+    key(
+        &native,
+        "p",
+        35,
+        NSEventModifierFlags::Command | NSEventModifierFlags::Option,
+    );
+    wait_for(cx, "Pick Again gives watched Chromium the keys", |_| {
+        editing().is_none().then_some(())
+    })
+    .await;
+    wait_for_next_frame(cx, window).await;
+    for (text, code, flags) in [
+        ("\u{f703}", 124, NSEventModifierFlags::empty()),
+        ("\r", 36, NSEventModifierFlags::Shift),
+    ] {
+        let event = key_event(&native, text, code, flags);
+        NSApplication::sharedApplication(native.mtm()).sendEvent(&event);
+    }
+    wait_for(
+        cx,
+        "Shift+Enter picks and returns focus to the watched editor",
+        |cx| {
+            let next = picker(cx)?;
+            (matches!(next, PickerState::Picked { .. })
+                && next != first
+                && editing().as_deref() == Some("x"))
+            .then_some(())
+        },
+    )
+    .await;
+    wait_for_next_frame(cx, window).await;
+    capture_note_state(cx, &native, "watched-note-group-composing").await;
+    key(&native, "z", 6, NSEventModifierFlags::Command);
+    wait_for(cx, "Undo restores the watched selection", |cx| {
+        (picker(cx).as_ref() == Some(&first)).then_some(())
+    })
+    .await;
+    wait_for_next_frame(cx, window).await;
     click_at(SECOND);
     wait_for(cx, "the second click moves the watched note", |cx| {
         let next = picker(cx)?;

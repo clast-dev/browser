@@ -27,8 +27,8 @@ pub(super) struct Report {
     generation: u64,
     hidden: Vec<String>,
     badges: Vec<Badge>,
-    #[serde(default)]
     outline: Option<Outline>,
+    outlines: Vec<Outline>,
 }
 
 type OutlineObserver = std::rc::Weak<dyn Fn([f64; 4])>;
@@ -36,7 +36,7 @@ type OutlineObserver = std::rc::Weak<dyn Fn([f64; 4])>;
 #[derive(Default)]
 struct Drawing {
     badges: Vec<Badge>,
-    outline: Option<Outline>,
+    outlines: Vec<Outline>,
 }
 
 #[derive(Default)]
@@ -73,7 +73,7 @@ define_class!(
         fn draw(&self, _: NSRect) {
             let bounds = self.bounds();
             let drawing = self.ivars().borrow();
-            if let Some([x, y, width, height]) = drawing.outline {
+            for &[x, y, width, height] in &drawing.outlines {
                 // The picker's highlight colors (picker.js), drawn as chrome.
                 let rect = NSRect::new(NSPoint::new(x, y), NSSize::new(width, height));
                 let blue = NSColor::colorWithSRGBRed_green_blue_alpha(0.102, 0.451, 0.910, 1.0);
@@ -227,7 +227,7 @@ impl Markers {
             .map(|(note, ..)| note.clone())
             .collect();
         let mut overlay = self.overlay.borrow_mut();
-        if report.badges.is_empty() && report.outline.is_none() {
+        if report.badges.is_empty() && report.outlines.is_empty() {
             if let Some(overlay) = overlay.take() {
                 overlay.removeFromSuperview();
             }
@@ -246,7 +246,7 @@ impl Markers {
             });
             *overlay.ivars().borrow_mut() = Drawing {
                 badges: report.badges,
-                outline: report.outline,
+                outlines: report.outlines,
             };
             overlay.setNeedsDisplay(true);
         }

@@ -436,9 +436,15 @@ fn refused(error: EngineError) -> DriveError {
 fn engine_input(input: &DriveInput) -> Result<EngineInput, String> {
     input.check()?;
     Ok(match input {
-        DriveInput::Click { x, y, count } => EngineInput::Click {
+        DriveInput::Click {
+            x,
+            y,
+            count,
+            extend,
+        } => EngineInput::Click {
             at: [*x, *y],
             count: *count,
+            extend: *extend,
         },
         DriveInput::RightClick { x, y } => EngineInput::RightClick { at: [*x, *y] },
         DriveInput::Down { x, y, count } => EngineInput::Down {
@@ -682,6 +688,7 @@ mod tests {
                 x: 16.0,
                 y: 16.0,
                 count: 1,
+                extend: false,
             }))
             .unwrap();
         let followed = tokio::time::timeout(std::time::Duration::from_secs(5), async {

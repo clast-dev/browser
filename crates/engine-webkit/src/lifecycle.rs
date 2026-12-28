@@ -177,9 +177,24 @@ define_class!(
 
         #[unsafe(method(keyDown:))]
         fn key_down(&self, event: &NSEvent) {
-            crate::navigation::note_use(self, !crate::keys::is_ours(event));
+            let person = !crate::keys::is_ours(event);
+            crate::navigation::note_use(self, person);
+            if person && crate::navigation::with_picker(self, |picker| picker.key_down(self, event)) == Some(true) {
+                return;
+            }
             // SAFETY: forward the key to WebKit.
             unsafe { msg_send![super(self), keyDown: event] }
+        }
+
+        #[unsafe(method(keyUp:))]
+        fn key_up(&self, event: &NSEvent) {
+            if !crate::keys::is_ours(event)
+                && crate::navigation::with_picker(self, |picker| picker.key_up(event)) == Some(true)
+            {
+                return;
+            }
+            // SAFETY: forward the release to WebKit.
+            unsafe { msg_send![super(self), keyUp: event] }
         }
 
         #[unsafe(method(mouseUp:))]

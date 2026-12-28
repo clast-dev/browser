@@ -5578,6 +5578,7 @@ async fn a_note_marker_returns_to_its_element_after_a_reload() {
     let outline = MarkerOutline::Picked {
         r#ref: r#ref.clone(),
         revision,
+        others: Vec::new(),
     };
     ws.notes()
         .set_note_markers_outlined(&tab, &[], Some(outline))
@@ -7452,6 +7453,7 @@ async fn a_person_types_into_a_watched_tab_and_submits_its_form() {
             x: 120.0,
             y: 55.0,
             count: 1,
+            extend: false,
         },
         DriveInput::Text {
             text: "hello worldd".into(),
@@ -7757,6 +7759,7 @@ async fn german_typing_with_a_dead_key_gives_the_exact_text_and_submits() {
         x: 120.0,
         y: 55.0,
         count: 1,
+        extend: false,
     }];
     inputs.extend(["G", "r", "ü", "ß", "e", " "].map(text));
     inputs.push(DriveInput::Compose {
@@ -7802,6 +7805,7 @@ async fn select_all_copy_cut_and_paste_in_a_driven_field() {
             x: 120.0,
             y: 55.0,
             count: 1,
+            extend: false,
         },
         DriveInput::Text {
             text: "copy me".into(),
@@ -7870,6 +7874,7 @@ async fn copy_and_cut_read_the_field_focused_inside_a_frame() {
             x: 120.0,
             y: 55.0,
             count: 1,
+            extend: false,
         },
         DriveInput::Text {
             text: "framed".into(),
@@ -7906,6 +7911,7 @@ async fn copy_and_cut_read_the_field_focused_inside_a_frame() {
             x: 120.0,
             y: 355.0,
             count: 1,
+            extend: false,
         },
         DriveInput::Paste {
             text: "shout".into(),
@@ -7944,6 +7950,7 @@ async fn hand_back_after_a_paste_keeps_the_committed_text() {
             x: 120.0,
             y: 55.0,
             count: 1,
+            extend: false,
         },
         DriveInput::Text { text: "ab".into() },
         DriveInput::Compose {
@@ -7972,6 +7979,7 @@ async fn hand_back_after_a_paste_keeps_the_committed_text() {
             x: 120.0,
             y: 55.0,
             count: 1,
+            extend: false,
         },
         DriveInput::Text { text: "ok".into() },
         DriveInput::Compose {
@@ -8015,6 +8023,7 @@ async fn a_dialog_defers_the_hand_back_cancel_without_dropping_it() {
             x: 120.0,
             y: 55.0,
             count: 1,
+            extend: false,
         },
         DriveInput::Text { text: "ok".into() },
         DriveInput::Compose {
@@ -8194,6 +8203,7 @@ async fn a_right_click_reaches_the_watched_page_and_releases_after_a_dialog() {
         x: 60.0,
         y,
         count: 1,
+        extend: false,
     };
     driver
         .browser()
@@ -8618,6 +8628,7 @@ async fn a_composition_whose_first_step_opens_a_dialog_is_cancelled_at_hand_back
             x: 120.0,
             y: 55.0,
             count: 1,
+            extend: false,
         },
         DriveInput::Text { text: "ok".into() },
     ] {
@@ -8666,6 +8677,7 @@ async fn a_composition_shows_the_input_method_selected_segment() {
             x: 120.0,
             y: 55.0,
             count: 1,
+            extend: false,
         },
         DriveInput::Text { text: "ok".into() },
         DriveInput::Compose {
@@ -8720,6 +8732,7 @@ async fn copy_and_cut_take_what_the_page_handler_set() {
             x: 120.0,
             y: 55.0,
             count: 1,
+            extend: false,
         },
         DriveInput::Key {
             key: "Mod+A".into(),
@@ -8768,6 +8781,7 @@ async fn copy_and_cut_in_an_email_field_whose_emptying_opens_a_dialog() {
             x: 120.0,
             y: 55.0,
             count: 1,
+            extend: false,
         },
         DriveInput::Text {
             text: "a@b.example".into(),
@@ -8814,6 +8828,7 @@ async fn a_paste_into_a_cross_origin_frame_does_not_reach_the_parent() {
             x: 120.0,
             y: 55.0,
             count: 1,
+            extend: false,
         },
         DriveInput::Paste {
             text: "secret".into(),
@@ -8853,6 +8868,7 @@ async fn a_driven_tab_is_never_unloaded_under_its_frame_stream() {
         x: 400.0,
         y: 400.0,
         count: 1,
+        extend: false,
     };
     driver
         .browser()
@@ -8909,7 +8925,12 @@ async fn probe_popups_in_the_frame_stream() {
         .unwrap();
     // The select's middle, and the date field's picker button.
     for (name, x, y) in [("select", 120.0, 115.0), ("date", 213.0, 176.0)] {
-        let click = DriveInput::Click { x, y, count: 1 };
+        let click = DriveInput::Click {
+            x,
+            y,
+            count: 1,
+            extend: false,
+        };
         driver.browser().drive(&session, &tab, click).await.unwrap();
         // The newest frame: the last before the stream goes quiet.
         let mut frame = frame_as(&mut watch, FrameFormat::Jpeg).await;

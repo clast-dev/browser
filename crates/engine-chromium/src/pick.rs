@@ -23,7 +23,7 @@ use serde_json::{Value, json};
 use tokio::sync::broadcast::{self, error::RecvError};
 
 use crate::cdp::{Cdp, Event};
-use crate::{Tab, Undo, str_field};
+use crate::{ChromiumContext, Tab, Undo, str_field};
 
 /// The isolated world the overlay runs in; the binding exists only there.
 pub const WORLD: &str = "clast-pick";
@@ -55,8 +55,8 @@ fn cancel_src(id: u64) -> String {
 }
 
 /// Has pick `id` pick what is at the point, unless it is over.
-fn pick_src(id: u64, [x, y]: [f64; 2]) -> String {
-    format!("{}?.pick({x}, {y})", key(id))
+fn pick_src(id: u64, [x, y]: [f64; 2], extend: bool) -> String {
+    format!("{}?.pick({x}, {y}, {extend})", key(id))
 }
 
 /// Pick `id`'s picked element, once, as an object.
@@ -72,6 +72,20 @@ fn show_src(id: u64, visible: bool) -> String {
 
 fn forget_src(id: u64) -> String {
     format!("delete {}", key(id))
+}
+
+impl ChromiumContext {
+    /// Sends a key to the picker only, dropping it if the pick ended meanwhile.
+    pub async fn drive_picker_key(
+        &self,
+        tab: &TabId,
+        key: clast_browser_engine::Chord,
+    ) -> Result<()> {
+        if let Some(tab) = self.live_tab(tab).await? {
+            self.pick_takes(&tab, &DriveInput::Key(key)).await?;
+        }
+        Ok(())
+    }
 }
 
 impl crate::Shared {
@@ -217,7 +231,7 @@ impl crate::Shared {
     /// page. Also while the page is about to be replaced, as it may stay.
     pub(crate) async fn pick_takes(&self, tab: &Tab, input: &DriveInput) -> Result<bool> {
         let none = lock(tab).is_none() && tab.pick_pressed.load(Ordering::Relaxed) == 0;
-        if none || !presses(input) {
+        if none || (!presses(input) && pick_key(input).is_none()) {
             return Ok(false);
         }
         let _busy = tab.turn_on_any_page().await?;
@@ -227,6 +241,19 @@ impl crate::Shared {
     /// [`Self::pick_takes`] with the tab's turn held, so no pick starts
     /// meanwhile.
     pub(crate) async fn pick_takes_now(&self, tab: &Tab, input: &DriveInput) -> Result<bool> {
+        if let Some((key_name, extend)) = pick_key(input) {
+            let Some((id, context)) = lock(tab).as_ref().map(|p| (p.id, p.context)) else {
+                return Ok(false);
+            };
+            let expression = format!("{}?.key({}, {extend})", key(id), json!(key_name));
+            self.call(
+                tab,
+                "Runtime.evaluate",
+                json!({ "expression": expression, "contextId": context }),
+            )
+            .await?;
+            return Ok(true);
+        }
         if !presses(input) {
             return Ok(false);
         }
@@ -243,12 +270,12 @@ impl crate::Shared {
                 0 => return Ok(false),
                 // Outside the page, the service lets go of the button.
                 owner if pick.is_some_and(|(id, _)| id == owner) => {
-                    Some(*at).filter(|[x, y]| *x >= 0.0 && *y >= 0.0)
+                    Some((*at, false)).filter(|([x, y], _)| *x >= 0.0 && *y >= 0.0)
                 }
                 // Its pick is over, and no other one gets it.
                 _ => None,
             },
-            DriveInput::Click { at, .. } => Some(*at),
+            DriveInput::Click { at, extend, .. } => Some((*at, *extend)),
             DriveInput::RightClick { .. } => None,
             _ => return Ok(false),
         };
@@ -256,8 +283,8 @@ impl crate::Shared {
         if pick.is_none() && !up {
             return Ok(false);
         }
-        if let (Some((id, context)), Some(at)) = (pick, at) {
-            let pick = json!({ "expression": pick_src(id, at), "contextId": context });
+        if let (Some((id, context)), Some((at, extend))) = (pick, at) {
+            let pick = json!({ "expression": pick_src(id, at, extend), "contextId": context });
             tokio::select! {
                 picked = self.call(tab, "Runtime.evaluate", pick.clone()) => {
                     if let Err(e) = picked {
@@ -343,6 +370,13 @@ fn presses(input: &DriveInput) -> bool {
             | DriveInput::Move { pressed: true, .. }
             | DriveInput::Up { .. }
     )
+}
+
+fn pick_key(input: &DriveInput) -> Option<(&str, bool)> {
+    let DriveInput::Key(chord) = input else {
+        return None;
+    };
+    chord.picker_key()
 }
 
 fn lock(tab: &Tab) -> std::sync::MutexGuard<'_, Option<Picking>> {
@@ -442,8 +476,14 @@ async fn picked(
     session: &str,
     (pick, context): (u64, i64),
     (tab, revision): (&Tab, u64),
-    (mut bounds, point): (Bounds, Option<(f64, f64)>),
+    report: PickReport,
 ) -> Option<TabEventKind> {
+    let PickReport {
+        mut bounds,
+        point,
+        extend,
+        in_row,
+    } = report;
     // Bound to the document the pick started on, not to whatever the tab
     // shows when this runs: a commit can come first.
     if tab.revision.get() != revision {
@@ -546,6 +586,8 @@ async fn picked(
         bounds,
         revision,
         anchor,
+        extend,
+        in_row,
     })
 }
 
@@ -619,7 +661,14 @@ async fn inside(cdp: &Cdp, session: &str, context: i64, hit: i64, object: &str) 
 
 /// The overlay's report: `Some` for a pick. The numbers are page-controlled
 /// (an element's own geometry), so anything not finite becomes 0.
-fn parse(payload: &str) -> Option<(Bounds, Option<(f64, f64)>)> {
+struct PickReport {
+    bounds: Bounds,
+    point: Option<(f64, f64)>,
+    extend: bool,
+    in_row: bool,
+}
+
+fn parse(payload: &str) -> Option<PickReport> {
     let v: Value = from_page_json(payload).ok()?;
     if str_at(&v, "/kind") != Some("pick") {
         return None;
@@ -637,7 +686,12 @@ fn parse(payload: &str) -> Option<(Bounds, Option<(f64, f64)>)> {
         width: n("width"),
         height: n("height"),
     };
-    Some((bounds, at("cx").zip(at("cy"))))
+    Some(PickReport {
+        bounds,
+        point: at("cx").zip(at("cy")),
+        extend: v.get("extend").and_then(Value::as_bool).unwrap_or_default(),
+        in_row: v.get("in_row").and_then(Value::as_bool).unwrap_or_default(),
+    })
 }
 
 fn str_at<'a>(v: &'a Value, pointer: &str) -> Option<&'a str> {
@@ -770,6 +824,10 @@ mod tests {
         };
         assert!(bounds.width > 0.0 && bounds.height > 0.0);
         assert_eq!(eval(&context, &tab, "document.title").await, "t");
+        assert_eq!(
+            eval(&context, &tab, "typeof globalThis.__clastLastPicked").await,
+            "undefined"
+        );
         assert_eq!(
             eval(&context, &tab, "document.documentElement.outerHTML").await,
             before
@@ -1080,8 +1138,13 @@ mod tests {
         .unwrap();
         assert!(button > 0.0);
         // The ref is the button's: its box is the button's, not the input's.
-        let state = context.tab(&tab).await.unwrap();
-        let node = state.refs.lock().await.resolve(&r#ref).unwrap();
+        assert_eq!(picked_node_name(&context, &tab, &r#ref).await, "BUTTON");
+        assert_eq!(eval(&context, &tab, "document.title").await, "t");
+    }
+
+    async fn picked_node_name(context: &ChromiumContext, tab: &TabId, reference: &str) -> String {
+        let state = context.tab(tab).await.unwrap();
+        let node = state.refs.lock().await.resolve(reference).unwrap();
         let described = context
             .cdp
             .call(
@@ -1091,8 +1154,228 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(described.pointer("/node/nodeName"), Some(&json!("BUTTON")));
-        assert_eq!(eval(&context, &tab, "document.title").await, "t");
+        described["node"]["nodeName"].as_str().unwrap().to_owned()
+    }
+
+    async fn picker_key_event(
+        context: &ChromiumContext,
+        tab: &TabId,
+        kind: &str,
+        key: &str,
+        key_code: u16,
+        repeat: bool,
+    ) {
+        input(
+            context,
+            tab,
+            "Input.dispatchKeyEvent",
+            json!({
+                "type": kind, "key": key, "code": key, "windowsVirtualKeyCode": key_code,
+                "autoRepeat": repeat,
+            }),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn picker_key_events_stay_in_body_and_are_swallowed_through_release() {
+        let (_chromium, context, tab) = setup().await;
+        let mut events = context.events().unwrap();
+        eval(
+            &context,
+            &tab,
+            "window.heard = []; for (const type of ['keydown', 'keypress', 'keyup']) \
+             document.addEventListener(type, e => heard.push(e.type + ':' + e.key), true);",
+        )
+        .await;
+        for (sibling, code) in [("ArrowLeft", 37), ("ArrowRight", 39)] {
+            context.pick_start(&tab).await.unwrap();
+            for (key, code) in [("ArrowUp", 38), (sibling, code)] {
+                picker_key_event(&context, &tab, "rawKeyDown", key, code, false).await;
+                picker_key_event(&context, &tab, "keyUp", key, code, false).await;
+            }
+            picker_key_event(&context, &tab, "rawKeyDown", "Enter", 13, false).await;
+            let TabEventKind::Picked { r#ref, .. } = next(&mut events).await else {
+                panic!("Enter did not pick");
+            };
+            picker_key_event(&context, &tab, "rawKeyDown", "Enter", 13, true).await;
+            picker_key_event(&context, &tab, "keyUp", "Enter", 13, false).await;
+            assert_eq!(picked_node_name(&context, &tab, &r#ref).await, "BODY");
+            assert_eq!(eval(&context, &tab, "heard").await, json!([]));
+        }
+        picker_key_event(&context, &tab, "rawKeyDown", "Enter", 13, false).await;
+        picker_key_event(&context, &tab, "keyUp", "Enter", 13, false).await;
+        assert_eq!(
+            eval(&context, &tab, "heard").await,
+            json!(["keydown:Enter", "keyup:Enter"])
+        );
+    }
+
+    #[tokio::test]
+    async fn picker_key_events_allow_ime_and_enter_picks_an_empty_document() {
+        let (_chromium, context, tab) = setup_at("data:text/html,<title>Empty</title>").await;
+        let mut events = context.events().unwrap();
+        eval(
+            &context,
+            &tab,
+            "document.body.appendChild(document.createElement('input')).focus(); \
+             window.heard = []; for (const type of ['keydown', 'keyup']) \
+             document.addEventListener(type, e => heard.push([e.keyCode, e.isComposing]), true);",
+        )
+        .await;
+        context.pick_start(&tab).await.unwrap();
+        input(
+            &context,
+            &tab,
+            "Input.imeSetComposition",
+            json!({ "text": "かな", "selectionStart": 2, "selectionEnd": 2 }),
+        )
+        .await;
+        picker_key_event(&context, &tab, "rawKeyDown", "Enter", 13, false).await;
+        assert_eq!(eval(&context, &tab, "heard[0]").await, json!([13, true]));
+        assert!(context.picking(&tab).await.unwrap());
+        picker_key_event(&context, &tab, "keyUp", "Enter", 13, false).await;
+        eval(
+            &context,
+            &tab,
+            "document.querySelector('input').remove(); heard.length = 0",
+        )
+        .await;
+        picker_key_event(&context, &tab, "rawKeyDown", "Enter", 229, false).await;
+        picker_key_event(&context, &tab, "keyUp", "Enter", 229, false).await;
+        assert_eq!(
+            eval(&context, &tab, "heard").await,
+            json!([[229, false], [229, false]])
+        );
+        assert!(context.picking(&tab).await.unwrap());
+        picker_key_event(&context, &tab, "rawKeyDown", "Enter", 13, false).await;
+        picker_key_event(&context, &tab, "keyUp", "Enter", 13, false).await;
+        let TabEventKind::Picked { r#ref, .. } = next(&mut events).await else {
+            panic!("Enter did not pick");
+        };
+        assert_eq!(picked_node_name(&context, &tab, &r#ref).await, "HTML");
+        assert_eq!(
+            eval(&context, &tab, "heard").await,
+            json!([[229, false], [229, false]])
+        );
+    }
+
+    #[tokio::test]
+    async fn a_pick_reports_a_button_row_but_not_a_column_or_an_only_child() {
+        let (_chromium, context, tab) = setup_at("data:text/html,<main></main>").await;
+        let mut events = context.events().unwrap();
+        for (neighbour, direction, expected) in [
+            ("<button>Archive</button>", "row", true),
+            ("<button>Archive</button>", "column", false),
+            // Closer than the button, and over the pick: it hides no row.
+            (
+                "<label style=\"position:absolute;top:0;pointer-events:none\">Near</label>\
+                 <button>Archive</button>",
+                "row",
+                true,
+            ),
+            ("", "row", false),
+        ] {
+            eval(
+                &context,
+                &tab,
+                &format!(
+                    "document.body.innerHTML = '<main style=\"display:flex;flex-direction:{direction};align-items:start;gap:12px\">\
+                     <span><button>Save</button></span>{neighbour}</main>'"
+                ),
+            )
+            .await;
+            let save = context.locate(&tab, "span button").await.unwrap().unwrap();
+            let at = eval(
+                &context,
+                &tab,
+                "(() => { const r = document.querySelector('button').getBoundingClientRect(); \
+                 return [r.x + r.width / 2, r.y + r.height / 2] })()",
+            )
+            .await;
+            context.pick_start(&tab).await.unwrap();
+            context
+                .drive(
+                    &tab,
+                    &DriveInput::Click {
+                        at: serde_json::from_value(at).unwrap(),
+                        count: 1,
+                        extend: false,
+                    },
+                )
+                .await
+                .unwrap();
+            let event = next(&mut events).await;
+            assert!(
+                matches!(&event, TabEventKind::Picked { r#ref, in_row, .. }
+                    if *r#ref == save.r#ref && *in_row == expected),
+                "{direction}, neighbour {neighbour:?}: {event:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn shift_picks_and_arrow_navigation_leave_the_page_untouched() {
+        let (_chromium, context, tab) = setup_at(
+            "data:text/html,<main><section><button id=a>One</button><button id=b>Two</button></section><section><button id=c>Three</button></section></main>",
+        ).await;
+        let mut events = context.events().unwrap();
+        let one = context.locate(&tab, "button#a").await.unwrap().unwrap();
+        let two = context.locate(&tab, "button#b").await.unwrap().unwrap();
+        eval(&context, &tab,
+            "window.heard = []; for (const type of ['click', 'keydown', 'keypress', 'keyup']) \
+             addEventListener(type, e => heard.push(e.type), true); document.querySelector('#c').focus();"
+        ).await;
+        context.pick_start(&tab).await.unwrap();
+        let at = eval(
+            &context,
+            &tab,
+            "(() => { const r = document.querySelector('#a').getBoundingClientRect(); \
+             return [r.x + r.width / 2, r.y + r.height / 2] })()",
+        )
+        .await;
+        let at = serde_json::from_value(at).unwrap();
+        context
+            .drive(
+                &tab,
+                &DriveInput::Click {
+                    at,
+                    count: 1,
+                    extend: true,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(matches!(next(&mut events).await,
+            TabEventKind::Picked { r#ref, extend: true, .. } if r#ref == one.r#ref));
+
+        context.pick_start(&tab).await.unwrap();
+        // The new pick starts at One even though the page still focuses Three.
+        for key in ["ArrowUp", "ArrowDown", "ArrowRight", "Shift+Enter"] {
+            context
+                .drive(&tab, &DriveInput::Key(key.parse().unwrap()))
+                .await
+                .unwrap();
+        }
+        assert!(matches!(next(&mut events).await,
+            TabEventKind::Picked { r#ref, extend: true, .. } if r#ref == two.r#ref));
+
+        eval(&context, &tab, "document.querySelector('#b').remove(); 0").await;
+        let focused_parent = context
+            .locate(&tab, "section + section")
+            .await
+            .unwrap()
+            .unwrap();
+        context.pick_start(&tab).await.unwrap();
+        for key in ["ArrowUp", "Enter"] {
+            context
+                .drive(&tab, &DriveInput::Key(key.parse().unwrap()))
+                .await
+                .unwrap();
+        }
+        assert!(matches!(next(&mut events).await,
+            TabEventKind::Picked { r#ref, .. } if r#ref == focused_parent.r#ref));
+        assert_eq!(eval(&context, &tab, "heard").await, json!([]));
     }
 
     /// The layout shifting between the click and the hit test does not
@@ -1160,7 +1443,11 @@ mod tests {
             ("on", 220.0),
         ] {
             let at = [20.0, y];
-            let click = vec![DriveInput::Click { at, count: 1 }];
+            let click = vec![DriveInput::Click {
+                at,
+                count: 1,
+                extend: false,
+            }];
             let press = vec![
                 DriveInput::Down { at, count: 1 },
                 DriveInput::Up { at, count: 1 },
@@ -1188,7 +1475,11 @@ mod tests {
         assert_eq!(eval(&context, &tab, "heard").await, json!([]));
         // The page has its clicks again.
         let at = [20.0, 70.0];
-        let click = DriveInput::Click { at, count: 1 };
+        let click = DriveInput::Click {
+            at,
+            count: 1,
+            extend: false,
+        };
         context.drive(&tab, &click).await.unwrap();
         assert_eq!(eval(&context, &tab, "heard").await, json!([1]));
     }
@@ -1237,7 +1528,11 @@ mod tests {
         let at = [20.0, 20.0];
         let down = DriveInput::Down { at, count: 1 };
         let up = DriveInput::Up { at, count: 1 };
-        let click = DriveInput::Click { at, count: 1 };
+        let click = DriveInput::Click {
+            at,
+            count: 1,
+            extend: false,
+        };
         context.pick_start(&tab).await.unwrap();
         context.drive(&tab, &down).await.unwrap();
         context.pick_cancel(&tab).await.unwrap();
@@ -1316,7 +1611,11 @@ mod tests {
         // A form whose control hides its shadow root is picked like another.
         context.pick_start(&tab).await.unwrap();
         let at = [20.0, 60.0];
-        let form = DriveInput::Click { at, count: 1 };
+        let form = DriveInput::Click {
+            at,
+            count: 1,
+            extend: false,
+        };
         context.drive(&tab, &form).await.unwrap();
         let picked = next(&mut events).await;
         assert!(matches!(picked, TabEventKind::Picked { .. }), "{picked:?}");
