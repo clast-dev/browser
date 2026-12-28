@@ -226,7 +226,7 @@ impl OwnWindow {
                 view.sync(url, true, true, window, cx);
             });
             if *going {
-                self.leaving = Leaving::Asked;
+                self.leaving = Leaving::Loading;
             }
         }
         self.leaving = match (self.leaving, &row) {
@@ -1350,6 +1350,43 @@ mod tests {
         let close = TabCommand::Close(Tab("t0".into()));
         own.update(window.cx, |own, cx| own.control(close, cx));
         assert!(departing(&mut window).is_empty());
+    }
+
+    #[gpui::test]
+    fn a_tab_whose_driver_is_sending_it_is_not_sent_again(cx: &mut TestAppContext) {
+        let mut window = open(cx, &[ONE, TWO]);
+        window.change(|frame| assert!(frame.tabs.select(&Tab("t1".into()))));
+        let (own, tasks) = window
+            .view
+            .read_with(window.cx, |view, _| (view.own.clone(), view.tasks.clone()));
+        own.update(window.cx, |own, _| {
+            let driver = tasks.spawn(std::future::pending());
+            own.send_off(Tab("t0".into()), TWO.into(), Some(driver));
+        });
+        window.change(|frame| assert!(frame.tabs.select(&Tab("t0".into()))));
+        let departing = own.read_with(window.cx, |own, _| own.departing());
+        assert_eq!((departing, window.loads()), (vec!["t0".into()], 0));
+    }
+
+    #[gpui::test]
+    fn a_blank_tab_shows_the_start_page_again_unless_it_still_loads(cx: &mut TestAppContext) {
+        let mut window = open(cx, &["about:blank", TWO]);
+        let (own, tasks) = window
+            .view
+            .read_with(window.cx, |view, _| (view.own.clone(), view.tasks.clone()));
+        // The second time as after an answer without a page.
+        for loading in [true, false] {
+            window.change(|frame| {
+                assert!(frame.tabs.select(&Tab("t1".into())));
+                frame.tabs.tab_mut("t0").unwrap().loading = loading;
+            });
+            own.update(window.cx, |own, _| {
+                let driver = tasks.spawn(std::future::pending());
+                own.send_off(Tab("t0".into()), ONE.into(), Some(driver));
+            });
+            window.change(|frame| assert!(frame.tabs.select(&Tab("t0".into()))));
+            assert_eq!(window.shows_home(), !loading);
+        }
     }
 
     #[gpui::test]

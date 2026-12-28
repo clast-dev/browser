@@ -374,7 +374,8 @@ impl OwnTabs {
         };
         let person = workspace.endpoint.clone();
         let (id, to) = (tab.0.clone(), url.clone());
-        let going = Arc::<AtomicBool>::default();
+        // The browser may have set out before the window let go.
+        let going = Arc::new(AtomicBool::new(driver.is_some()));
         let set_out = going.clone();
         let task = driver.unwrap_or_else(|| {
             self.tasks.spawn(async move {
