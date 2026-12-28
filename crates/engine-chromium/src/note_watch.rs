@@ -9,7 +9,7 @@
 //! alone for [`APART`] after each new set of markers: on a page that never
 //! rests, each one costs a snapshot.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
@@ -29,6 +29,7 @@ use crate::{INPUT_WORLD, Shared, Tab};
 /// something changed.
 pub(crate) const BINDING: &str = "clastNotes";
 const WATCH: &str = include_str!("note_watch.js");
+const GROUP: &str = "clast-note-watch";
 const STOP: &str = "globalThis.__clastNotes?.stop()";
 
 /// A page that changes something mostly changes more at once.
@@ -108,16 +109,8 @@ pub(crate) struct Round {
     worlds: HashSet<World>,
     /// Those frames, and the ones around them.
     frames: HashSet<String>,
-}
-
-impl Round {
-    pub(crate) fn new() -> Self {
-        Self {
-            id: NEXT.fetch_add(1, Ordering::Relaxed),
-            worlds: HashSet::new(),
-            frames: HashSet::new(),
-        }
-    }
+    /// The sessions of frames that do not answer.
+    stuck: HashSet<String>,
 }
 
 /// Has `world` follow `round`; `awaited` as in [`WATCH`].
@@ -165,8 +158,9 @@ async fn frame_worlds(cdp: &Cdp, main: &str, sessions: Vec<String>) -> HashSet<W
             .await
             .unwrap_or_default();
         let mut frames = Vec::new();
-        let mut trees = vec![&tree["frameTree"]];
-        while let Some(tree) = trees.pop() {
+        // The outer ones first, as a snapshot reads them.
+        let mut trees = VecDeque::from([&tree["frameTree"]]);
+        while let Some(tree) = trees.pop_front() {
             frames.extend(tree["frame"]["id"].as_str().map(str::to_owned));
             trees.extend(tree["childFrames"].as_array().into_iter().flatten());
         }
@@ -221,8 +215,38 @@ async fn tell(
 }
 
 impl Shared {
+    /// Starts a new set of markers. What the page reports from now on is heard.
+    pub(crate) fn note_round(&self, id: &TabId, tab: &Arc<Tab>) -> Round {
+        let mut watching = lock(&tab.note_watch);
+        let watching = watching.get_or_insert_with(|| {
+            let heard = tab.revision.notes();
+            let teller = tell(
+                heard.clone(),
+                heard.changed.subscribe(),
+                id.clone(),
+                Arc::downgrade(tab),
+                self.events.clone(),
+            );
+            Watching {
+                teller: tokio::spawn(teller).abort_handle(),
+                frames: None,
+                worlds: Arc::default(),
+            }
+        });
+        if let Some(frames) = watching.frames.take() {
+            frames.abort();
+        }
+        Round {
+            id: NEXT.fetch_add(1, Ordering::Relaxed),
+            worlds: HashSet::new(),
+            frames: HashSet::new(),
+            stuck: HashSet::new(),
+        }
+    }
+
     /// Adds the element of a note in a frame to `round`. False when it has
-    /// left the frame's document.
+    /// left the frame's document. In a frame that does not answer it is still
+    /// there, as far as anyone knows: the tab waits for each only once.
     pub(crate) async fn watch_framed_note(
         &self,
         tab: &Tab,
@@ -230,12 +254,48 @@ impl Shared {
         element: &Element,
         round: &mut Round,
     ) -> Result<bool> {
+        let session = element.session(tab);
+        if round.stuck.contains(session) {
+            return Ok(true);
+        }
+        let followed = self.follow_framed_note(tab, r, element, round);
+        match tokio::time::timeout(READ_WITHIN, followed).await {
+            Ok(followed) => followed,
+            Err(_) => {
+                let group = json!({ "objectGroup": GROUP });
+                let release = "Runtime.releaseObjectGroup";
+                self.cdp.send_and_forget(Some(session), release, group);
+                round.stuck.insert(session.to_owned());
+                Ok(true)
+            }
+        }
+    }
+
+    async fn follow_framed_note(
+        &self,
+        tab: &Tab,
+        r: &str,
+        element: &Element,
+        round: &mut Round,
+    ) -> Result<bool> {
         let session = element.session(tab).to_owned();
-        let group = "clast-note-watch";
+        let around = element.outwards().into_iter();
+        let frames: Vec<_> = around
+            .filter_map(|e| e.frame.as_ref().map(|f| f.id().to_owned()))
+            .collect();
+        // Both before the element is followed, so that nothing about it is
+        // missed, nor left behind should the round be cut short.
+        lock(&tab.revision.notes().frames)
+            .noted
+            .extend(frames.iter().cloned());
+        let world = (session, self.world_of(tab, element).await?);
+        if let Some(watching) = lock(&tab.note_watch).as_ref() {
+            lock(&watching.worlds).insert(world.clone());
+        }
         let connected = async {
-            self.frame_call(tab, Some(&session), "Runtime.addBinding", binding())
+            self.frame_call(tab, Some(&world.0), "Runtime.addBinding", binding())
                 .await?;
-            let object = self.isolated_element(tab, r, element, group).await?;
+            let object = self.isolated_element(tab, r, element, GROUP).await?;
             let args = json!([
                 { "value": round.id },
                 { "value": null },
@@ -244,14 +304,11 @@ impl Shared {
             self.on_isolated(tab, &object, script(), args).await
         }
         .await;
-        self.release(tab, element, group).await;
+        self.release(tab, element, GROUP).await;
         match connected {
             Ok(connected) if connected == "connected" => {
-                let world = self.world_of(tab, element).await?;
-                round.worlds.insert((session, world));
-                let around = element.outwards().into_iter();
-                let frames = around.filter_map(|e| e.frame.as_ref());
-                round.frames.extend(frames.map(|f| f.id().to_owned()));
+                round.worlds.insert(world);
+                round.frames.extend(frames);
                 Ok(true)
             }
             Ok(_) | Err(EngineError::StaleRef(_)) => Ok(false),
@@ -264,8 +321,7 @@ impl Shared {
     /// every change can bring it.
     pub(crate) async fn watch_notes(
         &self,
-        id: &TabId,
-        tab: &Arc<Tab>,
+        tab: &Tab,
         world: i64,
         round: Round,
         awaited: bool,
@@ -276,31 +332,10 @@ impl Shared {
             noted: round.frames,
         };
         let main = (tab.session.clone(), world);
-        let worlds = {
-            let mut watching = lock(&tab.note_watch);
-            let watching = watching.get_or_insert_with(|| {
-                let changed = heard.changed.subscribe();
-                let teller = tell(
-                    heard.clone(),
-                    changed,
-                    id.clone(),
-                    Arc::downgrade(tab),
-                    self.events.clone(),
-                );
-                Watching {
-                    teller: tokio::spawn(teller).abort_handle(),
-                    frames: None,
-                    worlds: Arc::default(),
-                }
-            });
-            if let Some(frames) = watching.frames.take() {
-                frames.abort();
-            }
-            watching.worlds.clone()
+        let Some(worlds) = lock(&tab.note_watch).as_ref().map(|w| w.worlds.clone()) else {
+            return Ok(());
         };
-        // Also those that already follow the round, should it be cut short.
-        let noted = round.worlds.iter().chain([&main]).cloned();
-        lock(&worlds).extend(noted);
+        lock(&worlds).insert(main.clone());
         self.call(tab, "Runtime.addBinding", binding()).await?;
         let params = watch(world, round.id, awaited);
         let ran = self.call(tab, "Runtime.callFunctionOn", params).await?;
@@ -312,8 +347,9 @@ impl Shared {
         // element that comes before its frame is reached is found all the
         // same, as WATCH reports once when it starts to await one.
         let cdp = self.cdp.clone();
-        let mut sessions = tab.revision.frame_sessions();
-        sessions.push(tab.session.clone());
+        // The page's own frames first: only so many are followed.
+        let mut sessions = vec![tab.session.clone()];
+        sessions.extend(tab.revision.frame_sessions());
         let (target, noted) = (tab.target.clone(), round.worlds);
         let frames = tokio::spawn(async move {
             let mut reached = noted;

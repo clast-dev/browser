@@ -13,6 +13,9 @@ use clast_browser_engine_chromium::{
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::broadcast::Receiver;
 
+/// Longer than a tab waits between two requests for its markers.
+const QUIET: Duration = Duration::from_secs(2);
+
 struct Page {
     _chromium: Chromium,
     context: ChromiumContext,
@@ -89,7 +92,7 @@ impl Page {
     }
 
     async fn rests(&mut self, why: &str) {
-        assert!(!self.asks(Duration::from_millis(1500)).await, "{why}");
+        assert!(!self.asks(QUIET).await, "{why}");
     }
 
     /// Sets the markers until the tab no longer asks for them, as a client
@@ -97,7 +100,7 @@ impl Page {
     async fn settle(&mut self, labels: &[&str]) {
         for _ in 0..4 {
             self.mark(labels).await;
-            if !self.asks(Duration::from_millis(1500)).await {
+            if !self.asks(QUIET).await {
                 return;
             }
         }
@@ -130,17 +133,22 @@ async fn a_tab_asks_for_its_markers_when_a_noted_element_goes_and_comes_back() {
     assert_eq!(page.mark(&["Save", "Keep"]).await.drawn, ["Save", "Keep"]);
     page.rests("nothing is missing").await;
 
-    // Another one that does the same job, after a page without it loaded.
+    page.settle(&["Save", "Never there"]).await;
     page.context
-        .navigate(&page.tab, "data:text/html,<main></main>")
+        .set_note_markers(&page.tab, None, &[], false)
         .await
         .unwrap();
+    page.run("document.body.innerHTML = ''").await;
+    page.rests("the tab has no markers").await;
+}
+
+/// The page never had the element in this document.
+#[tokio::test]
+async fn a_tab_asks_for_its_markers_when_another_element_does_the_same_job() {
+    let mut page = open("data:text/html,<main></main>", false).await;
     page.settle(&["Save"]).await;
-    page.run(
-        "document.querySelector('main').attachShadow({mode: 'open'}).innerHTML = '<p></p>'; \
-         document.body.append('')",
-    )
-    .await;
+    page.run("document.querySelector('main').attachShadow({mode: 'open'}).innerHTML = '<p>.</p>'")
+        .await;
     page.asks_soon("the page got a shadow tree").await;
     page.settle(&["Save"]).await;
     page.run(
@@ -161,14 +169,75 @@ async fn a_tab_asks_for_its_markers_when_a_noted_element_goes_and_comes_back() {
     page.run("document.querySelector('button').style.display = 'block'")
         .await;
     page.asks_soon("the element shows").await;
+}
 
-    page.settle(&["Save", "Never there"]).await;
-    page.context
-        .set_note_markers(&page.tab, None, &[], false)
-        .await
-        .unwrap();
-    page.run("document.body.innerHTML = ''").await;
-    page.rests("the tab has no markers").await;
+#[tokio::test]
+async fn a_tab_asks_for_its_markers_about_closed_trees_and_forms() {
+    // The closed tree stays when its element goes.
+    let mut page = open("data:text/html,<body>", false).await;
+    page.run(
+        "document.body.innerHTML = '<div></div>'; \
+         root = document.querySelector('div').attachShadow({mode: 'closed'}); \
+         root.innerHTML = '<button>Save</button>'; saved = root.firstChild",
+    )
+    .await;
+    page.settle(&["Save"]).await;
+    page.run("saved.replaceWith('-')").await;
+    page.asks_soon("the element left the closed tree").await;
+    page.settle(&["Save"]).await;
+    page.run("root.firstChild.replaceWith(saved)").await;
+    page.asks_soon("the element is back in the closed tree")
+        .await;
+
+    // A form names its controls as if they were its own properties.
+    page.run(
+        "document.body.innerHTML = \
+         '<form aria-label=Pay><input name=isConnected><input name=localName></form>'; \
+         form = document.querySelector('form')",
+    )
+    .await;
+    page.settle(&["Pay"]).await;
+    page.run("form.remove()").await;
+    page.asks_soon("the form left").await;
+    page.settle(&["Pay"]).await;
+}
+
+/// Nothing in the document says that an element got a shadow tree.
+#[tokio::test]
+async fn a_tab_asks_for_its_markers_when_a_shadow_tree_brings_the_element() {
+    let define = |mode: &str| {
+        format!(
+            "customElements.define('x-app', class extends HTMLElement {{ constructor() {{ \
+                 super(); this.attachShadow({{mode: '{mode}'}}).innerHTML = \
+                     '<button>Save</button>'; }} }})"
+        )
+    };
+    for (host, attach) in [
+        ("<x-app>Wait</x-app>", define("open")),
+        ("<x-app></x-app>", define("closed")),
+        (
+            "<p><span></span></p>",
+            "document.querySelector('span').attachShadow({mode: 'open'}).innerHTML = \
+             '<button>Save</button>'"
+                .into(),
+        ),
+    ] {
+        let url = format!("data:text/html,<!doctype html><body>{host}");
+        let mut page = open(&url, false).await;
+        page.settle(&["Save"]).await;
+        page.rests("nothing changed").await;
+        page.run(&attach).await;
+        page.asks_soon(&format!("{host} got its tree")).await;
+        assert_eq!(page.mark(&["Save"]).await.drawn, ["Save"], "{host}");
+        page.rests("nothing is missing").await;
+    }
+    // Here no size tells: the host is inline, and the body as high as the view.
+    let url = format!("http://127.0.0.1:{}/app", frames().await);
+    let mut page = open(&url, false).await;
+    page.settle(&["Save"]).await;
+    page.run("import('/app.js').then(() => null)").await;
+    page.asks_soon("a script loaded").await;
+    assert_eq!(page.mark(&["Save"]).await.drawn, ["Save"]);
 }
 
 /// A page that never rests costs a snapshot a second, and only while a note
@@ -207,13 +276,25 @@ async fn frames() -> u16 {
                 let read = stream.read(&mut request).await.unwrap_or(0);
                 let request = String::from_utf8_lossy(&request[..read]).into_owned();
                 let listens = "<script>onmessage = (e) => eval(e.data)</script>";
-                let body = match request.split(' ').nth(1) {
+                let path = request.split(' ').nth(1);
+                let kind = match path {
+                    Some("/app.js") => "text/javascript",
+                    _ => "text/html",
+                };
+                let body = match path {
+                    Some("/app") => "<x-app>Wait</x-app>".to_owned(),
+                    Some("/app.js") => "customElements.define('x-app', class extends HTMLElement {
+                        constructor() {
+                            super();
+                            this.attachShadow({mode: 'open'}).innerHTML = '<button>Save</button>';
+                        } })"
+                        .to_owned(),
                     Some("/frame") => format!("<button>Save</button>{listens}"),
                     Some("/empty") => format!("<main></main>{listens}"),
                     _ => format!("<iframe src='http://localhost:{port}/frame'></iframe>"),
                 };
                 let reply = format!(
-                    "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: {}\r\n\
+                    "HTTP/1.1 200 OK\r\ncontent-type: {kind}\r\ncontent-length: {}\r\n\
                      connection: close\r\n\r\n{body}",
                     body.len()
                 );
@@ -240,7 +321,7 @@ async fn a_note_in_a_frame(site_per_process: bool) {
         .await;
     page.asks_soon("the element is back in the frame").await;
     assert_eq!(page.mark(&["Save"]).await.hidden, ["Save"]);
-    page.rests("nothing is missing").await;
+    page.settle(&["Save"]).await;
 
     page.run(&format!(
         "document.querySelector('iframe').src = 'http://localhost:{port}/empty'"
@@ -254,7 +335,7 @@ async fn a_note_in_a_frame(site_per_process: bool) {
     .await;
     page.asks_soon("the frame shows its page again").await;
     assert_eq!(page.mark(&["Save"]).await.hidden, ["Save"]);
-    page.rests("nothing is missing").await;
+    page.settle(&["Save"]).await;
     page.run("document.querySelector('iframe').remove()").await;
     page.asks_soon("the frame left the page").await;
 }

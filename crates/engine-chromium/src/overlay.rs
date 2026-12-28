@@ -205,7 +205,7 @@ impl Shared {
             self.place_overlay(tab, NOTES, revision, &items).await?
         };
         let mut awaited = unresolved;
-        let mut round = Round::new();
+        let mut round = self.note_round(id, tab);
         let mut placement = MarkerPlacement::default();
         for marker in markers.iter().filter(|marker| !marker.note.is_empty()) {
             if placed.drawn.contains(&marker.r#ref) {
@@ -226,7 +226,7 @@ impl Shared {
             }
             awaited |= !hidden;
         }
-        self.watch_notes(id, tab, world, round, awaited).await?;
+        self.watch_notes(tab, world, round, awaited).await?;
         Ok(placement)
     }
 

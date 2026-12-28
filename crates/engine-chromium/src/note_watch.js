@@ -2,7 +2,8 @@
 // Tells the engine once per `round` when a noted element left the document or,
 // with `awaited`, when anything in it changed. What happens after that is told
 // when the next round starts, so nothing between two rounds is lost.
-// `awaited` is null in a call that only adds elements to the round.
+// `awaited` is null in a call that only adds elements to the round. A call for
+// a round that is over does nothing.
 (function (round, awaited, ...added) {
 	// Through the prototypes: a form answers `form.isConnected` with its
 	// control of that name.
@@ -12,7 +13,11 @@
 	};
 	const isConnected = getter(Node.prototype, 'isConnected');
 	const shadowOf = getter(Element.prototype, 'shadowRoot');
+	const nameOf = getter(Element.prototype, 'localName');
+	const parentOf = getter(Node.prototype, 'parentElement');
 	const rootOf = (node) => Node.prototype.getRootNode.call(node);
+	const EMPTY_HOST =
+		':is(article, aside, blockquote, div, footer, header, main, nav, p, section, span):empty';
 
 	const state = (globalThis.__clastNotes ??= {
 		round: undefined,
@@ -26,8 +31,16 @@
 		overlays: new WeakSet(),
 		observer: new MutationObserver((records) => state.hear(records)),
 		hear,
+		sizes: new ResizeObserver((entries) => state.resized(entries)),
+		// Elements it observes, and those whose first size it has told.
+		hosts: new WeakSet(),
+		sized: new WeakSet(),
+		resized,
+		loads: undefined,
 		stop() {
 			state.observer.disconnect();
+			state.sizes.disconnect();
+			state.loads?.disconnect();
 			delete globalThis.__clastNotes;
 		}
 	});
@@ -58,14 +71,43 @@
 		}
 	}
 
-	// The open shadow trees in `parent`, where an awaited element can come.
+	// An element can get a shadow tree without a record of it. What shows in
+	// the tree mostly gives it, or the one around it, another size, and the
+	// script that does it is often one that has just loaded.
+	function size(element) {
+		if (!element || state.hosts.has(element)) return;
+		state.hosts.add(element);
+		state.sizes.observe(element);
+	}
+	function resized(entries) {
+		let changed = false;
+		for (const { target } of entries) {
+			const root = shadowOf(target);
+			const attached = root && !state.roots.has(root);
+			if (attached) observe(root);
+			changed ||= attached || state.sized.has(target);
+			state.sized.add(target);
+		}
+		if (changed && state.awaited) tell();
+	}
+
+	// The open shadow trees in `parent`, where an awaited element can come. One
+	// that is new can have got it before it was observed.
 	function search(parent, proto) {
 		for (const element of proto.querySelectorAll.call(parent, '*')) enter(element);
 	}
 	function enter(element) {
 		const root = shadowOf(element);
-		if (!root) return;
-		if (!state.roots.has(root)) observe(root);
+		if (!root) {
+			const own = nameOf(element).includes('-');
+			if (own || Element.prototype.matches.call(element, EMPTY_HOST)) size(element);
+			if (own) size(parentOf(element));
+			return;
+		}
+		if (!state.roots.has(root)) {
+			observe(root);
+			if (!first) tell();
+		}
 		search(root, ShadowRoot.prototype);
 	}
 
@@ -95,37 +137,46 @@
 				lost = true;
 			}
 		}
-		const changed = state.awaited && changes(records);
-		if (changed) {
-			for (const { addedNodes } of records) {
-				for (const node of addedNodes) {
-					if (node.nodeType !== Node.ELEMENT_NODE) continue;
-					enter(node);
-					search(node, Element.prototype);
-				}
-			}
-		}
-		if (lost || changed) tell();
+		// The next round finds the shadow trees that came with it.
+		if (lost || (state.awaited && changes(records))) tell();
 	}
 
+	if (round < state.round) return 'over';
+	// An element can have come since the engine looked for it.
+	const first = awaited && !state.awaited;
 	if (state.round !== round) {
 		hear(state.observer.takeRecords());
 		const again = state.again;
-		state.observer.disconnect();
 		state.round = round;
 		state.nodes.clear();
-		state.roots = new Set([document]);
 		state.told = false;
 		state.again = false;
 		if (again) tell();
 	}
 	if (awaited !== null) {
-		// An element can have come since the engine looked for it.
-		if (awaited && !state.awaited) tell();
+		if (first) tell();
+		hear(state.observer.takeRecords());
 		state.awaited = awaited;
-		// Also those that need no longer be watched for every change.
-		state.roots.forEach(observe);
-		if (awaited) search(document, Document.prototype);
+		state.observer.disconnect();
+		// An awaited element can come back in a closed tree it was in.
+		const roots = [...state.roots].filter((root) => awaited && isConnected(root));
+		state.roots = new Set();
+		[document, ...roots].forEach(observe);
+		if (awaited) {
+			size(document.documentElement);
+			size(document.body);
+			search(document, Document.prototype);
+			if (!state.loads) {
+				state.loads = new PerformanceObserver(tell);
+				state.loads.observe({ type: 'resource' });
+			}
+		} else {
+			state.loads?.disconnect();
+			state.loads = undefined;
+			state.sizes.disconnect();
+			state.hosts = new WeakSet();
+			state.sized = new WeakSet();
+		}
 		const overlay = globalThis.__clastOverlay;
 		if (overlay) state.overlays.add(overlay.host);
 		added.push(...(overlay?.layers.get('notes') ?? []).map(({ node }) => node));

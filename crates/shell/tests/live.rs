@@ -78,11 +78,13 @@ async fn fixtures(slow: Arc<SlowPage>) -> String {
                      </script>"
                 } else if request.starts_with("GET /comes-late ") {
                     "<main></main>
-                     <button onclick=\"document.querySelector('main').textContent = ''\">Remove target</button>
+                     <button onclick='main.textContent = ``; later(4000)'>Remove target</button>
                      <script>
-                       setTimeout(() => {
-                         document.querySelector('main').innerHTML = '<button>Confirm purchase</button>';
-                       }, 1500);
+                       const main = document.querySelector('main');
+                       const later = (wait) => setTimeout(() => {
+                         main.innerHTML = '<button>Confirm purchase</button>';
+                       }, wait);
+                       later(3000);
                      </script>"
                 } else if request.starts_with("GET /disabled ") {
                     "<style>button { position: absolute; top: 0; width: 100px; height: 36px }</style>
@@ -1421,14 +1423,22 @@ async fn a_watched_tabs_note_follows_its_element_out_of_the_page_and_back() {
         note.is_some_and(|note| note.status == NoteStatus::Open)
     };
     see(&|frame| open(frame) && missing(frame, false)).await;
+    // Its marker is set once nothing more comes: no later sync is on its way
+    // that would find the element gone by chance.
+    while timeout(Duration::from_secs(1), see(&|_| true))
+        .await
+        .is_ok()
+    {}
 
     let page = page_text(&mut agent, &tab).await;
     let remove = page.split("\"Remove target\" [ref=").nth(1).unwrap();
     let remove = remove.split(']').next().unwrap();
     agent.click(&tab, remove).await.unwrap();
     see(&|frame| missing(frame, true)).await;
+    see(&|frame| missing(frame, false)).await;
     // The page has loaded long before it has the element.
     agent.reload(&tab).await.unwrap();
+    see(&|frame| missing(frame, true)).await;
     see(&|frame| missing(frame, false)).await;
 }
 

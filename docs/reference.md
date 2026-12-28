@@ -2960,10 +2960,13 @@ requests. Events come in order, from the subscribe on:
   caused it.
 - `picked` and `pick_cancelled`: the result of a pick, see below.
 - `note_anchor_lost`: an element the tab's note markers point at left the
-  document without a navigation. In Chromium it also comes, at most once a
-  second, when the page changed while a note was `missing`, as its element may
-  be back. Call `set_note_markers` again to learn which notes are missing now.
-  Firefox has no markers and sends none.
+  document without a navigation. In Chromium it also comes while a note is
+  `missing`, as its element may be back: once when the first one is, and then
+  when the page or a frame in it changed or loaded something, at most once a
+  second. An element in a new shadow tree of an element that was there before
+  is noticed when it gives that one another size, or with the next change.
+  Call `set_note_markers` again to learn which notes are missing now. Firefox
+  has no markers and sends none.
 - `browser_exited`: the browser exited while idle, or crashed (`crashed`).
   Every tab is gone, and no tab event of that browser follows; a notice of
   a call that was already running may still come. An idle exit is
