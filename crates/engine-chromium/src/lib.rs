@@ -12251,17 +12251,24 @@ mod tests {
         let (_chromium, context) = capped_context(1).await;
         let a = context.open_tab(None).await.unwrap();
         let read = context.tab(&a).await.unwrap();
+        let asked = Instant::now();
         let refused = context.open_tab(None).await;
+        let waited = asked.elapsed();
         assert!(
             matches!(refused, Err(EngineError::OverBudget(1))),
             "{refused:?}"
         );
+        assert!(waited >= IN_USE_WAIT, "{waited:?}");
         let ends = async {
             tokio::time::sleep(Duration::from_millis(200)).await;
             drop(read);
         };
-        let (opened, ()) = tokio::join!(context.open_tab(None), ends);
-        opened.unwrap();
+        // A stall of this thread can use up the wait of an open before the
+        // read ends, so this waits longer (#1043).
+        let room = context.admit(Duration::from_secs(30));
+        let (room, ()) = tokio::join!(room, ends);
+        drop(room.unwrap());
+        context.open_tab(None).await.unwrap();
         let usage = context.usage().await.unwrap();
         assert_eq!((usage.loaded_tabs, usage.unloaded_tabs), (1, 1));
     }
