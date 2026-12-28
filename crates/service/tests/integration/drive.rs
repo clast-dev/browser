@@ -591,11 +591,12 @@ async fn a_watch_waits_for_the_first_picture_until_its_client_leaves() {
     let tries = || env.lines("screenshot t2").len();
 
     // One that leaves while it waits.
-    let leaving = tokio::time::timeout(Duration::from_millis(200), env.watch(&tab));
-    assert!(leaving.await.is_err(), "it waits");
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    tokio::select! {
+        _ = env.watch(&tab) => panic!("there is no picture"),
+        () = until(&env, |_| tries() > 1) => {}
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
     let left = tries();
-    assert!(left > 1, "it tries again");
     tokio::time::sleep(Duration::from_millis(1000)).await;
     assert_eq!(tries(), left, "nobody waits any more");
 
