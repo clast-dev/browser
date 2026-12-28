@@ -642,8 +642,11 @@ fn the_agent_has_its_tab_when_the_connection_is_lost_or_the_server_goes(cx: &mut
     let mut person = Person::new(&[&one, &two], stopped(&dir), cx);
     person.choose(&one);
     let home = person.home();
-    let why = home.read_with(person.cx, |home, _| home.message.clone());
-    assert_eq!(why.as_deref(), Some(super::home::NOT_RUNNING));
+    // The server's answer can come before this computer's.
+    person.until("this computer's service is not running", |person| {
+        let why = home.read_with(person.cx, |home, _| home.message.clone());
+        why.as_deref() == Some(super::home::NOT_RUNNING)
+    });
     person.press("enter");
     person.take_control();
     assert!(one.held_by_the_person());
