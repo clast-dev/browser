@@ -390,16 +390,18 @@ try {
     Set-Content "$dir/index.html" "<title>Site $($site.Port)</title><h1>Site $($site.Port)</h1>"
     $servers += Start-Process python -PassThru -WindowStyle Hidden -ArgumentList '-m', 'http.server', $site.Port, '--bind', $site.Ip, '--directory', "`"$dir`""
     Await "site $($site.Port) is served" { Test-Connection $site.Ip -TcpPort $site.Port -Quiet } | Out-Null
+    Check "nobody else has port $($site.Port)" (-not $servers[-1].HasExited) 'the server ended'
   }
   foreach ($site in $sites) {
     [Desk]::Press(0x11, 0x54)
+    # The longest a scan may take. The capture shows what is listed by then.
     Start-Sleep 2
     Capture "own-servers-$($site.Port)"
     # Down stops at the last server, whichever others this computer has.
     foreach ($step in 1..12) { [Desk]::Press(0x28) }
     if ($site.Port -eq 9998) { [Desk]::Press(0x26) }
     [Desk]::Press(0x0D)
-    Await "the start page lists the server on $($site.Ip) within 2 seconds" { $app.Refresh(); $app.MainWindowTitle -match "^Site $($site.Port)" } | Out-Null
+    Await "the start page lists the server on $($site.Ip)" { $app.Refresh(); $app.MainWindowTitle -match "^Site $($site.Port)" } | Out-Null
     [Desk]::Press(0x11, 0x57)
     Await 'Ctrl+W closes its tab' { $app.Refresh(); $app.MainWindowTitle -eq 'Clast Browser' } | Out-Null
   }
