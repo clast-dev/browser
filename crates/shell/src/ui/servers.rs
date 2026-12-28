@@ -24,7 +24,7 @@ use tokio::runtime::Handle;
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 
 use super::sessions::{
-    GIVES_WAY, Hint, Layout, SECTION_HEIGHT, SessionsEvent, SessionsView, neighbor,
+    GIVES_WAY, Hint, Layout, NamedTab, SECTION_HEIGHT, SessionsEvent, SessionsView, neighbor,
 };
 use super::{InView, reveal, theme};
 use crate::alerts;
@@ -477,6 +477,8 @@ pub(crate) struct ServersView {
     // The window sets these before it draws the view.
     /// The server, session and tab the window shows live.
     pub watched: Option<(ServerId, String, Tab)>,
+    /// The tabs of that session, as [`SessionsView::watched_tabs`].
+    pub watched_tabs: Vec<NamedTab>,
     /// The most the servers take, form included.
     pub max_height: Pixels,
     pub hint: Hint,
@@ -554,6 +556,7 @@ impl ServersView {
             reveal: Rc::default(),
             _servers: changed,
             watched: None,
+            watched_tabs: Vec::new(),
             max_height: theme::ui(SECTION_HEIGHT),
             hint,
         };
@@ -1253,7 +1256,7 @@ impl ServersView {
         let (id, open) = (section.id, server.open);
         let name = SharedString::from(server.name.clone());
         let sessions = section.sessions.read(cx);
-        let asks = sessions.groups(cx).active.iter().any(|row| row.needs_you);
+        let asks = sessions.needs_you(cx);
         let (summary, color) = match answer {
             None => ("connecting…".to_owned(), theme::FG_3),
             Some(Answer::Failed(failure)) => (failure.short.to_owned(), theme::WARNING),
@@ -1261,15 +1264,9 @@ impl ServersView {
             Some(Answer::Sessions { .. }) if asks && !open => ("needs you".into(), theme::INFO),
             Some(Answer::Sessions { .. }) => {
                 let summary = match self.layout {
-                    Layout::Section => sessions.summary(cx),
-                    // There is room for words, and the groups under the name
-                    // say how many they are.
+                    // The groups under the name say how many they are.
                     Layout::Page if open => String::new(),
-                    Layout::Page => {
-                        let groups = sessions.groups(cx);
-                        let (active, settled) = (groups.active.len(), groups.settled.len());
-                        format!("{active} active · {settled} settled")
-                    }
+                    Layout::Section | Layout::Page => sessions.summary(cx),
                 };
                 (summary, theme::FG_3)
             }
@@ -1337,6 +1334,8 @@ impl ServersView {
                             Button::new("remove-server")
                                 .ghost()
                                 .xsmall()
+                                // On a page Delete does it.
+                                .tab_stop(!page)
                                 // An × ends a session.
                                 .icon(IconName::Minus)
                                 .accessibility_label(format!("Remove {name}"))
@@ -1365,10 +1364,7 @@ impl ServersView {
             .gap(theme::ui(4.))
             .px(theme::ui(10.))
             .pb(theme::ui(6.))
-            .text_size(theme::ui(match self.layout {
-                Layout::Page => theme::TEXT_SM,
-                Layout::Section => theme::TEXT_XS,
-            }))
+            .text_size(theme::ui(theme::TEXT_XS))
             .text_color(theme::FG_2)
             .child(failure.message.clone())
             .child(
@@ -1429,6 +1425,10 @@ impl Render for ServersView {
                 view.watched = (self.watched.as_ref())
                     .filter(|(server, ..)| server.0 == section.id)
                     .map(|(_, session, tab)| (session.clone(), tab.clone()));
+                view.watched_tabs = match view.watched {
+                    Some(_) => self.watched_tabs.clone(),
+                    None => Vec::new(),
+                };
             });
             let form = self
                 .form

@@ -4,8 +4,8 @@ use std::path::Path;
 
 use clast_browser_sdk::{HistoryEntry, Tab};
 use gpui::{
-    AnyView, App, Context, Entity, EntityInputHandler as _, EventEmitter, Focusable as _,
-    SharedString, Subscription, Task, Window, div, prelude::*,
+    AnyView, App, Context, Entity, EntityInputHandler as _, EventEmitter, FocusHandle,
+    Focusable as _, SharedString, Subscription, Task, Window, div, prelude::*,
 };
 use gpui_component::{
     Icon, Sizable as _,
@@ -168,8 +168,12 @@ impl AddressView {
         self.input.read(cx).value()
     }
 
+    pub fn focus_handle(&self, cx: &App) -> FocusHandle {
+        self.input.read(cx).focus_handle(cx)
+    }
+
     pub fn has_focus(&self, window: &Window, cx: &App) -> bool {
-        self.input.read(cx).focus_handle(cx).is_focused(window)
+        self.focus_handle(cx).is_focused(window)
     }
 
     pub fn focus(&mut self, select_all: bool, window: &mut Window, cx: &mut Context<Self>) {

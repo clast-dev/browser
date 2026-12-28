@@ -17,6 +17,7 @@ pub(crate) mod recording;
 pub(crate) mod servers;
 pub(crate) mod sessions;
 pub(crate) mod settings;
+pub(crate) mod sidebar;
 pub(crate) mod tabs;
 pub(crate) mod theme;
 pub(crate) mod usage;
