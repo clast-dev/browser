@@ -11,8 +11,8 @@ use std::sync::Arc;
 
 use clast_browser_sdk::{RemoteEndpoint, Tab};
 use gpui::{
-    AnyElement, App, ClickEvent, Context, Entity, EventEmitter, KeyDownEvent, Pixels, ScrollHandle,
-    SharedString, Subscription, Task, Window, div, prelude::*,
+    AnyElement, App, ClickEvent, Context, Entity, EventEmitter, FocusHandle, KeyDownEvent, Pixels,
+    ScrollHandle, SharedString, Subscription, Task, Window, div, prelude::*,
 };
 use gpui_component::{
     Icon, Sizable as _,
@@ -338,6 +338,8 @@ pub(crate) enum ServersEvent {
     /// The person asks a server that failed again: what went wrong on it is
     /// over.
     TryAgain(ServerId),
+    /// The form opened. The handle is that of all in it.
+    Opened(FocusHandle),
     /// The form closed and has no use for the keys any more.
     Closed,
 }
@@ -406,6 +408,8 @@ struct Refused {
 /// The open form: a new server's, or that of the path on the server `of`.
 struct Form {
     of: Option<u64>,
+    /// Of all in it, not of the field alone.
+    focus: FocusHandle,
     input: Entity<InputState>,
     devices: Vec<Device>,
     /// The text that was refused, and why.
@@ -872,8 +876,11 @@ impl ServersView {
             input.set_value(path.unwrap_or_default(), window, cx);
             input.focus(window, cx);
         });
+        let focus = cx.focus_handle();
+        cx.emit(ServersEvent::Opened(focus.clone()));
         self.form = Some(Form {
             of,
+            focus,
             input,
             devices: Vec::new(),
             error: None,
@@ -1069,6 +1076,7 @@ impl ServersView {
         div()
             .id("server-form")
             .debug_selector(|| "server-form".to_owned())
+            .track_focus(&form.focus)
             .flex()
             .flex_col()
             .flex_shrink_0()
@@ -1423,6 +1431,7 @@ mod tests {
                     ServersEvent::Removed(server) => ServersEvent::Removed(*server),
                     ServersEvent::Failed(why) => ServersEvent::Failed(why.clone()),
                     ServersEvent::TryAgain(server) => ServersEvent::TryAgain(*server),
+                    ServersEvent::Opened(_) => return,
                     ServersEvent::Closed => ServersEvent::Closed,
                 });
             })
