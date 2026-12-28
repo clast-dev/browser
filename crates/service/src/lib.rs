@@ -2025,7 +2025,19 @@ impl Service {
             tab: tab.to_owned(),
             first: None,
         };
-        let first = self.watch_frame(&watching, conn).await?;
+        // A window starts to watch a tab as it sends it somewhere, and the
+        // engine has no picture of a page between documents.
+        let started = tokio::time::Instant::now();
+        let mut wait = FIRST_FRAME_RETRY;
+        let first = loop {
+            match self.watch_frame(&watching, conn).await {
+                Err(e) if e.code == ErrorCode::Engine && started.elapsed() < FIRST_FRAME_WITHIN => {
+                    tokio::time::sleep(wait).await;
+                    wait = (wait * 2).min(FIRST_FRAME_RETRY_MAX);
+                }
+                first => break first?,
+            }
+        };
         watching.first = Some(self.measured(&watching, first).await);
         Ok(watching)
     }
@@ -3202,7 +3214,11 @@ impl Service {
                 && action.is_none()
                 && grant.can_watch(session)
             {
-                let started = self.watch_start(conn, session, tab).await;
+                // As in the stream, a client that hangs up or sends more ends it.
+                let started = tokio::select! {
+                    started = self.watch_start(conn, session, tab) => started,
+                    read = reader.read_buf(&mut ahead) => return read.map(drop),
+                };
                 let result = match &started {
                     Ok(_) => Outcome::Ok(Reply::Done),
                     Err(e) => Outcome::Err(e.clone()),
@@ -9907,6 +9923,12 @@ fn json_line(msg: &ServerMessage) -> std::io::Result<Vec<u8>> {
 async fn send(write: &mut WriteHalf, msg: &ServerMessage) -> std::io::Result<()> {
     write.write_all(&json_line(msg)?).await
 }
+
+/// How long the start of a watch tries for its first frame while the engine
+/// has none, and the wait before the second try, which doubles up to a limit.
+const FIRST_FRAME_WITHIN: Duration = Duration::from_secs(5);
+const FIRST_FRAME_RETRY: Duration = Duration::from_millis(20);
+const FIRST_FRAME_RETRY_MAX: Duration = Duration::from_millis(320);
 
 /// Frames a second of a watch when `view.watch_fps` cannot be read.
 const WATCH_FPS: usize = 5;

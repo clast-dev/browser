@@ -582,6 +582,32 @@ async fn watching_a_page_that_stays_the_same_takes_no_screenshots_until_it_chang
     assert!(shots() > before);
 }
 
+/// #1059: the engine has no picture of a page between documents.
+#[tokio::test]
+async fn a_watch_waits_for_the_first_picture_until_its_client_leaves() {
+    let env = start().await;
+    let nothing = Some("http://fixture.test/nopicture");
+    let tab = env.agent().await.open_tab(nothing).await.unwrap();
+    let tries = || env.lines("screenshot t2").len();
+
+    // One that leaves while it waits.
+    tokio::select! {
+        _ = env.watch(&tab) => panic!("there is no picture"),
+        () = until(&env, |_| tries() > 1) => {}
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let left = tries();
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    assert_eq!(tries(), left, "nobody waits any more");
+
+    let url = "http://fixture.test/b";
+    let (mut watch, ()) = tokio::join!(env.watch(&tab), async {
+        until(&env, |_| tries() > left).await;
+        env.agent().await.navigate(&tab, url).await.unwrap();
+    });
+    assert_eq!(frame(&mut watch).await.url.as_deref(), Some(url));
+}
+
 #[tokio::test]
 async fn bad_input_and_agents_are_refused_before_any_takeover() {
     let env = start().await;

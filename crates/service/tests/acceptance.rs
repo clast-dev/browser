@@ -7202,6 +7202,32 @@ async fn frame_at(
         .unwrap_or_else(|_| panic!("no frame at {url}; the last was at {seen:?}"))
 }
 
+/// #1059: a window starts to watch a new tab as it sends the tab somewhere.
+#[tokio::test]
+async fn a_watch_that_starts_while_its_tab_navigates_gets_a_frame() {
+    let (service, base) = (Service::start().await, fixtures().await);
+    let owner = async || {
+        let token = service.owner_token();
+        Client::connect(&service.socket, &token).await.unwrap()
+    };
+    let (mut agent, session) = agent_session(&mut owner().await, &service).await;
+    let tab = agent.open_tab(None).await.unwrap();
+    for round in 0..30 {
+        let page = ["counter.html", "form.html"][round % 2];
+        let page = format!("{base}/{page}");
+        let watcher = owner().await;
+        // The start of the watch meets another part of the load each time.
+        let start = async {
+            tokio::time::sleep(Duration::from_millis(round as u64)).await;
+            Watch::open(watcher, &session, &tab).await
+        };
+        let (loaded, watch) = tokio::join!(agent.navigate(&tab, &page), start);
+        loaded.unwrap();
+        let mut watch = watch.unwrap_or_else(|error| panic!("round {round}: {error}"));
+        frame_at(&mut watch, &page).await;
+    }
+}
+
 #[tokio::test]
 async fn a_watcher_gets_a_frame_when_the_page_changes_and_none_while_it_is_still() {
     let (service, base) = (Service::start().await, fixtures().await);
