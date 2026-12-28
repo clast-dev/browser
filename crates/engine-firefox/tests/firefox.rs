@@ -1576,7 +1576,7 @@ async fn opened_by(context: &FirefoxContext, opener: &TabId, count: usize) -> Ve
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     let opened = async || {
         let mut tabs = context.list_tabs().await.unwrap();
-        tabs.retain(|(id, _)| id != opener);
+        tabs.retain(|(_, info)| info.opener.is_some());
         tabs
     };
     let loaded = |title: &str| title.ends_with("visible") || title.ends_with("hidden");
@@ -1598,15 +1598,38 @@ async fn opened_by(context: &FirefoxContext, opener: &TabId, count: usize) -> Ve
     titles
 }
 
-/// #1100: one tab for a click, in a window of its own, as its page says.
+/// Serves `click-keys.html`; the address, and what a click asked for.
+async fn click_page() -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    let asked = std::sync::Arc::<std::sync::Mutex<Vec<String>>>::default();
+    let asks = asked.clone();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let mut request = [0; 4096];
+            let read = stream.read(&mut request).await.unwrap_or(0);
+            let request = String::from_utf8_lossy(&request[..read]);
+            let path = request.split(' ').nth(1).unwrap_or_default();
+            if let Some((_, name)) = path.split_once('?') {
+                asks.lock().unwrap().push(name.to_owned());
+            }
+            let body = include_str!("click-keys.html");
+            let head = "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\nconnection: close";
+            let page = format!("{head}\r\ncontent-length: {}\r\n\r\n{body}", body.len());
+            let _ = stream.write_all(page.as_bytes()).await;
+        }
+    });
+    (url, asked)
+}
+
+/// #1100: one tab for a click, in a window of its own, as its page says. A page
+/// that is no tab would be asked for too.
 #[tokio::test]
 async fn a_click_with_keys_or_the_middle_button_opens_one_tab() {
     let firefox = firefox().await;
     let context = firefox.create_context().await.unwrap();
-    let page = format!(
-        "file://{}/tests/click-keys.html",
-        env!("CARGO_MANIFEST_DIR")
-    );
+    let (page, asked) = click_page().await;
     let tab = context.open_tab(Some(&page)).await.unwrap();
     let both = Press {
         shift: true,
@@ -1626,11 +1649,15 @@ async fn a_click_with_keys_or_the_middle_button_opens_one_tab() {
         (5, CTRL, None),
         (6, CTRL, None),
         (7, CTRL, Some("drawn")),
+        (8, CTRL, Some("link")),
+        (9, CTRL, Some("late")),
     ] {
         click_with(&context, &tab, [20.0, 20.0 + 40.0 * f64::from(row)], press).await;
         let opened = opened_by(&context, &tab, wanted.iter().len()).await;
-        let wanted = wanted.map(|name| format!("{name} visible"));
-        assert_eq!(opened, Vec::from_iter(wanted), "row {row}, {press:?}");
+        let shown = wanted.map(|name| format!("{name} visible"));
+        assert_eq!(opened, Vec::from_iter(shown), "row {row}, {press:?}");
+        let asked = std::mem::take(&mut *asked.lock().unwrap());
+        assert_eq!(asked, Vec::from_iter(wanted), "row {row}, {press:?}");
     }
 }
 
@@ -1673,7 +1700,7 @@ async fn a_page_hears_the_keys_held_with_a_press_and_no_key_of_their_own() {
     heard.push("mousedown+ctrl mouseup+ctrl click+ctrl");
     click_with(&context, &tab, text(3.0), MIDDLE).await;
     heard.push("mousedown mouseup auxclick");
-    // An agent's click finds no key down.
+    // The middle button found no key down, nor does an agent's click.
     let shot = context.snapshot(&tab).await.unwrap().text;
     let button = ref_of(&shot, "button");
     context.click(&tab, &button).await.unwrap();
@@ -1695,9 +1722,19 @@ async fn a_link_in_a_frame_opens_one_tab_for_a_click_with_keys() {
         .open_tab(Some(&serve_framed(page, frame).await))
         .await
         .unwrap();
+    // A frame that may open no page: Firefox opens it, in the same window.
+    let sandboxed = page.replace("<iframe", "<iframe sandbox='allow-scripts'");
+    let sandboxed = serve_framed(&sandboxed, frame).await;
+    let sandboxed = context.open_tab(Some(&sandboxed)).await.unwrap();
     for press in [CTRL, MIDDLE] {
         click_with(&context, &tab, [20.0, 20.0], press).await;
         assert_eq!(opened_by(&context, &tab, 1).await, ["link visible"]);
+        click_with(&context, &sandboxed, [20.0, 20.0], press).await;
+        let opened = opened_by(&context, &sandboxed, 1).await;
+        assert!(
+            opened.len() == 1 && opened[0].starts_with("link "),
+            "{opened:?}"
+        );
     }
 }
 

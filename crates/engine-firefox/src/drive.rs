@@ -226,12 +226,21 @@ pub(crate) const SWALLOW: &str = "((on) => {
 /// like any other. Firefox would open it as a second tab of the window, and one
 /// with Shift without naming its opener. The handler comes last at every node on
 /// the event's way, so the page can prevent the click or stop it anywhere; one it
-/// stops with `stopImmediatePropagation` stays Firefox's. The page hears nothing
-/// of [`Held::keys`].
+/// stops with `stopImmediatePropagation` stays Firefox's, and so does one in a
+/// closed shadow root or in a sandboxed frame that may open no page. The page
+/// hears nothing of [`Held::keys`].
 pub(crate) const LINKS: &str = "(() => {
     globalThis.clastHideKey ??= (event) => {
         if (!event.isTrusted || !['ControlRight', 'ShiftRight'].includes(event.code)) return;
         event.stopImmediatePropagation();
+    };
+    const sandboxed = () => {
+        if (window === top) return false;
+        if (window.origin === 'null') return true;
+        for (let frame = frameElement; frame; frame = frame.ownerDocument.defaultView.frameElement) {
+            if (frame.hasAttribute('sandbox') && !frame.sandbox.contains('allow-popups')) return true;
+        }
+        return false;
     };
     globalThis.clastOpenLink ??= (event) => {
         if (event.button > 1 || !(event.button || event.ctrlKey || event.shiftKey)) return;
@@ -242,18 +251,22 @@ pub(crate) const LINKS: &str = "(() => {
         if (['INPUT', 'TEXTAREA'].includes(target.tagName)) return;
         const href = (node) => node.getAttribute('href') ?? node.getAttribute('xlink:href');
         const link = path.find((node) => ['a', 'area'].includes(node.localName) && href(node) !== null);
-        const url = link && URL.parse(href(link), link.baseURI);
-        if (!url || url.protocol === 'javascript:') return;
-        // The one before, if a page stopped its click.
-        globalThis.clastLinkOver?.abort();
-        const over = globalThis.clastLinkOver = new AbortController();
+        if (!link || sandboxed()) return;
+        // The click before, if its page stopped it. One that is still under way
+        // had this one made.
+        if (!globalThis.clastLink?.event.eventPhase) globalThis.clastLink?.over.abort();
+        const over = new AbortController();
+        globalThis.clastLink = { event, over };
         const end = event.bubbles ? window : target;
         const last = (now) => {
             if (now !== event) return;
             const ends = now.eventPhase !== Event.CAPTURING_PHASE && now.currentTarget === end;
             if (!ends && !now.cancelBubble) return;
             over.abort();
-            if (now.defaultPrevented) return;
+            // The page may have changed the link by now.
+            const url = URL.parse(href(link), link.baseURI);
+            if (now.defaultPrevented || href(link) === null) return;
+            if (!url || url.protocol === 'javascript:') return;
             now.preventDefault();
             const open = document.createElement('a');
             open.href = url.href;
@@ -729,21 +742,17 @@ impl Pointer {
     }
 
     /// Presses or lets go of `keys`. Firefox notes that before it tells the page,
-    /// so a page that is gone changes nothing.
+    /// so a page that is gone changes nothing. Each goes in a call of its own: one
+    /// that fails would keep the rest of its call from Firefox.
     async fn keys(&self, kind: &str, keys: &[&str]) {
-        if keys.is_empty() {
-            return;
-        }
-        let actions: Vec<_> = keys
-            .iter()
-            .map(|key| json!({ "type": kind, "value": key }))
-            .collect();
-        let source = json!({ "type": "key", "id": "person-held", "actions": actions });
-        let params = json!({ "context": self.context, "actions": [source] });
-        let _ = self
-            .bidi
-            .call("input.performActions", params, Duration::MAX)
-            .await;
+        let calls = keys.iter().map(|key| {
+            let action = json!({ "type": kind, "value": key });
+            let source = json!({ "type": "key", "id": "person-held", "actions": [action] });
+            let params = json!({ "context": self.context, "actions": [source] });
+            let method = "input.performActions";
+            self.bidi.call(method, params, Duration::MAX)
+        });
+        join_all(calls).await;
     }
 
     /// Gives `document` the user activation of the press once more, unless the

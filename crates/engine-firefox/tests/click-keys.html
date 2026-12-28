@@ -13,6 +13,8 @@
     <a href="?prevented" onclick="event.preventDefault()">a link that prevents it</a>
     <p>alpha bravo charlie delta</p>
     <svg width="300" height="40"><a href="?drawn"><rect width="300" height="40" /></a></svg>
+    <a href="?nested" onclick="nest(event)">a link that clicks another one</a>
+    <a href="?early" onclick="this.href = '?late'">a link that changes with the click</a>
     <script>
         // A page that a click opened says what opened it, and whether its window
         // shows it. The first one lists the clicks and keys it got.
@@ -25,6 +27,11 @@
                 got.push(type + held);
                 document.title = got.join(' ');
             }, true);
+        }
+        function nest(event) {
+            if (!event.isTrusted) return;
+            const init = { bubbles: true, cancelable: true, ctrlKey: true };
+            document.querySelector('a').dispatchEvent(new MouseEvent('click', init));
         }
         function click_more(event) {
             if (!event.isTrusted) return;

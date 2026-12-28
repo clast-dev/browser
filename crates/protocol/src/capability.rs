@@ -122,7 +122,8 @@ pub enum Capability {
     /// tab (`Context::drive`, `Context::frames`).
     Drive,
     /// Take the keys held with a person's press and the middle button
-    /// (`Context::drive_press`). Without it a press is a plain left one.
+    /// (`Context::drive_press`). Without it a press has no keys, and the middle
+    /// button is refused.
     DrivePress,
     /// Copy a site's cookies into a context and delete them again
     /// (`Context::copy_cookies`, `Context::delete_cookies`).
