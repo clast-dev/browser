@@ -824,6 +824,7 @@ struct WorkspaceEntry<C> {
 struct Recorded {
     event: Event,
     exit: Option<u64>,
+    group: Option<Arc<notes::GroupChange>>,
 }
 
 impl Recorded {
@@ -831,7 +832,11 @@ impl Recorded {
         let event = Event::Lagged {
             missed: Some(missed),
         };
-        Self { event, exit: None }
+        Self {
+            event,
+            exit: None,
+            group: None,
+        }
     }
 }
 
@@ -1016,7 +1021,11 @@ impl Stream {
             self.human.close_tab(tab);
             self.marks.close(tab);
         }
-        let _ = self.sender.send(Recorded { event, exit: None });
+        let _ = self.sender.send(Recorded {
+            event,
+            exit: None,
+            group: None,
+        });
     }
 
     /// Names its workspace's tabs, once.
@@ -1138,7 +1147,11 @@ impl Stream {
         self.marks.clear();
         self.history.clear();
         let exit = Some(self.claims.end_browser());
-        let _ = self.sender.send(Recorded { event: last, exit });
+        let _ = self.sender.send(Recorded {
+            event: last,
+            exit,
+            group: None,
+        });
     }
 
     /// After the engine events of `generation` lagged: ends the claims on
@@ -1984,7 +1997,7 @@ impl Service {
             tokio::select! {
                 event = events.recv() => {
                     let event = match event {
-                        Ok(e) => view.filter(e.event),
+                        Ok(e) => view.filter(e),
                         Err(broadcast::error::RecvError::Lagged(n)) => Some(view.lagged(n)),
                         Err(broadcast::error::RecvError::Closed) => return Ok(()),
                     };
@@ -4092,14 +4105,24 @@ impl Service {
         };
         if let Op::NoteLink { session, .. } | Op::NoteUnlink { session, .. } = &op
             && *access != Access::Owner
-            && (!access.writes_for_person() || session.is_some())
         {
-            return (
-                Err(forbidden(
-                    "only the person changes note groups in this workspace",
-                )),
-                None,
-            );
+            if !access.writes_for_person() {
+                return (
+                    Err(forbidden(
+                        "only the person changes note groups in this workspace",
+                    )),
+                    None,
+                );
+            }
+            if session.is_some() {
+                return (
+                    Err(err(
+                        ErrorCode::BadRequest,
+                        "only the owner token names the session whose notes it means",
+                    )),
+                    None,
+                );
+            }
         }
         // A settling pass that is unloading the tabs finishes first.
         drop(ws.session.settling.lock().await);
@@ -5088,29 +5111,36 @@ impl Service {
             _ => None,
         };
         let keeps = matches!(&op, Op::NoteAnswerAt { keep: true, .. });
-        let share = match access {
-            Access::Tab { share, .. } => Some(share),
+        let resolves = matches!(&op, Op::NoteResolve { .. });
+        let scope = match access {
+            Access::Tab { share, .. } => Some(TabScope {
+                share,
+                tabs: &entry.tabs,
+                notes: &entry.notes,
+            }),
             _ => None,
         };
         let reaches = |tab: &str, sent: notes::Sent| {
-            share.is_none_or(|share| {
-                sent.reaches(share.notes_after) && lock(&entry.tabs).within(share, tab)
-            })
+            scope
+                .as_ref()
+                .is_none_or(|scope| sent.reaches(scope.share.notes_after) && scope.reaches(tab))
         };
         let check_reach = |store: &notes::Notes, id: &str| {
-            if share.is_some_and(|share| {
-                store
-                    .sent_on(id, share.notes_after)
-                    .is_none_or(|tab| !lock(&entry.tabs).within(share, tab))
-            }) {
+            if scope
+                .as_ref()
+                .is_some_and(|scope| !scope.reaches_note_in(store, id))
+            {
                 return Err(forbidden(OUTSIDE_TAB_GRANT));
             }
             Ok(())
         };
-        let note_reply = |store: &notes::Notes, mut note: Note| {
-            if share.is_some() {
-                store.project_group(&mut note, |n, sent| reaches(&n.tab, sent), false);
+        let project = |store: &notes::Notes, note: &mut Note| {
+            if !access.writes_for_person() {
+                store.project_group(note, |n, sent| reaches(&n.tab, sent), false);
             }
+        };
+        let note_reply = |store: &notes::Notes, mut note: Note| {
+            project(store, &mut note);
             store.answer_with(note, hides)
         };
         // To an agent a draft of the person's is like no note at all.
@@ -6270,18 +6300,19 @@ impl Service {
                     access.writes_for_person(),
                 )?;
                 store.shows(&note.note, hidden);
-                Ok(store.answer_with(note, hides))
+                Ok(note_reply(&store, note))
             }
             Op::NoteSend { tab } => {
                 // Announced under the lock, so events keep the store's order.
                 let mut store = lock(&entry.notes);
-                let notes = store.send(
+                let mut notes = store.send(
                     epoch,
                     tab.map(|t| canonical_tab(&t)).as_deref(),
                     access.writes_for_person(),
                 );
-                for n in &notes {
+                for n in &mut notes {
                     entry.events.send(note_changed(n));
+                    project(&store, n);
                 }
                 Ok(store.answer_with_all(notes, hides))
             }
@@ -6294,29 +6325,33 @@ impl Service {
                 }
                 let mut notes = store.list(epoch, drafts, access.writes_for_person(), reaches);
                 if access.writes_for_person() {
-                    let shares = entry.pairing.shared_tabs();
-                    store.mark_unreached(&mut notes, |tab, sent| {
-                        entry.events.claims.held_by_joined(tab)
-                            || shares.iter().any(|(_, share)| {
-                                sent.reaches(share.notes_after)
-                                    && lock(&entry.tabs).within(share, tab)
-                            })
-                    });
+                    mark_unreached(entry, &store, &mut notes);
                 }
                 Ok(store.answer_with_all(notes, hides))
             }
             op @ (Op::NoteLink { .. } | Op::NoteUnlink { .. }) => {
                 let mut store = lock(&entry.notes);
-                let (members, changed) = match op {
+                let before = store.group_ids(epoch);
+                let (mut members, changed) = match op {
                     Op::NoteLink { notes, .. } => store.link(epoch, &notes)?,
                     Op::NoteUnlink { note, .. } => store.unlink(epoch, &note, true)?,
                     _ => unreachable!("matched above"),
                 };
                 if changed {
+                    let group = Arc::new(store.group_change(before, &members));
                     for member in &members {
-                        entry.events.send(note_event(member, true));
+                        let event = Event::NoteGroupChanged {
+                            note: member.note.clone(),
+                            tab: member.tab.clone(),
+                        };
+                        let _ = entry.events.sender.send(Recorded {
+                            event,
+                            exit: None,
+                            group: Some(group.clone()),
+                        });
                     }
                 }
+                mark_unreached(entry, &store, &mut members);
                 Ok(store.answer_with_all(members, hides))
             }
             Op::NoteSendAgain { note } => {
@@ -6345,7 +6380,7 @@ impl Service {
                 if publish {
                     entry.events.send(note_changed(&saved));
                 }
-                Ok(store.answer_with(saved, hides))
+                Ok(note_reply(&store, saved))
             }
             Op::NotePick {
                 note,
@@ -6387,14 +6422,14 @@ impl Service {
                 let mut store = lock(&entry.notes);
                 let saved = store.reply(epoch, &note, request_revision, text, pick, conn)?;
                 entry.events.send(note_changed(&saved));
-                Ok(store.answer_with(saved, hides))
+                Ok(note_reply(&store, saved))
             }
             Op::NoteFollowUp { note, text, pick } => {
                 check_text(&text)?;
                 let writer = (conn, access.writes_for_person());
                 let mut store = lock(&entry.notes);
                 let draft = store.follow_up(epoch, &note, text, pick, writer)?;
-                Ok(store.answer_with(draft, hides))
+                Ok(note_reply(&store, draft))
             }
             Op::SetNoteMarkers {
                 tab,
@@ -6421,19 +6456,19 @@ impl Service {
                 }
                 Ok(note_reply(&store, picked))
             }
-            Op::NoteResolve { note } => {
-                let from = &[S::Open, S::Acknowledged, S::Answered];
-                note_step(entry, epoch, &note, from, S::Resolved, hides).map_err(Failure::from)
+            Op::NoteResolve { note } | Op::NoteReopen { note } => {
+                let (from, to): (&[_], _) = if resolves {
+                    (&[S::Open, S::Acknowledged, S::Answered], S::Resolved)
+                } else {
+                    (&[S::Answered, S::Resolved], S::Open)
+                };
+                let mut store = lock(&entry.notes);
+                let (note, changed) = store.step(epoch, &note, from, to)?;
+                if changed {
+                    entry.events.send(note_changed(&note));
+                }
+                Ok(note_reply(&store, note))
             }
-            Op::NoteReopen { note } => note_step(
-                entry,
-                epoch,
-                &note,
-                &[S::Answered, S::Resolved],
-                S::Open,
-                hides,
-            )
-            .map_err(Failure::from),
             Op::NoteAnswer { note, text } | Op::NoteAnswerAt { note, text, .. } => {
                 check_text(&text)?;
                 let target = {
@@ -6452,7 +6487,6 @@ impl Service {
                 shown.hides = !entry.show_revealed_passwords;
                 let hidden = shown.address(&answer.url).await;
                 let mut store = lock(&entry.notes);
-                check_reach(&store, &note)?;
                 let note = store.answer(epoch, &note, &target, answer, png)?;
                 store.shows(&note.note, [hidden]);
                 entry.events.send(note_changed(&note));
@@ -7379,10 +7413,11 @@ impl Service {
             Op::Drive { .. } | Op::DriveEnd { .. } | Op::WatchedDialog { .. } => true,
             // The watch window's ([`Self::watch_url`]).
             Op::TabInfo { .. } => *access == Access::Owner,
-            Op::NoteCreate { .. } | Op::NoteSend { .. } | Op::NoteList { .. } => {
-                access.writes_for_person()
-            }
-            Op::NoteLink { .. } | Op::NoteUnlink { .. } => true,
+            Op::NoteCreate { .. }
+            | Op::NoteSend { .. }
+            | Op::NoteList { .. }
+            | Op::NoteLink { .. }
+            | Op::NoteUnlink { .. } => access.writes_for_person(),
             op => named_note(op).is_some() && access.writes_for_person(),
         };
         Self::hides_passwords(ws, access) && !shows
@@ -9577,10 +9612,13 @@ impl TabScope<'_> {
     /// Only what the person sent since the claim, the notes that came with
     /// the code included: a tab shared later tells nothing of earlier ones.
     fn reaches_note(&self, note: &str) -> bool {
-        let tab = lock(self.notes)
+        self.reaches_note_in(&lock(self.notes), note)
+    }
+
+    fn reaches_note_in(&self, store: &notes::Notes, note: &str) -> bool {
+        store
             .sent_on(note, self.share.notes_after)
-            .map(str::to_owned);
-        tab.is_some_and(|tab| self.reaches(&tab))
+            .is_some_and(|tab| self.reaches(tab))
     }
 
     fn allows(&self, op: &Op, tab: Option<&str>) -> bool {
@@ -9640,18 +9678,29 @@ struct EventView<'a> {
 }
 
 impl EventView<'_> {
-    fn filter(&self, mut event: Event) -> Option<Event> {
+    fn filter(
+        &self,
+        Recorded {
+            mut event, group, ..
+        }: Recorded,
+    ) -> Option<Event> {
         if event == Event::SharesChanged {
             return self.person.then_some(event);
         }
-        if matches!(
-            event,
-            Event::NoteChanged {
-                status: S::Draft,
-                ..
-            }
-        ) {
-            return self.person.then_some(event);
+        if let Event::NoteGroupChanged { note, tab } = &event {
+            let visible = if self.person {
+                true
+            } else if let Some(scope) = &self.tab {
+                let store = lock(scope.notes);
+                scope.reaches(tab)
+                    && group?.affects(note, |id, sent| {
+                        sent.reaches(scope.share.notes_after)
+                            && store.sent_on(id, scope.share.notes_after).is_some()
+                    })
+            } else {
+                group?.affects(note, |_, _| true)
+            };
+            return visible.then_some(event);
         }
         if let Some(scope) = &self.tab {
             let tab = match &mut event {
@@ -9713,31 +9762,29 @@ fn claim_events(
     claims: &claims::Claims,
     conn: u64,
     view: &EventView,
-    Recorded { event, exit }: Recorded,
+    record: Recorded,
 ) -> Vec<Event> {
     let closed = |tabs: Vec<String>| tabs.into_iter().map(|tab| Event::TabClosed { tab });
-    let heard = match event {
-        Event::NoteChanged {
-            tab: Some(ref tab), ..
-        } if claims.holds(conn, tab) => vec![event],
-        Event::TabClosed { ref tab } if claims.take_closed(conn, tab) => vec![event],
-        Event::BrowserExited { .. } => {
-            closed(exit.map_or_else(Vec::new, |n| claims.take_exit(conn, n))).collect()
+    match &record.event {
+        Event::NoteChanged { tab: Some(tab), .. } | Event::NoteGroupChanged { tab, .. }
+            if claims.holds(conn, tab) =>
+        {
+            view.filter(record).into_iter().collect()
         }
-        Event::Lagged { .. } => std::iter::once(event)
+        Event::TabClosed { tab } if claims.take_closed(conn, tab) => vec![record.event],
+        Event::BrowserExited { .. } => closed(
+            record
+                .exit
+                .map_or_else(Vec::new, |n| claims.take_exit(conn, n)),
+        )
+        .collect(),
+        Event::Lagged { .. } => view
+            .filter(record)
+            .into_iter()
             .chain(closed(claims.take_all(conn)))
             .collect(),
         _ => Vec::new(),
-    };
-    heard
-        .into_iter()
-        .filter_map(|event| match event {
-            // Its claim was in the view. The tab's ancestry, which the view
-            // asks for, may be forgotten by now.
-            Event::TabClosed { .. } => Some(event),
-            event => view.filter(event),
-        })
-        .collect()
+    }
 }
 
 fn agent_called<C>(grant: &Grant<C>) {
@@ -10962,35 +11009,22 @@ fn stale_note_ref(r: &str, asked: u64, now: u64) -> ErrorBody {
     }
 }
 
-/// Moves a note of `entry` from one of `from` to `to`, announcing it.
-fn note_step<C>(
-    entry: &WorkspaceEntry<C>,
-    epoch: u32,
-    note: &str,
-    from: &[NoteStatus],
-    to: NoteStatus,
-    hides: bool,
-) -> Result<Reply, ErrorBody> {
-    // Announced under the lock, so events keep the store's order.
-    let mut store = lock(&entry.notes);
-    let (note, changed) = store.step(epoch, note, from, to)?;
-    if changed {
-        entry.events.send(note_changed(&note));
-    }
-    Ok(store.answer_with(note, hides))
+fn mark_unreached<C>(entry: &WorkspaceEntry<C>, store: &notes::Notes, notes: &mut [Note]) {
+    let shares = entry.pairing.shared_tabs();
+    store.mark_unreached(notes, |tab, sent| {
+        entry.events.claims.held_by_joined(tab)
+            || shares.iter().any(|(_, share)| {
+                sent.reaches(share.notes_after) && lock(&entry.tabs).within(share, tab)
+            })
+    });
 }
 
 fn note_changed(note: &Note) -> Event {
-    note_event(note, false)
-}
-
-fn note_event(note: &Note, group_changed: bool) -> Event {
     Event::NoteChanged {
         note: note.note.clone(),
         request_revision: note.request_revision,
         status: note.status,
         tab: Some(note.tab.clone()),
-        group_changed,
     }
 }
 
@@ -12341,6 +12375,97 @@ mod tests {
         assert_eq!(hides(Access::App("g".into())), [false, true, true]);
         assert_eq!(hides(Access::Owner), [true, false, true]);
         assert_eq!(hides(Access::Host), [false, false, false]);
+        for op in [
+            Op::NoteLink {
+                notes: vec![],
+                session: Some(workspace.clone()),
+            },
+            Op::NoteUnlink {
+                note: "n1".into(),
+                session: Some(workspace.clone()),
+            },
+        ] {
+            assert!(Service::hides_in(&entry, &Access::Owner, &op));
+            assert!(!Service::hides_in(&entry, &Access::App("g".into()), &op));
+        }
+    }
+
+    #[tokio::test]
+    async fn an_ack_refuses_a_note_handed_over_after_the_tab_grant_check() {
+        use super::{Access, Dispatch, Grant, Op, Reply, Service, WorkspaceEngine, lock};
+        use clast_browser_engine_fake::FakeEngine;
+
+        let files = tempfile::tempdir().unwrap();
+        let (service, _) = Service::new(FakeEngine, files.path().to_path_buf());
+        let Reply::Workspace { workspace, .. } = service
+            .create_workspace(Some(WorkspaceEngine::Chromium), None)
+            .await
+            .unwrap()
+        else {
+            panic!("expected a workspace")
+        };
+        let entry = service.find_session(&workspace).await.unwrap();
+        let host = Grant::Workspace(entry.clone(), Access::Host);
+        let dispatch = Dispatch::default();
+        let (opened, _) = service
+            .run_op(
+                &host,
+                0,
+                Op::OpenTab {
+                    url: Some("http://fixture.test/a".into()),
+                },
+                &dispatch,
+            )
+            .await;
+        let Reply::Tab { tab } = opened.unwrap() else {
+            panic!("expected a tab")
+        };
+        let (pinned, _) = service
+            .run_op(
+                &host,
+                0,
+                Op::NoteCreate {
+                    tab: tab.clone(),
+                    r#ref: "e1".into(),
+                    revision: 1,
+                    text: "Make it taller".into(),
+                    screenshot: false,
+                    group: None,
+                },
+                &dispatch,
+            )
+            .await;
+        let Reply::Note(note) = pinned.unwrap() else {
+            panic!("expected a note")
+        };
+        let mut share = lock(&entry.tabs).share_scope(&tab);
+        {
+            let mut store = lock(&entry.notes);
+            let handover = store.handover(&tab);
+            share.notes_after = store.hand_over(&handover).0;
+        }
+        let agent = Grant::Workspace(
+            entry.clone(),
+            Access::Tab {
+                grant: "fixture".into(),
+                share,
+            },
+        );
+        let ack = Op::NoteAckAt {
+            note: note.note,
+            request_revision: 2,
+        };
+        assert!(agent.tab_scope().unwrap().allows(&ack, None));
+        {
+            let mut store = lock(&entry.notes);
+            let handover = store.handover(&tab);
+            store.hand_over(&handover);
+        }
+        let (result, _) = service.run_op(&agent, 1, ack, &Dispatch::default()).await;
+        assert_eq!(
+            result.unwrap_err().code,
+            clast_browser_protocol::ErrorCode::Forbidden
+        );
     }
 
     /// Its call ran, so the reply stays, without the page's text.

@@ -5419,6 +5419,7 @@ async fn linked_chromium_notes_each_keep_their_own_capture() {
             .answer_note_once(&note.note, revision, "Both changed")
             .await
             .unwrap();
+        assert_eq!(answered.group.as_ref(), Some(&ids[0]));
         assert!(!answered.answer.unwrap().element_missing);
         let pinned = person
             .notes()

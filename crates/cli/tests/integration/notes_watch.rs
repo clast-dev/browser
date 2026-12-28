@@ -161,6 +161,41 @@ async fn watch_prints_the_open_notes_then_each_note_sent() {
 }
 
 #[tokio::test]
+async fn watch_reports_group_changes_as_refreshes() {
+    let (_dir, state) = state_dir();
+    let _daemon = Daemon::start(&state);
+    let grant = owner(&state).await.create_workspace().await.unwrap();
+    let mut person = Client::connect(state.join("browser.sock"), &grant.host_token)
+        .await
+        .unwrap();
+    let tab = person
+        .open_tab(Some("http://fixture.test/a"))
+        .await
+        .unwrap();
+    let ids = [send(&mut person, &tab).await, send(&mut person, &tab).await];
+    let (_child, mut lines) = watch(
+        &state,
+        &[("CLAST_BROWSER_TOKEN", &grant.token)],
+        &["--json"],
+    );
+    for id in &ids {
+        let opened: serde_json::Value =
+            serde_json::from_str(&line(&mut lines, Duration::from_secs(10)).await).unwrap();
+        assert_eq!(opened["event"], "note_changed");
+        assert_eq!(opened["note"], *id);
+    }
+    person.notes().link_notes(&ids).await.unwrap();
+    for id in &ids {
+        let changed: serde_json::Value =
+            serde_json::from_str(&line(&mut lines, Duration::from_secs(1)).await).unwrap();
+        assert_eq!(
+            changed,
+            serde_json::json!({ "event": "note_group_changed", "note": id, "tab": tab.0 })
+        );
+    }
+}
+
+#[tokio::test]
 async fn once_exits_on_the_first_note() {
     let (_dir, state) = state_dir();
     let _daemon = Daemon::start(&state);

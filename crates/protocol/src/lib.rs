@@ -1568,7 +1568,7 @@ pub enum Event {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         disconnected: bool,
     },
-    /// A note left the drafts, changed status or changed group. Creating a draft sends
+    /// A note left the drafts or changed status. Creating a draft sends
     /// nothing, so annotating never wakes an agent before the person sends.
     NoteChanged {
         note: String,
@@ -1578,9 +1578,11 @@ pub enum Event {
         /// The note's tab; absent from services before #823.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tab: Option<String>,
-        /// Membership changed without a new request for the agent.
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        group_changed: bool,
+    },
+    /// The note's readable group changed. Refresh notes without starting a turn.
+    NoteGroupChanged {
+        note: String,
+        tab: String,
     },
     /// An older reader received the text. Refresh edit availability without
     /// notifying agents of another request.
@@ -8676,7 +8678,6 @@ mod tests {
             request_revision: None,
             status: NoteStatus::Acknowledged,
             tab: Some("t1".into()),
-            group_changed: false,
         };
         let line = serde_json::to_string(&changed).unwrap();
         assert_eq!(
@@ -8687,6 +8688,27 @@ mod tests {
         let older: Event =
             serde_json::from_str(r#"{"kind":"note_changed","note":"n1","status":"open"}"#).unwrap();
         assert!(matches!(older, Event::NoteChanged { tab: None, .. }));
+        let group = Event::NoteGroupChanged {
+            note: "n1".into(),
+            tab: "t1".into(),
+        };
+        let line = serde_json::to_string(&group).unwrap();
+        assert_eq!(
+            line,
+            r#"{"kind":"note_group_changed","note":"n1","tab":"t1"}"#
+        );
+        assert_eq!(serde_json::from_str::<Event>(&line).unwrap(), group);
+        #[derive(Deserialize)]
+        #[serde(tag = "kind", rename_all = "snake_case")]
+        enum OlderEvent {
+            NoteChanged,
+            #[serde(other)]
+            Unknown,
+        }
+        assert!(matches!(
+            serde_json::from_str::<OlderEvent>(&line).unwrap(),
+            OlderEvent::Unknown
+        ));
         let claimed = Event::NotesClaimed {
             tab: "t1".into(),
             holder: Some("agent".into()),

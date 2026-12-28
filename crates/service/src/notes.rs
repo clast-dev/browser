@@ -435,6 +435,60 @@ pub(crate) struct Target {
     version: u64,
 }
 
+pub(crate) type GroupIds = std::collections::HashMap<String, String>;
+
+/// The membership a group change had on either side of the mutation, without
+/// note contents. A subscriber can read it after another mutation has run.
+pub(crate) struct GroupChange {
+    members: Vec<GroupMember>,
+}
+
+struct GroupMember {
+    id: String,
+    before: Option<String>,
+    group: Option<String>,
+    draft: bool,
+    sent: Sent,
+}
+
+impl GroupChange {
+    /// Compare the readable members as well as the id the reader sees.
+    pub(crate) fn affects(&self, id: &str, reaches: impl Fn(&str, Sent) -> bool) -> bool {
+        let visible = || {
+            self.members
+                .iter()
+                .filter(|m| !m.draft && reaches(&m.id, m.sent))
+        };
+        let Some(member) = visible().find(|m| m.id == id) else {
+            return false;
+        };
+        let project = |key: Option<&str>, earlier: bool| {
+            let key = key?;
+            let names: Vec<_> = visible()
+                .filter(|m| {
+                    let group = if earlier {
+                        m.before.as_deref()
+                    } else {
+                        m.group.as_deref()
+                    };
+                    group == Some(key)
+                })
+                .map(|m| m.id.as_str())
+                .collect();
+            if names.len() < 2 {
+                return None;
+            }
+            let shown = names
+                .iter()
+                .copied()
+                .find(|name| *name == key)
+                .unwrap_or(names[0]);
+            Some((shown, names))
+        };
+        project(member.before.as_deref(), true) != project(member.group.as_deref(), false)
+    }
+}
+
 impl Notes {
     /// Forgets the notes of an older context.
     fn at(&mut self, epoch: u32) {
@@ -537,6 +591,12 @@ impl Notes {
         epoch: u32,
         ids: &[String],
     ) -> Result<(Vec<Note>, bool), ErrorBody> {
+        if ids.len() > MAX_NOTES {
+            return Err(ErrorBody {
+                code: ErrorCode::NoteLimit,
+                message: "too many note IDs for one link".into(),
+            });
+        }
         let named: std::collections::HashSet<_> = ids.iter().collect();
         if named.len() < 2 {
             return Err(ErrorBody {
@@ -554,7 +614,7 @@ impl Notes {
                 .find(|e| e.note.note == *id)
                 .ok_or_else(|| unknown(id))?;
             if !matches!(e.note.status, NoteStatus::Open | NoteStatus::Acknowledged) {
-                let status = serde_json::to_value(e.note.status).unwrap_or_default();
+                let status = status_name(e.note.status);
                 return Err(ErrorBody {
                     code: ErrorCode::NoteState,
                     message: format!(
@@ -641,6 +701,30 @@ impl Notes {
             })
             .collect();
         Ok((notes, true))
+    }
+
+    pub(crate) fn group_ids(&mut self, epoch: u32) -> GroupIds {
+        self.at(epoch);
+        self.items
+            .iter()
+            .filter_map(|e| Some((e.note.note.clone(), e.note.group.clone()?)))
+            .collect()
+    }
+
+    pub(crate) fn group_change(&self, mut before: GroupIds, affected: &[Note]) -> GroupChange {
+        let members = self
+            .items
+            .iter()
+            .filter(|e| affected.iter().any(|n| n.note == e.note.note))
+            .map(|e| GroupMember {
+                id: e.note.note.clone(),
+                before: before.remove(&e.note.note),
+                group: e.note.group.clone(),
+                draft: e.note.status == NoteStatus::Draft,
+                sent: e.sent,
+            })
+            .collect();
+        GroupChange { members }
     }
 
     /// Has [`Self::hide`] show the second text of a pair for the first in the
@@ -1322,6 +1406,17 @@ fn check(note: &Note, from: &[NoteStatus], to: NoteStatus) -> Result<(), ErrorBo
     })
 }
 
+fn status_name(status: NoteStatus) -> &'static str {
+    match status {
+        NoteStatus::Draft => "draft",
+        NoteStatus::Open => "open",
+        NoteStatus::Acknowledged => "acknowledged",
+        NoteStatus::Answered => "answered",
+        NoteStatus::Resolved => "resolved",
+        NoteStatus::Unknown => "unknown",
+    }
+}
+
 fn limit() -> ErrorBody {
     ErrorBody {
         code: ErrorCode::NoteLimit,
@@ -1884,6 +1979,20 @@ mod tests {
             linked
                 .iter()
                 .all(|note| note.group.as_ref() == Some(&first))
+        );
+    }
+
+    #[test]
+    fn a_link_caps_the_number_of_ids_before_deduplicating() {
+        let mut notes = Notes::default();
+        let first = draft(&mut notes, 0).note;
+        let second = draft(&mut notes, 0).note;
+        notes.send(0, None, true);
+        let mut too_many = vec![first; MAX_NOTES];
+        too_many.push(second);
+        assert_eq!(
+            notes.link(0, &too_many).unwrap_err().code,
+            ErrorCode::NoteLimit
         );
     }
 

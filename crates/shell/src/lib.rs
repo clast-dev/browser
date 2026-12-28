@@ -379,6 +379,7 @@ impl Session {
             }
             // Who has a tab, or its notes, decides which notes nobody has.
             Event::NoteChanged { .. }
+            | Event::NoteGroupChanged { .. }
             | Event::NoteLocked { .. }
             | Event::NotesClaimed { .. }
             | Event::SharesChanged => self.refresh_notes().await,

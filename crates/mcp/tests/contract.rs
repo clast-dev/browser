@@ -4716,10 +4716,11 @@ async fn linked_notes_on_one_element_share_an_answer_without_waking_the_agent_ag
         .unwrap();
     for note in [first, second] {
         let changed = agent.recv("linked note change").await;
-        assert_eq!(changed["method"], "notifications/clast/note_changed");
-        assert_eq!(changed["params"]["note"], note.note);
-        assert_eq!(changed["params"]["request_revision"], 2);
-        assert_eq!(changed["params"]["group_changed"], true);
+        assert_eq!(changed["method"], "notifications/clast/note_group_changed");
+        assert_eq!(
+            changed["params"],
+            json!({ "note": note.note, "tab": tab.0 })
+        );
     }
     let more = tokio::time::timeout(Duration::from_millis(250), agent.lines.next_line()).await;
     assert!(

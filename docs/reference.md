@@ -3399,8 +3399,8 @@ words in the editor.
 The host and app use SDK `link_notes(notes)` and `unlink_note(note)`. The owner
 passes `session` with `link_notes_in(session, notes)` or
 `unlink_note_in(session, note)`. Older services return their typed
-unknown-operation error. Watchers get `note_changed` with `group_changed: true`
-for affected members. A group change starts no agent turn.
+unknown-operation error. Watchers get `note_group_changed` with the note id
+and tab when the group they can read changes. A group change starts no agent turn.
 
 The Notes panel shows one card per group. Its header counts the elements and
 shows how many are answered (●), open (○), resolved (✓), or open with their
@@ -3470,6 +3470,8 @@ The MCP server's `claim` and `release` use one such connection, named by the
 client and process (`claude-code (pid 4242)`), so a cancelled tool call never
 ends a claim. Each `note_changed` becomes a `notifications/clast/note_changed`
 notification with the note id, tab, status and request revision when available.
+Each `note_group_changed` becomes a `notifications/clast/note_group_changed`
+notification with the note id and tab. Read `notes` again after it.
 When the agent may have missed
 some, it sends `notifications/clast/notes_missed` with the tabs and
 `claims_lost`: after a lag (it claims its tabs again first, to tell which it
@@ -3481,7 +3483,9 @@ The server also declares the Claude Code channel capability
 (`experimental["claude/channel"]`). When the person sends, edits, reopens or
 replies to a note, the server sends `notifications/claude/channel` so Claude
 Code starts a turn without chat input. It also sends that event after
-`notes_missed`. The agent's own
+`notes_missed` if a request or claim may have been lost. When only group
+changes were dropped from the notification queue, it asks for a refresh.
+The agent's own
 acknowledgements and answers send none. The event includes ids, status and
 the request revision when available. Read the text with `notes`. Other clients ignore it.
 Custom channels are a development feature in Claude Code, enabled per
@@ -3509,6 +3513,8 @@ open. Sending, editing, reopening or replying gives the note a new request
 revision.
 The line is `note<TAB>ID<TAB>TAB<TAB>open<TAB>REVISION`. With `--json` it is
 `{"event":"note_changed","note":"n1","tab":"t1","status":"open","request_revision":2}`.
+For a group change it writes `note_group_changed<TAB>ID<TAB>TAB<TAB>read notes`
+or `{"event":"note_group_changed","note":"n1","tab":"t1"}` with `--json`.
 Older services omit the revision in both formats. It
 keeps running and reconnects by itself after a restart of the service or the
 shell. On connection the list shows the latest open revision of each note.

@@ -569,6 +569,7 @@ async fn linked_firefox_notes_on_explicit_refs_keep_separate_captures() {
             .answer_note_once(&note.note, request, "Changed both")
             .await
             .unwrap();
+        assert_eq!(answer.group.as_ref(), Some(&ids[0]));
         assert_eq!(answer.status, NoteStatus::Answered);
         assert!(!answer.answer.unwrap().element_missing);
         let shot = agent
