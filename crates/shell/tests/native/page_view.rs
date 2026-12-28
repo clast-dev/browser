@@ -1996,6 +1996,37 @@ fn has_label(node: &NSObject, wanted: &str) -> bool {
     }
 }
 
+async fn create_note_group(
+    agent: &mut Client,
+    url: &str,
+    targets: &[&str],
+    words: &str,
+    screenshot: bool,
+) -> (Tab, Vec<String>) {
+    let tab = agent.open_tab(Some(url)).await.unwrap();
+    agent.select_tab(&tab).await.unwrap();
+    let snap = agent.snapshot(&tab).await.unwrap();
+    let mut ids = Vec::<String>::new();
+    for target in targets {
+        let r = snapshot_ref(&snap, &format!("button \"{target}\""));
+        let note = if let Some(first) = ids.first() {
+            agent
+                .notes()
+                .create_grouped_note(first, &tab, r, snap.revision, words, screenshot)
+                .await
+        } else {
+            agent
+                .notes()
+                .create_note(&tab, r, snap.revision, words, screenshot)
+                .await
+        }
+        .unwrap();
+        ids.push(note.note);
+    }
+    agent.notes().send_tab_notes(&tab).await.unwrap();
+    (tab, ids)
+}
+
 async fn a_group_card_pages_through_separate_notes(
     cx: &mut AsyncApp,
     window: ShellWindow,
@@ -2010,6 +2041,7 @@ async fn a_group_card_pages_through_separate_notes(
     let native = chrome.window().unwrap();
     let content = native.contentView().unwrap();
     let size = content.bounds().size;
+    let page_width = mounted(cx, window).unwrap().frame().size.width;
     native.setContentSize(NSSize::new(size.width, size.height.max(740.)));
     let (token, previous) = cx.read_entity(shell, |shell, _| {
         (
@@ -2018,43 +2050,25 @@ async fn a_group_card_pages_through_separate_notes(
         )
     });
     let url = fixtures.url("note-group");
-    let (mut agent, tab, first, second) = runtime
+    let group_url = url.clone();
+    let (mut agent, tab, members) = runtime
         .spawn(async move {
             let mut agent = Client::connect(socket, &token).await.unwrap();
-            let tab = agent.open_tab(Some(&url)).await.unwrap();
-            agent.select_tab(&tab).await.unwrap();
-            let snap = agent.snapshot(&tab).await.unwrap();
-            let words = "Match the button heights";
-            let first = agent
-                .notes()
-                .create_note(
-                    &tab,
-                    snapshot_ref(&snap, "button \"Save\""),
-                    snap.revision,
-                    words,
-                    true,
-                )
-                .await
-                .unwrap();
-            let second = agent
-                .notes()
-                .create_grouped_note(
-                    &first.note,
-                    &tab,
-                    snapshot_ref(&snap, "button \"Archive\""),
-                    snap.revision,
-                    words,
-                    true,
-                )
-                .await
-                .unwrap();
-            agent.notes().send_tab_notes(&tab).await.unwrap();
-            (agent, tab, first.note, second.note)
+            let (tab, members) = create_note_group(
+                &mut agent,
+                &group_url,
+                &["Save", "Archive"],
+                "Match the button heights",
+                true,
+            )
+            .await;
+            (agent, tab, members)
         })
         .await
         .unwrap();
+    let [first, second]: [String; 2] = members.try_into().unwrap();
     wait_for(cx, "both targets are open", |_| {
-        (has_label(&content, "2 open") && has_label(&content, &format!("{second}, open")))
+        (has_label(&content, "○ 2 open") && has_label(&content, &format!("{second}, open")))
             .then_some(())
     })
     .await;
@@ -2108,12 +2122,24 @@ async fn a_group_card_pages_through_separate_notes(
                 let notes = shell.frame().notes();
                 notes.pinned_capture(&second).is_some() && notes.capture(&second).is_some()
             });
-            (pair && has_label(&content, "1 answered · 1 open")).then_some(())
+            (pair && has_label(&content, "● 1 answered · ○ 1 open")).then_some(())
+        },
+    )
+    .await;
+    recording_clip::click_button_id(cx, window, &chrome, &format!("note-member-{first}")).await;
+    wait_for(
+        cx,
+        "the first member is shown with the second answered",
+        |cx| {
+            (opened(cx, &first).is_some() && has_label(&content, &format!("{second}, answered")))
+                .then_some(())
         },
     )
     .await;
     capture_note_state(cx, &native, "note-group-card").await;
 
+    recording_clip::click_button_id(cx, window, &chrome, &format!("note-member-{second}")).await;
+    wait_for(cx, "the answered member is shown", |cx| opened(cx, &second)).await;
     recording_clip::click_button(cx, window, &chrome, "Resolve").await;
     wait_for(cx, "only the shown member is resolved", |cx| {
         let expected = cx.read_entity(shell, |shell, _| {
@@ -2128,9 +2154,13 @@ async fn a_group_card_pages_through_separate_notes(
             status(&first) == Some(NoteStatus::Open)
                 && status(&second) == Some(NoteStatus::Resolved)
         });
-        (expected && has_label(&content, "1 open · 1 resolved")).then_some(())
+        (expected
+            && has_label(&content, "○ 1 open · ✓ 1 resolved")
+            && has_label(&content, &format!("{second}, resolved")))
+        .then_some(())
     })
     .await;
+    capture_note_state(cx, &native, "note-group-card-resolved").await;
     let shared = tab.clone();
     let (mut agent, separate) = runtime
         .spawn(async move {
@@ -2152,7 +2182,9 @@ async fn a_group_card_pages_through_separate_notes(
         .await
         .unwrap();
     wait_for(cx, "the chooser offers the independent note", |_| {
-        recording_clip::button_frame(&content, &NSString::from_str(&separate)).map(drop)
+        has_label(&content, "Also on this element:")
+            .then(|| recording_clip::button_frame(&content, &NSString::from_str(&separate)))
+            .flatten()
     })
     .await;
     capture_note_state(cx, &native, "note-shared-element").await;
@@ -2161,20 +2193,81 @@ async fn a_group_card_pages_through_separate_notes(
         opened(cx, &separate)
     })
     .await;
+
+    native.setContentSize(NSSize::new(size.width.min(660.), size.height.max(740.)));
+    let (mut agent, many_tab, many) = runtime
+        .spawn(async move {
+            let (tab, members) = create_note_group(
+                &mut agent,
+                &url,
+                &[
+                    "Save",
+                    "Delete",
+                    "Fix heights",
+                    "Collapse it",
+                    "Expand it",
+                    "Archive",
+                ],
+                "Review all six controls",
+                false,
+            )
+            .await;
+            (agent, tab, members)
+        })
+        .await
+        .unwrap();
+    let last = &many[5];
+    let page = wait_for(
+        cx,
+        "the six-member group's markers and wrapped buttons",
+        |cx| {
+            let first = recording_clip::button_frame(
+                &content,
+                &NSString::from_str(&format!("{}, open", many[0])),
+            )?;
+            let last = recording_clip::button_frame(
+                &content,
+                &NSString::from_str(&format!("{last}, open")),
+            )?;
+            let page = mounted(cx, window).filter(|page| has_marker_overlay(page))?;
+            ((first.origin.y - last.origin.y).abs() > 5.).then_some(page)
+        },
+    )
+    .await;
+    assert_eq!(
+        javascript(
+            &page,
+            "document.getElementById('archive').remove(); 'removed'"
+        )
+        .await,
+        "removed"
+    );
+    wait_for(cx, "the removed member is counted as missing", |_| {
+        (has_label(&content, "○ 5 open · ! 1 missing")
+            && has_label(&content, &format!("{last}, element missing")))
+        .then_some(())
+    })
+    .await;
+    capture_note_state(cx, &native, "note-group-many").await;
     let return_to = previous.clone();
     runtime
         .spawn(async move {
             agent.select_tab(&return_to).await.unwrap();
+            agent.close_tab(&many_tab).await.unwrap();
             agent.close_tab(&tab).await.unwrap();
         })
         .await
         .unwrap();
     native.setContentSize(size);
-    wait_for(cx, "return to the previous tab", |cx| {
+    wait_for(cx, "restore the previous tab and window size", |cx| {
         let active = cx.read_entity(shell, |shell, _| {
             shell.frame().active().map(|tab| tab.tab.clone())
         });
-        (active == Some(previous.clone()) && mounted(cx, window).is_some()).then_some(())
+        let width = mounted(cx, window)?.frame().size.width;
+        (active.as_ref() == Some(&previous)
+            && content.bounds().size == size
+            && (width - page_width).abs() < 1.)
+            .then_some(())
     })
     .await;
     println!("ok a_group_card_pages_through_separate_notes");

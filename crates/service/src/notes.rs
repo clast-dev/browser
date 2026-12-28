@@ -980,7 +980,7 @@ impl Notes {
         })
     }
 
-    /// Note `id`, if it has this answer and an element capture for the request.
+    /// Note `id`, if it has this answer and the element was found.
     pub(crate) fn answered(
         &mut self,
         epoch: u32,
@@ -994,7 +994,7 @@ impl Notes {
             .note
             .answer
             .as_ref()
-            .is_some_and(|a| a.text == text && a.screenshot && !a.element_missing);
+            .is_some_and(|a| a.text == text && !a.element_missing);
         (e.note.status == NoteStatus::Answered && same).then(|| e.note.clone())
     }
 
@@ -1935,7 +1935,8 @@ mod tests {
         assert!(!saved.screenshot);
         assert_eq!(notes.bytes(), MAX_IMAGE_BYTES);
         assert!(notes.image(0, &id, NoteImage::Answer).is_err());
-        assert!(notes.answered(0, &id, Some(3), &saved.text).is_none());
+        let kept = notes.answered(0, &id, Some(3), &saved.text).unwrap();
+        assert_eq!(kept.answer.as_ref(), Some(&saved));
         let next = notes.reply(0, &id, 3, "more".into(), None, PERSON).unwrap();
         assert!(next.history[0].screenshot);
         assert_eq!(

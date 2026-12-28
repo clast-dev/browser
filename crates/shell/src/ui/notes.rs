@@ -444,17 +444,7 @@ impl NotesView {
 
     pub(crate) fn finish_edit(&mut self, error: Option<String>, cx: &mut Context<Self>) {
         if let Some(error) = error {
-            let saved = self.edited_note().and_then(|note| {
-                let edit = self.edit.as_ref()?;
-                (edit.kind == EditorKind::Edit
-                    && note.text == edit.input.editor.read(cx).value().trim())
-                .then(|| editable_revision(note))
-                .flatten()
-            });
             if let Some(edit) = &mut self.edit {
-                if let Some(revision) = saved {
-                    edit.revision = revision;
-                }
                 edit.pending = false;
                 edit.error = Some(error);
                 edit.input
@@ -472,14 +462,25 @@ impl NotesView {
         let previous = &self.frame;
         // A replaced browser context retires its notes. An invisible editor
         // must not prevent starting a new edit in the replacement context.
-        if self.edit.as_ref().is_some_and(|edit| {
-            !next
+        if let Some(edit) = &mut self.edit {
+            if let Some(note) = next
                 .notes()
                 .items()
                 .iter()
-                .any(|note| note.note == edit.note)
-        }) {
-            self.edit = None;
+                .find(|note| note.note == edit.note)
+            {
+                // A group save can update this note even when another is refused.
+                // Its frame can arrive before or after the error.
+                if edit.kind == EditorKind::Edit
+                    && (edit.pending || edit.error.is_some())
+                    && let Some(revision) = editable_revision(note)
+                    && note.text == edit.input.editor.read(cx).value().trim()
+                {
+                    edit.revision = revision;
+                }
+            } else {
+                self.edit = None;
+            }
         }
         self.images.retain(|id, image| {
             next.notes()
@@ -1471,20 +1472,33 @@ impl NotesView {
 
     fn group_pager(&self, shown: &Note, members: &[&Note], cx: &mut Context<Self>) -> Div {
         let count = members.len();
-        let coverage = group_coverage(members);
+        let frame = &self.frame;
+        let coverage = group_coverage(frame, members);
+        let theme = cx.theme().clone();
         div()
             .flex()
             .flex_col()
             .gap_1()
+            .pb_2()
+            .border_b_1()
+            .border_color(theme.border)
             .text_xs()
-            .child(div().font_semibold().child(format!("{count} elements")))
             .child(
                 div()
-                    .id("note-coverage")
-                    .accessibility_id("note-coverage")
-                    .role(gpui::Role::Label)
-                    .aria_label(coverage.clone())
-                    .child(coverage),
+                    .flex()
+                    .flex_wrap()
+                    .gap_x_2()
+                    .gap_y_1()
+                    .child(div().font_semibold().child(format!("{count} elements")))
+                    .child(
+                        wrapping_label()
+                            .id("note-coverage")
+                            .accessibility_id("note-coverage")
+                            .role(gpui::Role::Label)
+                            .text_color(theme.muted_foreground)
+                            .aria_label(coverage.clone())
+                            .child(coverage),
+                    ),
             )
             .child(
                 div()
@@ -1492,22 +1506,25 @@ impl NotesView {
                     .flex_wrap()
                     .gap_1()
                     .children(members.iter().map(|member| {
-                        let (mark, state) = if self.frame.notes().missing(member)
-                            && !self.frame.note_elsewhere(member)
-                        {
-                            ("!", "element missing")
+                        let (mark, state) = MemberState::of(frame, member).label();
+                        let picture = if answered_without_picture(member) {
+                            ", without a picture"
                         } else {
-                            match member.status {
-                                NoteStatus::Answered => ("✓", "answered"),
-                                NoteStatus::Resolved => ("✓✓", "resolved"),
-                                _ => ("○", "open"),
-                            }
+                            ""
                         };
                         let id = SharedString::from(format!("note-member-{}", member.note));
                         let selected = member.note == shown.note;
                         self.open_button(member, id, format!("{} {mark}", member.note), cx)
-                            .accessibility_label(format!("{}, {state}", member.note))
+                            .outline()
+                            .accessibility_label(format!("{}, {state}{picture}", member.note))
                             .selected(selected)
+                            .map(|button| {
+                                if selected {
+                                    button.border_1().border_color(theme::INFO).font_semibold()
+                                } else {
+                                    button.text_color(theme.muted_foreground)
+                                }
+                            })
                     })),
             )
     }
@@ -1525,7 +1542,6 @@ impl NotesView {
             .accessibility_id(button)
             .label(label)
             .small()
-            .outline()
             .disabled(self.edit.is_some() || !self.facts.can_act)
             .on_click(cx.listener(move |view, _, _, cx| {
                 cx.stop_propagation();
@@ -1635,28 +1651,13 @@ impl NotesView {
                                     .text_color(theme.foreground)
                                     .child(id.clone()),
                             )
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .max_w_full()
-                                    .whitespace_normal()
-                                    .child(status),
-                            )
+                            .child(wrapping_label().child(status))
                             .when_some(note.round.filter(|round| *round > 1), |row, round| {
-                                row.child(
-                                    div()
-                                        .min_w_0()
-                                        .max_w_full()
-                                        .whitespace_normal()
-                                        .child(format!("Round {round}")),
-                                )
+                                row.child(wrapping_label().child(format!("Round {round}")))
                             })
                             .when(missing && !closed, |row| {
                                 row.child(
-                                    div()
-                                        .min_w_0()
-                                        .max_w_full()
-                                        .whitespace_normal()
+                                    wrapping_label()
                                         .text_color(theme.danger)
                                         .child("Element missing"),
                                 )
@@ -1703,7 +1704,14 @@ impl NotesView {
                         .items_center()
                         .gap_1()
                         .text_xs()
-                        .child("Also here:")
+                        .child(
+                            div()
+                                .id("note-shared-label")
+                                .role(gpui::Role::Label)
+                                .aria_label("Also on this element:")
+                                .text_color(theme.muted_foreground)
+                                .child("Also on this element:"),
+                        )
                         .children(also.iter().filter_map(|id| {
                             let member = self
                                 .frame
@@ -1713,7 +1721,10 @@ impl NotesView {
                                 .find(|note| note.note == *id)?;
                             let button =
                                 SharedString::from(format!("note-also-{}-{id}", note.note));
-                            Some(self.open_button(member, button, (*id).to_owned(), cx))
+                            Some(
+                                self.open_button(member, button, (*id).to_owned(), cx)
+                                    .ghost(),
+                            )
                         })),
                 )
             })
@@ -2038,23 +2049,65 @@ fn show_returned_slot(carried_round: Option<u64>, available: bool, cached: bool)
     carried_round.is_none() || !available || cached
 }
 
-fn group_coverage(members: &[&Note]) -> String {
-    let resolved = members
-        .iter()
-        .filter(|note| note.status == NoteStatus::Resolved)
-        .count();
-    let answered = members
-        .iter()
-        .filter(|note| note.status == NoteStatus::Answered)
-        .count();
+fn wrapping_label() -> Div {
+    div().min_w_0().max_w_full().whitespace_normal()
+}
+
+enum MemberState {
+    Answered,
+    Open,
+    Resolved,
+    Missing,
+}
+
+impl MemberState {
+    fn of(frame: &Frame, note: &Note) -> Self {
+        if frame.notes().missing(note) && !frame.note_elsewhere(note) {
+            return Self::Missing;
+        }
+        match note.status {
+            NoteStatus::Answered => Self::Answered,
+            NoteStatus::Resolved => Self::Resolved,
+            _ => Self::Open,
+        }
+    }
+
+    fn label(&self) -> (&'static str, &'static str) {
+        match self {
+            Self::Answered => ("●", "answered"),
+            Self::Open => ("○", "open"),
+            Self::Resolved => ("✓", "resolved"),
+            Self::Missing => ("!", "element missing"),
+        }
+    }
+}
+
+fn answered_without_picture(note: &Note) -> bool {
+    note.status == NoteStatus::Answered && note.answer.as_ref().is_some_and(|a| !a.screenshot)
+}
+
+fn group_coverage(frame: &Frame, members: &[&Note]) -> String {
+    use MemberState::*;
+    let (mut answered, mut open, mut resolved, mut missing, mut without_picture) = (0, 0, 0, 0, 0);
+    for note in members {
+        match MemberState::of(frame, note) {
+            Answered => answered += 1,
+            Open => open += 1,
+            Resolved => resolved += 1,
+            Missing => missing += 1,
+        }
+        without_picture += usize::from(answered_without_picture(note));
+    }
     [
-        (answered, "answered"),
-        (members.len() - answered - resolved, "open"),
-        (resolved, "resolved"),
+        (answered, "● ", "answered"),
+        (open, "○ ", "open"),
+        (resolved, "✓ ", "resolved"),
+        (missing, "! ", "missing"),
+        (without_picture, "", "without a picture"),
     ]
     .into_iter()
-    .filter(|(count, _)| *count != 0)
-    .map(|(count, state)| format!("{count} {state}"))
+    .filter(|(count, ..)| *count != 0)
+    .map(|(count, mark, state)| format!("{mark}{count} {state}"))
     .collect::<Vec<_>>()
     .join(" · ")
 }
@@ -2298,16 +2351,36 @@ mod tests {
     }
 
     #[test]
-    fn group_coverage_counts_answered_open_and_resolved_separately() {
-        let frame = grouped(&[
+    fn group_coverage_counts_missing_separately_and_reports_answers_without_pictures() {
+        let mut frame = grouped(&[
             NoteStatus::Open,
             NoteStatus::Acknowledged,
             NoteStatus::Answered,
             NoteStatus::Resolved,
+            NoteStatus::Answered,
         ]);
+        let mut notes = frame.notes().items().to_vec();
+        let answer = NoteAnswer {
+            round: Some(1),
+            screenshot: false,
+            text: "Done".into(),
+            url: "about:blank".into(),
+            revision: 1,
+            element_missing: false,
+        };
+        notes[2].answer = Some(answer.clone());
+        notes[4].answer = Some(NoteAnswer {
+            screenshot: true,
+            element_missing: true,
+            ..answer
+        });
+        frame.notes = NotesFrame::for_panel_test(notes, None);
         let members: Vec<_> = frame.notes().items().iter().collect();
-        assert_eq!(group_coverage(&members), "1 answered · 2 open · 1 resolved");
-        assert_eq!(group_coverage(&members[..2]), "2 open");
+        assert_eq!(
+            group_coverage(&frame, &members),
+            "● 1 answered · ○ 2 open · ✓ 1 resolved · ! 1 missing · 1 without a picture"
+        );
+        assert_eq!(group_coverage(&frame, &members[..2]), "○ 2 open");
     }
 
     #[gpui::test]
@@ -2366,43 +2439,59 @@ mod tests {
 
     #[gpui::test]
     fn a_refused_group_member_leaves_the_words_in_the_editor(cx: &mut TestAppContext) {
-        let mut frame = grouped(&[NoteStatus::Open, NoteStatus::Open]);
-        let (view, events, mut window) = panel(cx, &frame, true);
-        submit_edit(&mut window);
-        assert!(matches!(
-            events.borrow().last(),
-            Some(NotesEvent::Act(NotesAction::EditGroup { .. }))
-        ));
-        click(&mut window, "note-member-n2");
-        assert!(matches!(
-            events.borrow().last(),
-            Some(NotesEvent::Act(NotesAction::EditGroup { .. }))
-        ));
-        let mut notes = frame.notes().items().to_vec();
-        notes[0].text = "Changed text".into();
-        notes[0].request_revision = Some(2);
-        notes[1].status = NoteStatus::Acknowledged;
-        frame.notes = NotesFrame::for_panel_test(notes, None);
-        frame.notes.open(Some("n2".into()));
-        cx.update(|cx| {
-            view.update(cx, |view, cx| {
-                show(view, &frame, cx);
+        for error_first in [true, false] {
+            let mut frame = grouped(&[NoteStatus::Open; 3]);
+            let (view, events, mut window) = panel(cx, &frame, true);
+            submit_edit(&mut window);
+            assert!(matches!(
+                events.borrow().last(),
+                Some(NotesEvent::Act(NotesAction::EditGroup { members, .. })) if members.len() == 3
+            ));
+            let events_before = events.borrow().len();
+            click(&mut window, "note-member-n2");
+            assert_eq!(events.borrow().len(), events_before);
+            let mut notes = frame.notes().items().to_vec();
+            for index in [0, 2] {
+                notes[index].text = "Changed text".into();
+                notes[index].request_revision = Some(4);
+            }
+            notes[1].status = NoteStatus::Acknowledged;
+            frame.notes = NotesFrame::for_panel_test(notes, None);
+            frame.notes.open(Some("n2".into()));
+            let finish = |view: &mut NotesView, cx: &mut Context<NotesView>| {
                 view.finish_edit(
                     Some("Could not save these notes:\nn2: request picked up".into()),
                     cx,
                 );
-            })
-        });
-        window.run_until_parked();
-        cx.read(|cx| {
-            let view = view.read(cx);
-            assert_eq!(view.edit.as_ref().unwrap().note, "n1");
-            assert!(!view.edit.as_ref().unwrap().pending);
-            assert_eq!(view.unsent(cx).unwrap(), "Changed text");
-        });
-        assert!(window.debug_bounds("note-edit-error").is_some());
-        assert!(window.debug_bounds("note-card-n2").is_none());
-        assert!(window.debug_bounds("note-save-one").is_none());
+            };
+            cx.update(|cx| {
+                view.update(cx, |view, cx| {
+                    if error_first {
+                        finish(view, cx);
+                    }
+                    show(view, &frame, cx);
+                    if !error_first {
+                        finish(view, cx);
+                    }
+                })
+            });
+            window.run_until_parked();
+            assert!(
+                window.debug_bounds("note-follow-up").is_none(),
+                "Save as draft"
+            );
+            assert!(window.debug_bounds("note-save").is_some());
+            assert!(window.debug_bounds("note-edit-error").is_some());
+            assert!(window.debug_bounds("note-card-n2").is_none());
+            cx.read(|cx| {
+                let view = view.read(cx);
+                let edit = view.edit.as_ref().unwrap();
+                assert_eq!(edit.note, "n1");
+                assert_eq!(edit.revision, 4);
+                assert!(!edit.pending);
+                assert_eq!(view.unsent(cx).unwrap(), "Changed text");
+            });
+        }
     }
 
     #[gpui::test]

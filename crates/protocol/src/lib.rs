@@ -2813,8 +2813,8 @@ pub enum Op {
         note: String,
         request_revision: u64,
         text: String,
-        /// Reuse an answer to this request when it has a capture of the
-        /// element. Retry a missing capture or a viewport fallback.
+        /// Reuse the same answer when its element was found, even if its
+        /// picture exceeded the storage limit. Retry a viewport fallback.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         keep: bool,
     },

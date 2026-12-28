@@ -17,9 +17,9 @@ use clast_browser_sdk::host::{
 use clast_browser_sdk::{
     AnchorLookup, Area, BrowserMode, Client, CloseReason, Compared, Condition, DialogKind,
     DriveInput, Endpoint, Error, ErrorBody, ErrorCode, Event, JoinRole, LoadState, MarkerOutline,
-    NetworkFilter, NoteClaims, NoteImage, NoteStatus, Notice, OverlayItem, ProfileHost,
-    ScriptsQuery, SecretValue, SnapshotScope, Step, Subscription, Tab, Target, Watch, WholeReason,
-    WorkspaceEngine, WorkspaceOptions,
+    NetworkFilter, NoteClaims, NoteImage, NoteMarkers, NoteStatus, Notice, OverlayItem,
+    ProfileHost, ScriptsQuery, SecretValue, SnapshotScope, Step, Subscription, Tab, Target, Watch,
+    WholeReason, WorkspaceEngine, WorkspaceOptions,
 };
 use clast_browser_service::Service;
 use tokio::task::JoinHandle;
@@ -1652,7 +1652,7 @@ async fn note_markers_replace_and_distinguish_hidden_and_missing_in_a_hosted_tab
         .unwrap();
     assert_eq!(reply.drawn, std::slice::from_ref(&note));
     assert!(reply.hidden.is_empty());
-    assert_eq!(reply.missing, [other]);
+    assert_eq!(reply.missing, [other, "absent".into()]);
     let call = host.log.lock().unwrap().last().unwrap().clone();
     assert_eq!(call.revision, Some(host.revision(&tab.0).await));
     let HostOp::SetMarkers { markers } = call.call else {
@@ -1742,18 +1742,26 @@ async fn note_markers_merge_shared_elements_without_naming_a_private_draft() {
     assert!(placed.drawn.is_empty());
     assert_eq!(placed.hidden, [first.clone(), second.clone()]);
     assert_eq!(placed.together, [vec![second.clone(), first.clone()]]);
-    assert!(placed.missing.is_empty() && placed.elsewhere.is_empty());
+    assert_eq!(placed.missing, [private]);
+    assert!(placed.elsewhere.is_empty());
     let HostOp::SetMarkers { markers } = host.calls().pop().unwrap() else {
         panic!("expected marker replacement");
     };
     assert_eq!(markers.len(), 1);
     assert_eq!(markers[0].note, format!("{second} +1"));
+    let absent = "absent".to_owned();
     let placed_without_draft = agent
         .notes()
-        .set_note_markers_outlined(&tab, &[first, second, "absent".into()], Some(outline))
+        .set_note_markers_outlined(&tab, &[first, second, absent.clone()], Some(outline))
         .await
         .unwrap();
-    assert_eq!(placed_without_draft, placed);
+    assert_eq!(
+        placed_without_draft,
+        NoteMarkers {
+            missing: vec![absent],
+            ..placed
+        }
+    );
     host.quit().await;
 }
 

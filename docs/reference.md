@@ -3376,9 +3376,14 @@ words in the editor.
    it on, answers it and gets a reply at its own `request_revision`, and the
    person resolves it alone. Editing one gives only that one other words.
    `answer_note_once` answers like `answer_note_at`. A note that already has
-   the same answer to that request keeps it with its element capture. Repeating
-   the call tries again for a failed capture, a picture that exceeded the
-   storage limit, or a viewport fallback. An older service captures again.
+   the same answer to that request keeps it if the element was found, even
+   if the picture exceeded the storage limit. Repeating the call tries again
+   for a failed capture or a viewport fallback. An older service captures again.
+
+The Notes panel shows one card per group. Its header counts the elements and
+shows how many are answered (●), open (○), resolved (✓), or missing (!).
+It also counts answers without a picture. Each member's button opens its own
+evidence and actions. The shown member has a blue border and semibold text.
 
 MCP `notes` shows the current request and earlier rounds in chronological
 order. Use the current `request_revision` to acknowledge or answer. All
@@ -3411,9 +3416,9 @@ in a native view and clears them on navigation. See
 
 Notes on the same live element share a badge such as `n1 +1`. The open note
 comes first, and every member is listed in `drawn` or `hidden` and in a set
-in `together`. An agent's reply omits IDs it cannot see, including the person's
-private drafts. In the Notes panel, choose a note under **Also here** to open
-it on the shared element. The badge itself leaves clicks to the page.
+in `together`. A requested ID the agent cannot see, including a person's
+private draft, is reported as `missing`. In the Notes panel, choose a note
+under **Also on this element:** to open it. The badge leaves clicks to the page.
 
 Chromium draws the badges in the page, on a [feature overlay](#feature-overlays)
 layer of their own. A watch and Chromium recordings show them. Screenshots,

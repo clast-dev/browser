@@ -1062,7 +1062,7 @@ impl NotesFrame {
                         .map_or_else(|| shown_groups.insert(group), |id| id == note.note);
                     if shown { 1 } else { 2 }
                 } else {
-                    2
+                    1
                 };
                 (priority, note)
             })
@@ -2452,10 +2452,11 @@ mod tests {
     #[test]
     fn the_shown_members_before_and_after_are_requested_first() {
         let mut frame = NotesFrame::default();
-        for id in ["n1", "n2", "n3"] {
+        for id in ["n1", "n2", "n3", "n4"] {
             frame.notes.push(serde_json::from_value(serde_json::json!({
                 "note": id, "tab": "t1", "round": 1, "url": "https://example.test/",
-                "revision": 1, "ref": "e1", "group": "n1", "screenshot": true,
+                "revision": 1, "ref": "e1", "group": (id != "n4").then_some("n1"),
+                "screenshot": true,
                 "element": {"origin": "https://example.test", "nonce": "fixture", "text": "button"},
                 "text": "Check the size", "status": "answered",
                 "answer": {
@@ -2475,7 +2476,7 @@ mod tests {
                 })
                 .collect::<Vec<_>>()
         };
-        let pairs = |ids: [&str; 3]| {
+        let pairs = |ids: [&str; 4]| {
             ids.into_iter()
                 .flat_map(|id| {
                     [
@@ -2485,12 +2486,12 @@ mod tests {
                 })
                 .collect::<Vec<_>>()
         };
-        assert_eq!(order(&frame), pairs(["n1", "n2", "n3"]));
-        assert_eq!(frame.current_captures().1, 2);
+        assert_eq!(order(&frame), pairs(["n1", "n4", "n2", "n3"]));
+        assert_eq!(frame.current_captures().1, 4);
         frame.open(Some("n3".into()));
-        assert_eq!(order(&frame), pairs(["n3", "n1", "n2"]));
+        assert_eq!(order(&frame), pairs(["n3", "n4", "n1", "n2"]));
         frame.open(None);
-        assert_eq!(order(&frame), pairs(["n3", "n1", "n2"]));
+        assert_eq!(order(&frame), pairs(["n3", "n4", "n1", "n2"]));
     }
 
     #[test]

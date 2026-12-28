@@ -10961,10 +10961,6 @@ async fn set_note_markers<C: Context>(
     ids.retain(|id| seen.insert(id.clone()));
     let kept: Vec<_> = {
         let mut notes = lock(notes);
-        // Unknown IDs and private drafts look the same to an agent.
-        if !person {
-            ids.retain(|id| notes.check_sent(epoch, id).is_ok());
-        }
         ids.iter()
             .filter_map(|id| Some((id.clone(), notes.marker(epoch, id, &tab.0, person)?)))
             .collect()
