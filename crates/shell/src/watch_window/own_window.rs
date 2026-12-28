@@ -1741,11 +1741,50 @@ mod tests {
             .cx
             .executor()
             .advance_clock(std::time::Duration::from_secs(1));
+        window.cx.simulate_event(gpui::MouseDownEvent {
+            button: MouseButton::Left,
+            position: no,
+            click_count: 2,
+            ..Default::default()
+        });
+        window.cx.simulate_event(gpui::MouseUpEvent {
+            button: MouseButton::Left,
+            position: no,
+            click_count: 2,
+            ..Default::default()
+        });
+        assert!(answered.try_recv().is_err(), "the second of a double-click");
         window.cx.simulate_click(no, Modifiers::none());
         window.cx.run_until_parked();
         assert_eq!(answered.try_recv(), Ok((7, AppAnswer::Refuse)));
         assert!(window.cx.debug_bounds("file-card").is_none());
         assert!(window.page_has_keys());
+    }
+
+    #[gpui::test]
+    fn each_saved_file_is_on_show_for_a_while(cx: &mut TestAppContext) {
+        let window = open(cx, &[ONE]);
+        let files = window
+            .view
+            .read_with(window.cx, |view, _| view.files.clone());
+        let folder = window.state.path().to_owned();
+        files.update(window.cx, |files, cx| {
+            for request in [1, 2] {
+                files.pretend_saved(request, folder.join(format!("{request}.pdf")), cx);
+            }
+        });
+        let shows = |seconds| {
+            for _ in 0..seconds {
+                let second = std::time::Duration::from_secs(1);
+                window.cx.executor().advance_clock(second);
+                window.cx.run_until_parked();
+            }
+            files.read_with(window.cx, |files, _| files.line())
+        };
+        assert!(shows(9).starts_with("“2.pdf” is in "));
+        assert!(shows(3).starts_with("“1.pdf” is in "));
+        assert!(shows(6).starts_with("“1.pdf” is in "));
+        assert_eq!(shows(6), "");
     }
 
     #[gpui::test]

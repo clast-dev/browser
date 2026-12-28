@@ -34,8 +34,6 @@ const END_WITHIN: Duration = Duration::from_secs(3);
 const RELEASED_WITHIN: Duration = Duration::from_secs(3);
 /// How long the first tab waits for the service to download Chromium.
 const INSTALLED_WITHIN: Duration = Duration::from_secs(20 * 60);
-/// How soon a tab that a page opened with an address sets out for it.
-const SETS_OUT_WITHIN: Duration = Duration::from_secs(1);
 /// How far apart a page's question about a download and the end of the tab it
 /// opened for that can come.
 const TOGETHER: Duration = Duration::from_secs(5);
@@ -532,7 +530,7 @@ async fn run(
                 tell.send(Told::File(news)).ok();
             }
             () = tokio::time::sleep(CLOSE_AGAIN), if !empty.leftover.is_empty() => {
-                empty.close(&mut session).await?;
+                empty.close(person, &mut session).await?;
             }
             event = session.recv() => {
                 let SessionEvent::Browser(event) = event? else { continue };
@@ -542,7 +540,7 @@ async fn run(
                     }
                     Event::TabClosed { tab } => {
                         started.remove(tab);
-                        empty.loads.remove(tab);
+                        empty.openers.remove(tab);
                     }
                     _ => {}
                 }
@@ -556,10 +554,8 @@ async fn run(
                 session.apply_event(&event).await?;
                 empty.follow(&event);
                 if let Some(tab) = by_page {
-                    let load = opener.map(|opener| (tab.0.clone(), opener));
+                    empty.openers.extend(opener.map(|opener| (tab.0.clone(), opener)));
                     refusal(act(&mut session, &TabCommand::Select(tab)).await)?;
-                    // Its next event counts from here, however long that took.
-                    empty.loads.extend(load.map(|(tab, opener)| (tab, FirstLoad::new(opener))));
                 }
                 empty.leave(&mut session).await?;
             }
@@ -571,9 +567,10 @@ async fn run(
 /// the tab whose page opened them asks about the file.
 #[derive(Default)]
 struct EmptyTabs {
-    /// Of the tabs that a page opened, by id, until it is over.
-    loads: HashMap<String, FirstLoad>,
-    /// The last tab whose first load failed, with its opener, and the last one
+    /// Of the tabs that a page opened, by id, until they have a page: the tab
+    /// on show then. A page opens one only on the person's click.
+    openers: HashMap<String, Tab>,
+    /// The last of them that got no page, with its opener, and the last tab
     /// that asked about a download. For such a tab the two come together, in
     /// any order.
     failed: Option<(Tab, Tab, Instant)>,
@@ -582,39 +579,15 @@ struct EmptyTabs {
     leftover: Vec<Tab>,
 }
 
-/// The load that a page opened a tab for. A page can also open one without an
-/// address and write into it: that tab sets out later or never.
-struct FirstLoad {
-    /// The tab on show then: a tab opens only from the person's click.
-    opener: Tab,
-    opened: Instant,
-    set_out: bool,
-}
-
-impl FirstLoad {
-    fn new(opener: Tab) -> Self {
-        Self {
-            opener,
-            opened: Instant::now(),
-            set_out: false,
-        }
-    }
-}
-
 impl EmptyTabs {
     fn follow(&mut self, event: &Event) {
         match event {
-            Event::NavigationStarted { tab, .. } => {
-                if let Some(load) = self.loads.get_mut(tab) {
-                    load.set_out |= load.opened.elapsed() < SETS_OUT_WITHIN;
-                }
-            }
             Event::NavigationCommitted { tab, url } if url != "about:blank" => {
-                self.loads.remove(tab);
+                self.openers.remove(tab);
             }
             Event::NavigationFailed { tab, .. } => {
-                if let Some(load) = self.loads.remove(tab).filter(|load| load.set_out) {
-                    self.failed = Some((Tab(tab.clone()), load.opener, Instant::now()));
+                if let Some(opener) = self.openers.get(tab) {
+                    self.failed = Some((Tab(tab.clone()), opener.clone(), Instant::now()));
                 }
             }
             _ => {}
@@ -640,30 +613,48 @@ impl EmptyTabs {
         Ok(())
     }
 
-    /// Closes what is left, but for a tab that the person uses after all.
-    async fn close(&mut self, session: &mut Session) -> Result<(), ActionError> {
+    /// Closes what is left, but for a tab that the person uses after all or
+    /// that has something in it: a page can write into a tab it opened.
+    async fn close(&mut self, person: &Endpoint, session: &mut Session) -> Result<(), ActionError> {
         for tab in std::mem::take(&mut self.leftover) {
             let active = session.frame().active().is_some_and(|row| row.tab == tab);
             if active || !is_empty(session, &tab) {
                 continue;
             }
-            let close = Action::Tab(TabCommand::Close(tab.clone()));
-            let closed = session.act(close).await;
-            let held = matches!(&closed, Err(ActionError::Sdk(error))
-                if error.code() == Some(ErrorCode::UnderHumanControl));
-            refusal(closed)?;
-            if held {
+            let held = |error: &Error| error.code() == Some(ErrorCode::UnderHumanControl);
+            match timeout(RELEASED_WITHIN, is_written(person, &tab)).await {
+                Ok(Ok(false)) => {}
+                Ok(Err(error)) if held(&error) => {
+                    self.leftover.push(tab);
+                    continue;
+                }
+                _ => continue,
+            }
+            let closed = session
+                .act(Action::Tab(TabCommand::Close(tab.clone())))
+                .await;
+            if matches!(&closed, Err(ActionError::Sdk(error)) if held(error)) {
                 self.leftover.push(tab);
             }
+            refusal(closed)?;
         }
         Ok(())
     }
 }
 
-/// Whether `tab` is open and has no page.
+/// Whether `tab` is open and no page has loaded in it.
 fn is_empty(session: &Session, tab: &Tab) -> bool {
     let row = session.tabs().get(tab);
     row.is_some_and(|row| matches!(row.url.as_str(), "" | "about:blank"))
+}
+
+/// Whether a page wrote anything into `tab`.
+async fn is_written(person: &Endpoint, tab: &Tab) -> Result<bool, Error> {
+    let token = person.person_token().await?;
+    let mut client = Client::connect(&person.socket, &token).await?;
+    let seen = client.snapshot(tab).await?;
+    // The line that an empty page has too.
+    Ok(seen.content.text.trim() != "- document")
 }
 
 /// Chromium shows a page of its own for one that did not load.
@@ -1380,6 +1371,17 @@ pub(super) mod tests {
         }
 
         #[tokio::test]
+        async fn a_script_that_opens_a_file_leaves_no_empty_tab() {
+            let (_daemon, endpoint) = daemon::start().await;
+            let mut worker = Worker::start(&endpoint).await;
+            let page = "<body style=height:90vh onclick=\"window.open('/report')\">";
+            let (tab, mut driver) = at_page(&mut worker, page).await;
+            assert_eq!(worker.asks(&mut driver).await.1, tab);
+            until(&worker, |tabs| tabs.len() > 1).await;
+            until(&worker, |tabs| tabs.len() == 1).await;
+        }
+
+        #[tokio::test]
         async fn a_tab_that_a_page_wrote_into_stays() {
             let (_daemon, endpoint) = daemon::start().await;
             let mut worker = Worker::start(&endpoint).await;
@@ -1387,11 +1389,11 @@ pub(super) mod tests {
             let page = "<body style=height:90vh onclick=\"
                 const tab = window.open('');
                 tab.document.write('<title>Written</title>text');
-                setTimeout(() => tab.location = '/report', 1500);
-                setTimeout(() => location = '/report', 1600)\">";
+                setTimeout(() => tab.location = '/report', 300);
+                setTimeout(() => location = '/report', 600)\">";
             let (_, mut driver) = at_page(&mut worker, page).await;
             worker.asks(&mut driver).await;
-            tokio::time::sleep(Duration::from_secs(1)).await;
+            tokio::time::sleep(Duration::from_secs(2)).await;
             let written = |tabs: &[TabRow]| tabs.iter().any(|row| row.title == "Written");
             until(&worker, written).await;
         }

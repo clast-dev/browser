@@ -16,7 +16,8 @@ $state = Join-Path $env:TEMP "clast-window-$PID"
 $port = 8731
 # A page with a file field and a file to save, on a port of their own.
 $filesPort = 8732
-$note = "$([guid]::NewGuid().ToString('N')).bin"
+# Short, so that the question about it has one line.
+$note = "$([guid]::NewGuid().ToString('N').Substring(0, 8)).bin"
 $files = Join-Path $env:TEMP "clast-files-$note"
 $downloads = (New-Object -ComObject Shell.Application).NameSpace('shell:Downloads').Self.Path
 $saved = Join-Path $downloads $note

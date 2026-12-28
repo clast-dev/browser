@@ -10,7 +10,10 @@ use std::time::{Duration, Instant};
 use clast_browser_sdk::{
     AppAnswer, AppHost, AppRequestEnd, AppWant, Endpoint, Error, Event, SecretValue, Tab,
 };
-use gpui::{Context, EventEmitter, PathPromptOptions, Role, SharedString, Window, div, prelude::*};
+use gpui::{
+    ClickEvent, Context, EventEmitter, PathPromptOptions, Role, SharedString, Task, Window, div,
+    prelude::*,
+};
 use gpui_component::{
     Disableable as _, Icon, Sizable as _,
     button::{Button, ButtonVariants as _},
@@ -31,12 +34,17 @@ const ATTACHED_WITHIN: Duration = Duration::from_secs(3);
 const SETTLED_AFTER: Duration = Duration::from_millis(500);
 /// How long the card says that a file was saved.
 const SAVED_FOR: Duration = Duration::from_secs(10);
+const LOOK_AGAIN: Duration = Duration::from_secs(1);
 /// How much of a file's name and of a site the card shows.
 const MAX_NAME: usize = 48;
 const MAX_SITE: usize = 40;
 
+/// Whether the system's dialog closes once nobody waits for its answer.
+const DIALOG_CLOSES: bool = cfg!(windows);
+
 #[cfg(target_os = "linux")]
-const NO_DIALOG: &str = "The file dialog did not open. It needs xdg-desktop-portal.";
+const NO_DIALOG: &str =
+    "The file dialog did not open. Check that xdg-desktop-portal is installed and runs.";
 #[cfg(not(target_os = "linux"))]
 const NO_DIALOG: &str = "The file dialog did not open.";
 
@@ -54,7 +62,8 @@ pub(super) enum News {
     Ended { request: u64, end: AppRequestEnd },
     /// The person's yes was carried out, or that failed.
     Done { request: u64, ok: bool },
-    /// The service hung up, which ends every open question. Downloads go on.
+    /// The service hung up, which ends every open question. Downloads go on,
+    /// but the end of one may not be heard.
     Lost,
 }
 
@@ -148,15 +157,17 @@ struct Item {
     state: State,
     /// The person does not want to see it until something happens.
     hidden: bool,
-    /// Why the person's last answer came to nothing.
+    /// What went wrong, though it is not over.
     problem: Option<&'static str>,
+    /// Waits for the system's dialog.
+    dialog: Option<Task<()>>,
 }
 
 #[derive(Debug, PartialEq)]
 enum State {
     Asking,
     /// The system's dialog is up for it. It says why once an answer comes to
-    /// nothing: the app cannot close the dialog.
+    /// nothing, where the app cannot close the dialog.
     Dialog {
         over: Option<Why>,
     },
@@ -299,6 +310,8 @@ pub(super) struct Files {
     shown: Option<Tab>,
     /// The item the card is about, and since when.
     front_since: Option<(u64, Instant)>,
+    /// When the press began that is not yet a click.
+    pressed: Option<Instant>,
 }
 
 impl EventEmitter<Answered> for Files {}
@@ -313,6 +326,7 @@ impl Files {
             open: false,
             shown: None,
             front_since: None,
+            pressed: None,
         }
     }
 
@@ -331,7 +345,7 @@ impl Files {
 
     /// The window shows something else, or it closed.
     pub fn leave(&mut self) {
-        (self.open, self.shown) = (false, None);
+        (self.open, self.shown, self.front_since) = (false, None, None);
     }
 
     /// Whether `tab` has a question that waits for the person.
@@ -365,6 +379,7 @@ impl Files {
                     state: State::Asking,
                     hidden: false,
                     problem: None,
+                    dialog: None,
                 });
                 if by_itself {
                     self.ask_with_dialog(id, cx);
@@ -390,10 +405,16 @@ impl Files {
             }
             News::Lost => {
                 for at in (0..self.items.len()).rev() {
-                    let item = &self.items[at];
-                    if item.request.is_some() && !matches!(item.state, State::Saving(_)) {
-                        self.over(at, Why::Over, cx);
+                    let item = &mut self.items[at];
+                    if item.request.is_none() {
+                        continue;
                     }
+                    if matches!(item.state, State::Saving(_)) {
+                        // Its end can come while nobody listens.
+                        item.problem = Some("The app lost track of it. Look in the folder.");
+                        continue;
+                    }
+                    self.over(at, Why::Over, cx);
                 }
             }
         }
@@ -419,13 +440,12 @@ impl Files {
     fn over(&mut self, at: usize, why: Why, cx: &mut Context<Self>) {
         let item = &mut self.items[at];
         item.request = None;
-        let download = item.name().is_some();
         match &mut item.state {
-            State::Asking if why == Why::Late && download => {
+            State::Dialog { over } if !DIALOG_CLOSES => *over = Some(why),
+            State::Asking | State::Dialog { .. } if why == Why::Late => {
                 self.becomes(at, State::Failed(why), cx);
             }
-            State::Asking | State::Giving => drop(self.items.remove(at)),
-            State::Dialog { over } => *over = Some(why),
+            State::Asking | State::Dialog { .. } | State::Giving => drop(self.items.remove(at)),
             State::Saving(_) => self.becomes(at, State::Failed(Why::Broke), cx),
             State::Saved(_) | State::Failed(_) => {}
         }
@@ -437,12 +457,8 @@ impl Files {
         match std::mem::replace(&mut item.state, State::Failed(Why::Broke)) {
             State::Giving if ok => drop(self.items.remove(at)),
             State::Saving(path) if ok => {
-                // One word of this kind is enough to read and to dismiss.
                 let id = item.id;
-                let saved = |item: &Item| matches!(item.state, State::Saved(_));
-                self.items.retain(|item| !saved(item));
-                let at = self.items.iter().position(|item| item.id == id);
-                self.becomes(at.expect("it is not saved yet"), State::Saved(path), cx);
+                self.becomes(at, State::Saved(path), cx);
                 self.drop_saved_later(id, cx);
             }
             _ => self.becomes(at, State::Failed(Why::Broke), cx),
@@ -454,7 +470,7 @@ impl Files {
     fn becomes(&mut self, at: usize, state: State, cx: &mut Context<Self>) {
         let mut item = self.items.remove(at);
         item.state = state;
-        (item.hidden, item.problem) = (false, None);
+        (item.hidden, item.problem, item.dialog) = (false, None, None);
         self.items.push(item);
         cx.notify();
     }
@@ -496,10 +512,14 @@ impl Files {
     fn drop_saved_later(&self, id: u64, cx: &mut Context<Self>) {
         cx.spawn(async move |files, cx| {
             loop {
-                cx.background_executor().timer(SAVED_FOR).await;
+                cx.background_executor().timer(LOOK_AGAIN).await;
                 let waits = files.update(cx, |files, cx| {
                     let at = files.at(id)?;
-                    if !files.open || files.front().is_none_or(|front| front.id != id) {
+                    let now = cx.background_executor().now();
+                    let read = |(front, since): (u64, Instant)| {
+                        front == id && now.duration_since(since) >= SAVED_FOR
+                    };
+                    if !files.open || !files.front_since.is_some_and(read) {
                         return Some(());
                     }
                     files.items.remove(at);
@@ -585,19 +605,21 @@ impl Files {
         cx.notify();
     }
 
-    /// Carries out a click on a button of question `id`, unless it came too
-    /// soon to be meant for that.
+    /// Carries out a click on a button of question `id`, unless its press came
+    /// too soon to be meant for that, or is the second one of a double-click.
     fn choose(
         &mut self,
         id: u64,
+        click: &ClickEvent,
         act: fn(&mut Self, u64, &mut Context<Self>),
         cx: &mut Context<Self>,
     ) {
         let now = cx.background_executor().now();
-        let settled = |(front, since): (u64, Instant)| {
-            front == id && now.duration_since(since) >= SETTLED_AFTER
+        let pressed = self.pressed.take().unwrap_or(now);
+        let meant = |(front, since): (u64, Instant)| {
+            front == id && pressed.saturating_duration_since(since) >= SETTLED_AFTER
         };
-        if self.front_since.is_some_and(settled) {
+        if click.click_count() < 2 && self.front_since.is_some_and(meant) {
             act(self, id, cx);
             cx.emit(Answered);
         }
@@ -616,7 +638,7 @@ impl Files {
                 .small()
                 .label(label)
                 .disabled(!enabled)
-                .on_click(cx.listener(move |files, _, _, cx| files.choose(id, act, cx)))
+                .on_click(cx.listener(move |files, click, _, cx| files.choose(id, click, act, cx)))
         };
         let buttons = match &item.want {
             AppWant::Files { multiple } => {
@@ -659,7 +681,7 @@ impl Files {
         let Some(item) = self.item(id) else { return };
         item.state = State::Dialog { over: None };
         item.problem = None;
-        match &item.want {
+        let dialog = match &item.want {
             AppWant::Files { multiple } => {
                 let chosen = cx.prompt_for_paths(PathPromptOptions {
                     files: true,
@@ -672,7 +694,6 @@ impl Files {
                     let done = files.update(cx, |files, cx| files.files_chosen(id, chosen, cx));
                     done.ok();
                 })
-                .detach();
             }
             _ => {
                 let chosen = cx.prompt_for_new_path(&folder, item.name());
@@ -681,8 +702,10 @@ impl Files {
                     let done = files.update(cx, |files, cx| files.place_chosen(id, chosen, cx));
                     done.ok();
                 })
-                .detach();
             }
+        };
+        if let Some(item) = self.item(id) {
+            item.dialog = Some(dialog);
         }
         cx.notify();
     }
@@ -827,6 +850,9 @@ impl Render for Files {
             .role(Role::Alert)
             .aria_label(says)
             .occlude()
+            .capture_any_mouse_down(cx.listener(|files, _, _, cx| {
+                files.pressed = Some(cx.background_executor().now());
+            }))
             .min_w_0()
             .max_h_full()
             .w(theme::ui(340.))
@@ -850,6 +876,30 @@ impl Render for Files {
                 card.child(div().flex_none().flex().child(show))
             });
         place.child(card)
+    }
+}
+
+#[cfg(test)]
+impl Files {
+    /// What the card says, or nothing.
+    pub fn line(&self) -> String {
+        self.front().map(|item| self.says(item)).unwrap_or_default()
+    }
+
+    /// A download the person said yes to is at `path`.
+    pub fn pretend_saved(&mut self, request: u64, path: PathBuf, cx: &mut Context<Self>) {
+        let (url, filename) = ("blob:".into(), "a.pdf".into());
+        self.hear(
+            News::Asked {
+                request,
+                tab: Tab("t0".into()),
+                origin: "null".into(),
+                want: AppWant::Download { url, filename },
+            },
+            cx,
+        );
+        self.save_at(self.last_id, path, false, cx);
+        self.hear(News::Done { request, ok: true }, cx);
     }
 }
 
@@ -928,12 +978,7 @@ mod tests {
         }
 
         fn says(&mut self) -> String {
-            self.files.read_with(self.cx, |files, _| {
-                files
-                    .front()
-                    .map(|item| files.says(item))
-                    .unwrap_or_default()
-            })
+            self.files.read_with(self.cx, |files, _| files.line())
         }
 
         /// The person clicks a button of the card.
@@ -986,10 +1031,7 @@ mod tests {
         });
         assert_eq!(card.says(), "“b.pdf” could not be saved.");
         card.click(Files::dismiss);
-
-        card.cx.executor().advance_clock(SAVED_FOR * 2);
-        card.cx.run_until_parked();
-        assert_eq!(card.says(), "", "it was read by now");
+        assert_eq!(card.says(), format!("“b (2).pdf” is in {name}."));
     }
 
     #[gpui::test]
@@ -1021,6 +1063,8 @@ mod tests {
             ok: true,
         });
         assert!(card.says().starts_with("“a.pdf” is in "));
+
+        card.click(Files::dismiss);
 
         // It stops. A new one counts from the start.
         card.download(1, "t1", "c.pdf");
@@ -1079,6 +1123,7 @@ mod tests {
         assert_eq!(card.says(), "");
         card.asks(4, "t1", files(false));
         let path = card.folder.path().join("a");
+        // Windows closes the first one, so nobody hears its answer.
         for _ in 0..2 {
             let path = path.clone();
             card.cx.simulate_path_prompt_response(|_| Some(vec![path]));
@@ -1086,7 +1131,15 @@ mod tests {
         }
         let paths = vec![SecretValue(path.to_str().unwrap().into())];
         assert_eq!(card.answers(), [(4, AppAnswer::Files { paths })]);
-        assert_eq!(card.says(), "shop.example no longer waits for a file.");
+        card.hear(News::Done {
+            request: 4,
+            ok: true,
+        });
+        let stray = match DIALOG_CLOSES {
+            true => "",
+            false => "shop.example no longer waits for a file.",
+        };
+        assert_eq!(card.says(), stray);
     }
 
     #[gpui::test]
@@ -1142,6 +1195,7 @@ mod tests {
             state: State::Asking,
             hidden: false,
             problem: None,
+            dialog: None,
         };
         assert_eq!(item.says(), "Save “a.pdf” from 127.0.0.1:8080?");
         item.want = AppWant::Files { multiple: false };
