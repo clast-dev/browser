@@ -35,6 +35,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::time::timeout;
 
 mod address;
+mod agent_files;
 mod background;
 mod files;
 mod history;
@@ -51,7 +52,9 @@ mod suggestions;
 mod usage;
 
 use address::{AddressBar, Shortcut};
+use agent_files::asks_mark;
 use background::Background;
+use files::Files;
 use home::{HomeWindow, Selected};
 use notes::Notes;
 use own::OwnDriver;
@@ -774,6 +777,10 @@ struct WatchWindow {
     /// element, and its tabs take notes.
     chromium: bool,
     notes: Notes,
+    /// What agents' tabs want to save and to read: those of the watched
+    /// session, if it is on this computer, and then what is left of others.
+    files: Vec<Entity<Files>>,
+    files_events: Vec<Subscription>,
     _recording_events: [Subscription; 2],
     send: mpsc::UnboundedSender<Command>,
     /// The watch and drive tasks of `tab`.
@@ -802,7 +809,11 @@ impl WatchWindow {
             // view only seconds later. The person's control ends right here.
             let view = cx.weak_entity();
             window.on_window_should_close(cx, move |window, cx| {
-                view.update(cx, |view, cx| view.detach(window, cx)).ok();
+                view.update(cx, |view, cx| {
+                    view.detach(window, cx);
+                    view.stop_files(cx);
+                })
+                .ok();
                 true
             });
             focus.focus(window, cx);
@@ -870,6 +881,8 @@ impl WatchWindow {
             pick_at: None,
             chromium: false,
             notes,
+            files: Vec::new(),
+            files_events: Vec::new(),
             _recording_events: recording_events,
             send: connection.send.clone(),
             tasks: Vec::new(),
@@ -881,6 +894,7 @@ impl WatchWindow {
         view.attach(connection, window, cx);
         if !own {
             view.listen_for_tabs(tab_updates, window, cx);
+            view.start_files(window, cx);
             match &view.link.server {
                 None => view.learn_session(cx),
                 Some(on) => {
@@ -1134,8 +1148,11 @@ impl WatchWindow {
         self.address_bar.reset();
         self.clear_strip_notice();
         self.after_hand_back = None;
+        self.stop_files(cx);
         self.ended = Some(message);
         self.ended_closed = false;
+        // What still runs is told here, too.
+        self.start_files(window, cx);
         self.stop_notes(window, cx);
     }
 
@@ -1302,6 +1319,7 @@ impl WatchWindow {
             _ if unsent.is_some() => unsent,
             _ => {
                 self.detach(window, cx);
+                self.stop_files(cx);
                 self.recording
                     .update(cx, |recording, cx| recording.discard(window, cx));
                 let chosen = match target {
@@ -1361,10 +1379,14 @@ impl WatchWindow {
         }
         self.detach(window, cx);
         self.tab = Tab(tab.id.clone());
-        self.ended = None;
+        let ended = self.ended.take().is_some();
         self.recording_error = None;
         self.pick_at = None;
         self.control = Control::default();
+        match ended {
+            true => self.start_files(window, cx),
+            false => self.show_files(cx),
+        }
         self.pending = None;
         self.press = None;
         self.composer.cancel();
@@ -1568,6 +1590,7 @@ impl WatchWindow {
     fn control_changed(&mut self, control: Control, window: &mut Window, cx: &mut App) {
         let closed = self.control.dialog.is_some() && control.dialog.is_none();
         self.update_control(control, window);
+        self.show_files(cx);
         if closed {
             self.reply_after_dialog(window, cx);
         }
@@ -1780,6 +1803,7 @@ impl WatchWindow {
             .track_scroll(&self.strip_scroll)
             .children(tabs.iter().map(|tab| {
                 let watched = tab.id == self.tab.0;
+                let asks = self.asks_for_files(&tab.id, cx);
                 let target = tab.clone();
                 div()
                     .id(SharedString::from(tab.element_id()))
@@ -1800,7 +1824,11 @@ impl WatchWindow {
                     .on_click(cx.listener(move |view, _, window, cx| {
                         view.switch_to(&target, window, cx);
                     }))
+                    .flex()
+                    .items_center()
+                    .gap_1()
                     .child(tab.label.clone())
+                    .when(asks, |button| button.child(asks_mark()))
             }))
     }
 
@@ -2841,6 +2869,7 @@ impl Render for WatchWindow {
             .child(self.with_notes(page, window, cx))
             .children(self.capture_viewer())
             .children(over)
+            .children(self.low_files_card(window, cx))
     }
 }
 
