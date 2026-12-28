@@ -13,6 +13,10 @@ pub struct Daemon(pub Child, pub tempfile::TempDir);
 
 impl Drop for Daemon {
     fn drop(&mut self) {
+        // Another process can have the number of one that a test ended.
+        if self.0.try_wait().ok().flatten().is_some() {
+            return;
+        }
         // Let the daemon shut down Chromium and remove its temporary profile.
         let _ = Command::new("kill").arg(self.0.id().to_string()).status();
         for _ in 0..100 {
