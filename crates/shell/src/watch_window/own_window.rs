@@ -219,6 +219,16 @@ impl OwnWindow {
                 self.tabs.read(cx).scroll_to_item(at);
             }
         }
+        let back = (self.shown.clone().filter(|_| switched && !self.expecting))
+            .and_then(|tab| self.own.update(cx, |own, _| own.take_back(&tab)));
+        if let Some((url, going)) = &back {
+            self.address.update(cx, |view, cx| {
+                view.sync(url, true, true, window, cx);
+            });
+            if *going {
+                self.leaving = Leaving::Loading;
+            }
+        }
         self.leaving = match (self.leaving, &row) {
             (Leaving::Asked | Leaving::Loading, Some(row)) if blank && row.loading => {
                 Leaving::Loading
@@ -234,15 +244,7 @@ impl OwnWindow {
             first = self.own.update(cx, |own, _| own.first_address.take());
             first = first.filter(|_| tab.is_some() && *tab == self.shown);
         }
-        // Another load of this tab ends the one it was left with.
-        let back = (self.shown.clone().filter(|_| switched && !self.expecting))
-            .and_then(|tab| self.own.update(cx, |own, _| own.take_back(&tab)));
-        if let Some(url) = back.filter(|_| first.is_none()) {
-            self.address.update(cx, |view, cx| {
-                view.sync(&url, true, true, window, cx);
-            });
-            first = Some(url);
-        }
+        first = first.or(back.and_then(|(url, going)| (!going).then_some(url)));
         self.sync_title(row.as_ref(), window);
         let url = row.as_ref().map_or("", |row| match row.url.as_str() {
             "about:blank" => "",
@@ -348,8 +350,10 @@ impl OwnWindow {
             tasks: self.tasks.clone(),
             svg: self.svg.clone(),
         };
-        let back = self.own.update(cx, |own, _| own.take_back(&tab));
-        let load = load.or(back.map(|url| DriveInput::Navigate { url }));
+        let load = load.or_else(|| {
+            let (url, going) = self.own.update(cx, |own, _| own.take_back(&tab))?;
+            (!going).then_some(DriveInput::Navigate { url })
+        });
         let area = self.area.get();
         let page = cx.new(|cx| WatchWindow::own(link, tab, area, load, window, cx));
         cx.observe(&page, |_, _, cx| cx.notify()).detach();
@@ -366,6 +370,9 @@ impl OwnWindow {
 
     /// A page whose watch ended starts again.
     fn send_page(&mut self, input: DriveInput, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(tab) = &self.shown {
+            self.own.update(cx, |own, _| own.end_departure(tab));
+        }
         self.leaving = match &input {
             DriveInput::Navigate { url } if url != "about:blank" => Leaving::Asked,
             _ => Leaving::No,
@@ -1313,6 +1320,26 @@ mod tests {
         select(&mut window, "t1");
         assert_eq!(departing(&mut window), ["t0"], "it still did not go");
 
+        // The browser set out for it, so it is not sent there again.
+        let own = window.view.read_with(window.cx, |view, _| view.own.clone());
+        own.update(window.cx, |own, cx| own.starts("t0", THREE, cx));
+        select(&mut window, "t0");
+        assert_eq!(
+            (departing(&mut window), window.loads()),
+            (vec!["t0".into()], 0)
+        );
+        select(&mut window, "t1");
+        select(&mut window, "t0");
+        window.enter(TWO);
+        window.cx.simulate_keystrokes("enter");
+        assert!(
+            departing(&mut window).is_empty(),
+            "the person goes elsewhere"
+        );
+        assert_eq!(window.loads(), 1);
+        select(&mut window, "t1");
+        assert_eq!(departing(&mut window), ["t0"]);
+
         window.enter(THREE);
         window.cx.simulate_keystrokes("enter ctrl-w");
         assert_eq!(
@@ -1321,9 +1348,45 @@ mod tests {
             "a tab that closes goes nowhere"
         );
         let close = TabCommand::Close(Tab("t0".into()));
-        let own = window.view.read_with(window.cx, |view, _| view.own.clone());
         own.update(window.cx, |own, cx| own.control(close, cx));
         assert!(departing(&mut window).is_empty());
+    }
+
+    #[gpui::test]
+    fn a_tab_whose_driver_is_sending_it_is_not_sent_again(cx: &mut TestAppContext) {
+        let mut window = open(cx, &[ONE, TWO]);
+        window.change(|frame| assert!(frame.tabs.select(&Tab("t1".into()))));
+        let (own, tasks) = window
+            .view
+            .read_with(window.cx, |view, _| (view.own.clone(), view.tasks.clone()));
+        own.update(window.cx, |own, _| {
+            let driver = tasks.spawn(std::future::pending());
+            own.send_off(Tab("t0".into()), TWO.into(), Some(driver));
+        });
+        window.change(|frame| assert!(frame.tabs.select(&Tab("t0".into()))));
+        let departing = own.read_with(window.cx, |own, _| own.departing());
+        assert_eq!((departing, window.loads()), (vec!["t0".into()], 0));
+    }
+
+    #[gpui::test]
+    fn a_blank_tab_shows_the_start_page_again_unless_it_still_loads(cx: &mut TestAppContext) {
+        let mut window = open(cx, &["about:blank", TWO]);
+        let (own, tasks) = window
+            .view
+            .read_with(window.cx, |view, _| (view.own.clone(), view.tasks.clone()));
+        // The second time as after an answer without a page.
+        for loading in [true, false] {
+            window.change(|frame| {
+                assert!(frame.tabs.select(&Tab("t1".into())));
+                frame.tabs.tab_mut("t0").unwrap().loading = loading;
+            });
+            own.update(window.cx, |own, _| {
+                let driver = tasks.spawn(std::future::pending());
+                own.send_off(Tab("t0".into()), ONE.into(), Some(driver));
+            });
+            window.change(|frame| assert!(frame.tabs.select(&Tab("t0".into()))));
+            assert_eq!(window.shows_home(), !loading);
+        }
     }
 
     #[gpui::test]
