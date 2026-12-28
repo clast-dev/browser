@@ -109,8 +109,11 @@ pub fn hide_body(
             // Hiding can bring the end of a cut text, which may be a part of a
             // password, below the limit.
             let unsure = if body.truncated { OVERLAP } else { 0 };
-            let end = max_bytes.min(text.len().saturating_sub(unsure));
-            text.truncate(text.floor_char_boundary(end));
+            let mut end = max_bytes.min(text.len().saturating_sub(unsure));
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            text.truncate(end);
             (BodyContent::Text(text), cut)
         }
         Err(mut bytes) => {
