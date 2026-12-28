@@ -2111,6 +2111,9 @@ impl Shell {
             }
         }
         self.wake_selected_tab(cx);
+        if ready {
+            self.started();
+        }
         if show
             && let Some(native) = chrome_view(window).and_then(|view| view.window())
             && window_visibility(&native) == WindowVisibility::Hidden

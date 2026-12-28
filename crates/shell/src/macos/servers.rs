@@ -122,6 +122,16 @@ impl Shell {
         (!starts).then(|| (tab, self.driving()))
     }
 
+    /// The window has its own tabs: what the person does from here on ends the
+    /// wait of an alert they opened before.
+    pub(super) fn started(&mut self) {
+        let seen = self.seen();
+        let reveal = self.servers.as_mut().and_then(|ui| ui.reveal.as_mut());
+        if let Some((_, then @ None)) = reveal {
+            *then = seen;
+        }
+    }
+
     fn try_reveal_on_server(&mut self, cx: &mut Context<Self>) {
         let now = self.seen();
         let Some(ui) = &mut self.servers else {
@@ -551,6 +561,12 @@ mod tests {
         };
         let [one, two] = machines.each_ref().map(|m| Some((m.name(), m.tab.clone())));
         open(cx, &ids[1]);
+        let ready = |shell: &mut Shell, window: &mut Window, cx: &mut Context<Shell>| {
+            let mut frame = crate::Frame::default();
+            frame.opened(Tab("own".into()));
+            shell.update(Update::Ready(frame, None, None, None), window, cx);
+        };
+        window.update(cx, ready).unwrap();
         assert_eq!(watched(cx), None);
         until(&runtime, cx, "the second server's tab shows", |cx| {
             watched(cx) == two
@@ -605,24 +621,32 @@ mod tests {
             heard.iter().all(|(_, said)| said.is_some())
         });
         assert_eq!(watched(cx), None);
-        // From the start page, which has no tab, to an agent's.
-        let home = |shell: &mut Shell, _: &mut Window, _: &mut Context<Shell>| {
-            shell.frame = crate::Frame::default();
-            assert!(shell.on_screen().is_none());
-        };
-        window.update(cx, home).unwrap();
-        servers.update(cx, |servers, cx| servers.ask_again(second, cx));
-        open(cx, &ids[1]);
-        let watch = |shell: &mut Shell, _: &mut Window, cx: &mut Context<Shell>| {
-            shell.watch_tab("w9".into(), Tab("t9".into()), "Watching".into(), cx);
-        };
-        window.update(cx, watch).unwrap();
-        until(&runtime, cx, "the second server answers again", |cx| {
-            let heard = servers.read_with(cx, |servers, _| servers.heard());
-            heard.iter().all(|(_, said)| said.is_some())
-        });
-        let still = window.update(cx, |shell, _, _| shell.watched().unwrap().0 == "w9");
-        assert!(still.unwrap());
+        // From the start page, which has no tab, to an agent's; and the same
+        // in a window that was still starting.
+        for connected in [true, false] {
+            let home = |shell: &mut Shell, _: &mut Window, cx: &mut Context<Shell>| {
+                shell.stop_watching(cx);
+                shell.connected = connected;
+                shell.frame = crate::Frame::default();
+                assert!(shell.on_screen().is_none());
+            };
+            window.update(cx, home).unwrap();
+            servers.update(cx, |servers, cx| servers.ask_again(second, cx));
+            open(cx, &ids[1]);
+            if !connected {
+                window.update(cx, ready).unwrap();
+            }
+            let watch = |shell: &mut Shell, _: &mut Window, cx: &mut Context<Shell>| {
+                shell.watch_tab("w9".into(), Tab("t9".into()), "Watching".into(), cx);
+            };
+            window.update(cx, watch).unwrap();
+            until(&runtime, cx, "the second server answers again", |cx| {
+                let heard = servers.read_with(cx, |servers, _| servers.heard());
+                heard.iter().all(|(_, said)| said.is_some())
+            });
+            let session = window.update(cx, |shell, _, _| shell.watched().unwrap().0.to_owned());
+            assert_eq!(session.unwrap(), "w9", "{connected}");
+        }
         open(cx, &ids[0]);
         let local = window.update(cx, |shell, _, _| shell.reveal.is_some());
         assert!(!local.unwrap(), "the last alert counts");
