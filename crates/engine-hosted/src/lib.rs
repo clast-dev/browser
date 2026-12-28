@@ -1808,7 +1808,11 @@ fn host_error(
         C::StaleRef => EngineError::StaleRef(subject),
         C::UnknownRef => EngineError::UnknownRef(subject),
         C::NotInteractable => EngineError::NotInteractable(subject, e.message),
-        C::NavigationFailed => EngineError::NavigationFailed(e.message),
+        C::NavigationFailed => {
+            // The host's text has the prefix that this error adds.
+            let why = e.message.strip_prefix("navigation failed: ");
+            EngineError::NavigationFailed(why.unwrap_or(&e.message).to_owned())
+        }
         C::Timeout => EngineError::Timeout(e.message),
         C::Busy => EngineError::Busy(e.message),
         C::UnderHumanControl => EngineError::UnderHumanControl(e.message),
@@ -3452,6 +3456,18 @@ mod tests {
             dialog_of(reported(None), "https://site/").url,
             "https://site/"
         );
+    }
+
+    #[test]
+    fn a_failed_load_names_its_reason_once() {
+        for message in ["navigation failed: No route.", "No route."] {
+            let body = wire::ErrorBody {
+                code: wire::ErrorCode::NavigationFailed,
+                message: message.into(),
+            };
+            let error = host_error(body, "t1", None, Capability::History);
+            assert_eq!(error.to_string(), "navigation failed: No route.");
+        }
     }
 
     #[test]
