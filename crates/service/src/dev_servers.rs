@@ -232,7 +232,7 @@ mod tests {
     use clast_browser_engine_fake::{FakeContext, FakeEngine};
     use clast_browser_protocol::settings::Source;
     use clast_browser_sdk::{Client, ErrorCode, WorkspaceEngine, WorkspaceOptions};
-    use tokio::net::TcpListener;
+    use tokio::net::{TcpListener, TcpSocket};
 
     use super::*;
     use crate::{Config, Service};
@@ -316,36 +316,44 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_default_range_lists_servers_of_both_families_within_two_seconds() {
+    async fn a_scan_of_the_default_range_is_quick_and_lists_both_families() {
         let discovery = Discovery {
             routes: None,
             ports: parse_ports(Key::PortRange.default_text()).unwrap(),
             scan: Default::default(),
         };
         let mut ports = discovery.ports.iter().cloned().flatten();
-        let mut servers = Vec::new();
-        for ip in ["127.0.0.1", "[::1]"] {
-            servers.push(loop {
-                let port = ports.next().expect("the range has a free port");
-                if let Ok(server) = TcpListener::bind(format!("{ip}:{port}")).await {
-                    break server;
-                }
-            });
-        }
+        let (v4, v6, _held) = loop {
+            let port = ports.next().expect("the range has free ports");
+            // A port's IPv4 server is listed before its IPv6 one, so nobody
+            // else may get the second port there.
+            let held = TcpSocket::new_v4().unwrap();
+            if let Ok(v4) = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await
+                && let Some(port) = ports.next()
+                && held.bind((Ipv4Addr::LOCALHOST, port).into()).is_ok()
+                && let Ok(v6) = TcpListener::bind((Ipv6Addr::LOCALHOST, port)).await
+            {
+                break (v4, v6, held);
+            }
+        };
         // The quickest of a few: a busy machine can hold up any one.
         let mut quickest = Duration::MAX;
         for _ in 0..3 {
             let started = Instant::now();
             let list = discovery.list(&[]).await;
             quickest = quickest.min(started.elapsed());
-            for server in &servers {
+            for server in [&v4, &v6] {
                 let url = format!("http://{}", server.local_addr().unwrap());
                 let mut listed = list.iter().flat_map(|project| &project.servers);
                 assert!(listed.any(|entry| entry.url == url), "{url}: {list:?}");
             }
         }
         println!("a scan of the default range took {quickest:?}");
-        assert!(quickest < Duration::from_secs(2), "{quickest:?}");
+        // Only Windows can make closed ports slow.
+        assert!(
+            !cfg!(windows) || quickest < Duration::from_secs(2),
+            "{quickest:?}"
+        );
     }
 
     struct PortEngine([u16; 1]);

@@ -226,6 +226,7 @@ function CloseWindow {
 }
 
 $server = $app = $null
+$servers = @()
 try {
   [void][Desk]::SetProcessDPIAware()
   $env:CLAST_BROWSER_STATE_DIR = $state
@@ -381,19 +382,27 @@ try {
   [Desk]::Press(0x11, 0x57)
   Await 'Ctrl+W closes the tab' { $app.Refresh(); $app.MainWindowTitle -eq 'Clast Browser' -and -not (FindPage) } | Out-Null
   Capture 'own-closed'
-  # Up takes the last server, the one on the highest port. Until the start page
-  # lists one, neither key does anything. A scan that waits for closed ports
-  # takes half a minute.
-  Await 'the start page lists the fixture''s server' {
-    [Desk]::Press(0x26); [Desk]::Press(0x0D)
-    Start-Sleep -Milliseconds 300
-    $app.Refresh(); $app.MainWindowTitle -match '^Directory listing'
-  } 10 | Out-Null
-  Capture 'own-server'
-  [Desk]::Press(0x11, 0x57)
-  Await 'Ctrl+W closes the server''s tab' { $app.Refresh(); $app.MainWindowTitle -eq 'Clast Browser' } | Out-Null
-  Start-Sleep 1
-  Capture 'own-servers'
+  # Two servers that no scan has seen, on the last ports of the range. A new tab
+  # starts a scan, unless one that waits for closed ports still runs.
+  $sites = @(@{ Ip = '127.0.0.1'; Port = 9998 }, @{ Ip = '::1'; Port = 9999 })
+  foreach ($site in $sites) {
+    $dir = New-Item -ItemType Directory "$state-site-$($site.Port)"
+    Set-Content "$dir/index.html" "<title>Site $($site.Port)</title><h1>Site $($site.Port)</h1>"
+    $servers += Start-Process python -PassThru -WindowStyle Hidden -ArgumentList '-m', 'http.server', $site.Port, '--bind', $site.Ip, '--directory', "`"$dir`""
+    Await "site $($site.Port) is served" { Test-Connection $site.Ip -TcpPort $site.Port -Quiet } | Out-Null
+  }
+  foreach ($site in $sites) {
+    [Desk]::Press(0x11, 0x54)
+    Start-Sleep 2
+    Capture "own-servers-$($site.Port)"
+    # Down stops at the last server, whichever others this computer has.
+    foreach ($step in 1..12) { [Desk]::Press(0x28) }
+    if ($site.Port -eq 9998) { [Desk]::Press(0x26) }
+    [Desk]::Press(0x0D)
+    Await "the start page lists the server on $($site.Ip) within 2 seconds" { $app.Refresh(); $app.MainWindowTitle -match "^Site $($site.Port)" } | Out-Null
+    [Desk]::Press(0x11, 0x57)
+    Await 'Ctrl+W closes its tab' { $app.Refresh(); $app.MainWindowTitle -eq 'Clast Browser' } | Out-Null
+  }
   ClickAt 26 21
   Start-Sleep 1
   Capture 'own-left'
@@ -437,7 +446,7 @@ try {
   Check 'the icon went with it' (-not (Icon)) (Icon)
 } finally {
   if (Test-Path "$out/shell.log") { Get-Content "$out/shell.log" }
-  foreach ($process in $app, $server) { if ($process -and -not $process.HasExited) { $process.Kill($true) } }
+  foreach ($process in @($app, $server) + $servers) { if ($process -and -not $process.HasExited) { $process.Kill($true) } }
   # The service of this run, which the first call started.
   Get-CimInstance Win32_Process -Filter "Name='clast-browser.exe'" |
     Where-Object { $_.CommandLine -like "*$state*" } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
@@ -447,7 +456,7 @@ try {
     Copy-Item "$state/service.log" "$out/service.log"
     Get-Content "$state/service.log" -Tail 40
   }
-  Remove-Item $state -Recurse -Force -ErrorAction SilentlyContinue
+  Remove-Item $state, "$state-site-*" -Recurse -Force -ErrorAction SilentlyContinue
 }
 # The refused call above left its own exit code.
 exit 0

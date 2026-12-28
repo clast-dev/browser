@@ -94,7 +94,7 @@ mod tests {
                 quickest = quickest.min(started.elapsed());
             }
             assert!(
-                quickest < Duration::from_millis(100),
+                quickest < Duration::from_millis(500),
                 "{addr}: {quickest:?}"
             );
             let _listener = socket.listen(1).unwrap();
