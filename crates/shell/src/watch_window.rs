@@ -793,6 +793,8 @@ struct WatchWindow {
     tab_listener: Option<Task<()>>,
     /// The page area an own tab was last sized for, and what sizes it next.
     laid_out: Option<Size<Pixels>>,
+    /// How often it was given that size again.
+    layouts: u32,
     layout: Option<Task<()>>,
 }
 
@@ -899,6 +901,7 @@ impl WatchWindow {
             listener: None,
             tab_listener: None,
             laid_out: None,
+            layouts: 0,
             layout: None,
         };
         view.attach(connection, window, cx);
@@ -983,21 +986,40 @@ impl WatchWindow {
         unsent.map(|(url, _)| (url, driver))
     }
 
+    /// Whether an own tab's page was given `size` and no picture shows another
+    /// one. The driver gives up on a page that takes long to come or to answer.
+    fn fits(&self, size: Size<Pixels>) -> bool {
+        let sides = own::page_sides([size.width, size.height].map(f64::from));
+        self.laid_out == Some(size) && self.frame.as_ref().is_none_or(|frame| frame.css == sides)
+    }
+
     /// Gives an own tab's page the size of its area.
     fn lay_out(&mut self, size: Size<Pixels>) {
         self.layout = None;
+        self.layouts += u32::from(self.laid_out == Some(size));
         self.laid_out = Some(size);
         let size = [f64::from(size.width), f64::from(size.height)];
         self.send.send(Command::View { size, scale: 1. }).ok();
     }
 
-    /// The same once the person is done resizing the window.
+    /// The same once the person is done resizing the window, and again while
+    /// the page has another size.
     fn lay_out_soon(&mut self, size: Size<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
-        self.layout = (self.laid_out != Some(size)).then(|| {
+        let fits = self.fits(size);
+        if fits || self.laid_out != Some(size) {
+            self.layouts = 0;
+        }
+        // Each further try waits longer.
+        let wait = RESIZED_AFTER * (1 << self.layouts.min(5));
+        self.layout = (!fits).then(|| {
             cx.spawn_in(window, async move |this, cx| {
                 loop {
-                    cx.background_executor().timer(RESIZED_AFTER).await;
+                    cx.background_executor().timer(wait).await;
                     let laid_out = this.update(cx, |view, cx| {
+                        if view.fits(size) {
+                            view.layout = None;
+                            return true;
+                        }
                         // The page loses a drag and a composition with it.
                         let free = view.press.is_none() && view.composer.marked().is_empty();
                         if free {
@@ -1014,19 +1036,6 @@ impl WatchWindow {
                 }
             })
         });
-    }
-
-    /// The driver stops waiting for a page that takes long to come, which then
-    /// still has the size of a new tab. A resize on its way brings the size.
-    fn size_first_page(&mut self, css: [f64; 2]) {
-        let Some(own) = &self.link.own else { return };
-        own.shows();
-        let Some(size) = self.laid_out.filter(|_| self.layout.is_none()) else {
-            return;
-        };
-        if own::page_sides([size.width, size.height].map(f64::from)) != css {
-            self.lay_out(size);
-        }
     }
 
     /// Which browser it is. And a notification and the command line
@@ -1116,12 +1125,13 @@ impl WatchWindow {
                             match frame {
                                 Feed::Waiting => {}
                                 Feed::Frame(frame) => {
-                                    let css = frame.css;
-                                    match view.frame.replace(frame) {
-                                        Some(previous) => {
-                                            cx.drop_image(previous.image, Some(window));
-                                        }
-                                        None => view.size_first_page(css),
+                                    if let Some(previous) = view.frame.replace(frame) {
+                                        cx.drop_image(previous.image, Some(window));
+                                    }
+                                    if view.layout.is_none()
+                                        && let Some(size) = view.laid_out
+                                    {
+                                        view.lay_out_soon(size, window, cx);
                                     }
                                     view.close_popup_of_another_document();
                                 }
@@ -3282,59 +3292,84 @@ mod tests {
         control
     }
 
-    /// The driver gave up on the size of a page that took long to come (#1084).
-    /// A resize on its way brings a newer size.
+    /// The driver gave up on the size of a page that took long (#1084).
     #[gpui::test]
-    fn an_own_page_that_comes_in_another_size_is_sized_again(cx: &mut TestAppContext) {
+    fn an_own_page_is_sized_until_a_picture_has_the_size_of_its_area(cx: &mut TestAppContext) {
         let image = empty_page(cx);
         let (view, cx) = watching(cx);
-        let mut views = |own: bool, resizing: bool, css: [f64; 2]| {
-            let (frames, feed) = watch::channel(Feed::Waiting);
-            let (send, mut sent) = mpsc::unbounded_channel();
-            let connection = Connection {
-                send,
-                frames: feed,
-                control: watch::channel(Control::default()).1,
-                copies: mpsc::unbounded_channel().1,
-                tasks: Vec::new(),
-            };
-            view.update_in(cx, |view, window, cx| {
-                view.link.own = own.then(own::Unsent::default);
-                view.frame = None;
-                view.laid_out = Some(size(px(700.4), px(560.)));
-                view.layout = resizing.then(|| Task::ready(()));
-                view.attach(connection, window, cx);
-            });
-            let frame = |css| {
-                Feed::Frame(Frame {
-                    image: image.clone(),
-                    css,
-                    revision: 1,
-                    url: String::new(),
-                })
-            };
-            for css in [css, [640., 480.]] {
-                frames.send(frame(css)).unwrap();
-                cx.run_until_parked();
-            }
-            let mut views = 0;
-            while let Ok(command) = sent.try_recv() {
-                views += usize::from(matches!(command, Command::View { .. }));
-            }
-            views
+        let (frames, feed) = watch::channel(Feed::Waiting);
+        let (send, mut sent) = mpsc::unbounded_channel();
+        let connection = Connection {
+            send,
+            frames: feed,
+            control: watch::channel(Control::default()).1,
+            copies: mpsc::unbounded_channel().1,
+            tasks: Vec::new(),
         };
-        assert_eq!(
-            views(true, false, [1280., 720.]),
-            1,
-            "only the first picture"
-        );
-        assert_eq!(views(true, false, [700., 560.]), 0, "it has its size");
-        assert_eq!(views(true, true, [1280., 720.]), 0, "a newer size follows");
-        assert_eq!(
-            views(false, false, [1280., 720.]),
-            0,
-            "an agent's tab keeps its size"
-        );
+        view.update_in(cx, |view, window, cx| {
+            view.link.own = Some(own::Unsent::default());
+            view.attach(connection, window, cx);
+            cx.notify();
+        });
+        let wait = |cx: &mut VisualTestContext, millis| {
+            cx.run_until_parked();
+            cx.executor().advance_clock(Duration::from_millis(millis));
+            cx.run_until_parked();
+        };
+        let mut views = || {
+            let sent = std::iter::from_fn(|| sent.try_recv().ok());
+            sent.filter(|command| matches!(command, Command::View { .. }))
+                .count()
+        };
+        let show = |css| {
+            let (image, url) = (image.clone(), String::new());
+            let frame = Frame {
+                image,
+                css,
+                revision: 1,
+                url,
+            };
+            frames.send(Feed::Frame(frame)).unwrap();
+        };
+        let area = |cx: &mut VisualTestContext| {
+            let size = view.read_with(cx, |view, _| view.page_bounds.get().size);
+            own::page_sides([size.width, size.height].map(f64::from))
+        };
+        wait(cx, 200);
+        let first = area(cx);
+        views();
+
+        // Each picture in another size asks once more, later each time.
+        show([1280., 720.]);
+        wait(cx, 200);
+        assert_eq!(views(), 1);
+        show([1280., 721.]);
+        wait(cx, 200);
+        assert_eq!(views(), 0);
+        wait(cx, 200);
+        assert_eq!(views(), 1);
+        show([1280., 720.]);
+        show(first);
+        wait(cx, 10_000);
+        assert_eq!(views(), 0, "it has its size");
+
+        // The person resizes the window and goes back before the page follows.
+        show([1280., 720.]);
+        cx.run_until_parked();
+        for width in [500., 420.] {
+            cx.simulate_resize(size(px(width), px(260.)));
+            wait(cx, 50);
+        }
+        assert_eq!(area(cx), first);
+        wait(cx, 200);
+        assert_eq!(views(), 1, "the page still has another size");
+        show(first);
+
+        view.update(cx, |view, _| view.link.own = None);
+        view.update(cx, |view, _| view.laid_out = None);
+        show([1280., 720.]);
+        wait(cx, 10_000);
+        assert_eq!(views(), 0, "an agent's tab keeps its size");
     }
 
     #[gpui::test]
