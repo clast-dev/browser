@@ -56,7 +56,24 @@ const SSH_OPTIONS: &[&str] = &[
     "-oControlPath=none",
     "-oRemoteCommand=none",
     "-oPermitLocalCommand=no",
-    "-oLogLevel=ERROR",
+    // Not `LogLevel`: only this also goes to the `ssh` of a jump host.
+    "-v",
+];
+
+/// What `-v` has `ssh` say once a server is ready to hear who signs in, and
+/// once it let them in. A jump host comes first with both.
+const SIGNING_IN: &str = "debug1: SSH2_MSG_SERVICE_ACCEPT received";
+const SIGNED_IN: &str = "Authenticated to ";
+
+/// How the lines begin that `ssh` says only because of `-v`. What a server
+/// says before the sign-in stays: it can name a page to sign in on.
+const VERBOSE: &[&str] = &[
+    "debug1: ",
+    "OpenSSH_",
+    "Warning: Permanently added ",
+    SIGNED_IN,
+    "Transferred: sent ",
+    "Bytes per second: sent ",
 ];
 
 /// The browser service on another machine, as the login of an SSH
@@ -256,7 +273,7 @@ impl RemoteEndpoint {
         };
         drop(ssh);
         let _ = timeout(END_WITHIN, listening).await;
-        Err(self.failed(error, code, &said.text()))
+        Err(self.failed(error, code, said.signing_in(), &said.text()))
     }
 
     fn start(&self) -> Result<Child> {
@@ -302,9 +319,20 @@ impl RemoteEndpoint {
     }
 
     /// Why there is no connection: `error` of the greeting, `None` when the
-    /// time ran out, with the exit code of `ssh` and what was `said`.
-    fn failed(&self, error: Option<Error>, code: Option<i32>, said: &str) -> Error {
+    /// time ran out, with the exit code of `ssh`, whether it was still
+    /// `signing_in`, and what was `said`.
+    fn failed(
+        &self,
+        error: Option<Error>,
+        code: Option<i32>,
+        signing_in: bool,
+        said: &str,
+    ) -> Error {
         let server = &self.server;
+        let no_ssh = match signing_in {
+            true => RemoteFailure::SignIn,
+            false => RemoteFailure::Ssh,
+        };
         let start = said.char_indices().rev().take(MAX_TOLD).last();
         let told = &said[start.map_or(0, |(start, _)| start)..];
         let because = match told {
@@ -314,8 +342,11 @@ impl RemoteEndpoint {
         let (reason, message) = match (error, code) {
             (None, _) => {
                 let limit = CONNECT_WITHIN.as_secs();
-                let why = format!("{server} did not answer within {limit} seconds{because}");
-                (RemoteFailure::Ssh, why)
+                let what = match signing_in {
+                    true => format!("the sign-in to {server} did not finish"),
+                    false => format!("{server} did not answer"),
+                };
+                (no_ssh, format!("{what} within {limit} seconds{because}"))
             }
             (Some(Error::Rejected(refused)), _) if refuses_v4(&refused) => (
                 RemoteFailure::Protocol,
@@ -323,10 +354,7 @@ impl RemoteEndpoint {
             ),
             (Some(error @ Error::Rejected(_)), _) => return error,
             // `ssh`'s own failures, or something ended it.
-            (Some(_), Some(255) | None) => (
-                RemoteFailure::Ssh,
-                format!("ssh to {server} failed{because}"),
-            ),
+            (Some(_), Some(255) | None) => (no_ssh, format!("ssh to {server} failed{because}")),
             // What a shell says of a command it does not find or cannot run.
             // `cmd.exe` and PowerShell have no exit code for it.
             (Some(_), code)
@@ -467,11 +495,24 @@ impl Said {
         }
     }
 
+    /// Whether `ssh` reached a server that did not let it in, yet or at all.
+    fn signing_in(&self) -> bool {
+        let said = self.0.lock().unwrap();
+        let text = String::from_utf8_lossy(&said);
+        let mut steps = text.lines().rev().filter_map(|line| {
+            let signing_in = line.starts_with(SIGNING_IN);
+            (signing_in || line.starts_with(SIGNED_IN)).then_some(signing_in)
+        });
+        steps.next().unwrap_or(false)
+    }
+
     /// In one line, for a message.
     fn text(&self) -> String {
         let said = self.0.lock().unwrap();
         let text = String::from_utf8_lossy(&said);
-        let words = text.split(|c: char| c.is_whitespace() || c.is_control());
+        let verbose = |line: &&str| VERBOSE.iter().any(|start| line.starts_with(start));
+        let lines = text.lines().filter(|line| !verbose(line));
+        let words = lines.flat_map(|l| l.split(|c: char| c.is_whitespace() || c.is_control()));
         words
             .filter(|w| !w.is_empty())
             .collect::<Vec<_>>()
@@ -580,6 +621,51 @@ mod tests {
         let text = said.text();
         assert!(text.ends_with("x [31mlast words"), "{text}");
         assert!(text.len() <= MAX_SAID);
+    }
+
+    /// What OpenSSH 10.6 says with `-v`, shortened.
+    #[tokio::test]
+    async fn a_sign_in_that_fails_is_told_from_a_server_that_is_not_reached() {
+        let said = async |lines: &[&str]| {
+            let said = Said::default();
+            said.clone().listen(lines.join("\r\n").as_bytes()).await;
+            (said.signing_in(), said.text())
+        };
+        let connects = "debug1: Connecting to devbox [100.64.0.1] port 22.";
+        let signs_in = "debug1: SSH2_MSG_SERVICE_ACCEPT received";
+        let offers = "debug1: Offering public key: k ED25519 SHA256:x agent";
+        let signed_in = "Authenticated to devbox ([100.64.0.1]:22) using \"publickey\".";
+
+        let no_route = "ssh: connect to host devbox port 22: No route to host";
+        let off = said(&["OpenSSH_9.6p1, OpenSSL 3", connects, no_route]).await;
+        assert_eq!(off, (false, no_route.into()));
+        assert_eq!(said(&[connects]).await, (false, String::new()));
+
+        let banner = "To authenticate, visit: https://example.com/a";
+        let denied = "me@devbox: Permission denied (publickey).";
+        let refused = said(&[connects, signs_in, banner, offers, denied]).await;
+        assert_eq!(refused, (true, format!("{banner} {denied}")));
+        assert_eq!(said(&[connects, signs_in, offers]).await.0, true);
+
+        let missing = "sh: clast-browser: not found";
+        let sent = "Transferred: sent 3724, received 4184 bytes, in 0.1 seconds";
+        let there = said(&[connects, signs_in, offers, signed_in, missing, sent]).await;
+        assert_eq!(there, (false, missing.into()));
+
+        // Through a jump host, which let the person in.
+        let jumped = [signs_in, signed_in, connects];
+        assert!(!said(&jumped).await.0);
+        assert!(said(&[&jumped[..], &[signs_in, offers]].concat()).await.0);
+
+        let remote = RemoteEndpoint::new("devbox").unwrap();
+        let timed_out = |signing_in| remote.failed(None, None, signing_in, "").to_string();
+        assert_eq!(
+            [false, true].map(timed_out),
+            [
+                "devbox did not answer within 60 seconds",
+                "the sign-in to devbox did not finish within 60 seconds"
+            ]
+        );
     }
 
     /// As in a program that ignores `SIGCHLD`: the system may give the number

@@ -318,15 +318,18 @@ for session in server.list_sessions().await? {
   connection for that session, and fails with `UnknownSession` without it.
 - Both ends give up after 30 seconds without a word from the other. The next
   call connects again.
-- `Error::Remote` says what is missing: `ssh` failed, the server has no
-  `clast-browser`, one from before `bridge` or `--newest-picture`, or a
+- `Error::Remote` says what is missing: `ssh` did not reach the server
+  (`Ssh`), the sign-in was refused or did not finish within a minute
+  (`SignIn`), the server has no `clast-browser`, one from before `bridge` or `--newest-picture`, or a
   service that shares no protocol with this SDK. The SDK never starts, stops
   or replaces a service there. The bridge does what every command there does.
 
 The app keeps the servers you add in `<state-dir>/shell-servers.json`. It
 asks each for its sessions every 5 seconds, and one that fails less often, up
-to once a minute. It has one connection per server for all windows, and one
-more while you control a tab. It never hosts a workspace or your profile there.
+to once a minute. After a sign-in that failed it waits 30 minutes, unless you
+choose **Try again** or open the list. It has one connection per server for all
+windows, and one more while you control a tab. It never hosts a workspace or
+your profile there.
 
 ### Settings
 

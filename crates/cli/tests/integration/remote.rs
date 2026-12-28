@@ -386,6 +386,18 @@ async fn a_failed_ssh_is_told_with_what_it_said() {
     assert_eq!(reason, RemoteFailure::Ssh);
     assert_eq!(message, format!("ssh to me@server failed: {said}"));
 
+    let reached = "debug1: SSH2_MSG_SERVICE_ACCEPT received";
+    let denied = if cfg!(windows) {
+        ssh.script(&format!(
+            "echo {reached} 1>&2\r\necho denied 1>&2\r\nexit 255\r\n"
+        ))
+    } else {
+        ssh.script(&format!("echo '{reached}\ndenied' >&2\nexit 255\n"))
+    };
+    let (reason, message) = refused(&denied).await;
+    assert_eq!(reason, RemoteFailure::SignIn);
+    assert_eq!(message, "ssh to me@server failed: denied");
+
     let missing = RemoteEndpoint::new("server").unwrap();
     let missing = missing.with_ssh(ssh.dir.path().join("none"), [""; 0]);
     let (reason, message) = refused(&missing).await;
