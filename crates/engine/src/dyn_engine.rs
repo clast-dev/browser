@@ -274,6 +274,12 @@ macro_rules! context_methods {
     fn drive(tab: &$a TabId, input: &$a DriveInput) -> Result<Driven>;
     fn undo(tab: &$a TabId, input: &$a DriveInput) -> Result<Driven>;
     fn drive_popups(tab: &$a TabId, input: &$a DriveInput) -> Result<Driven>;
+    fn drive_press(
+        tab: &$a TabId,
+        input: &$a DriveInput,
+        press: Press,
+        popups: bool
+    ) -> Result<Driven>;
     fn frames(tab: &$a TabId) -> Result<FrameStream>;
     fn changes(tab: &$a TabId) -> Result<Changes>;
     fn viewport(tab: &$a TabId) -> Result<[f64; 2]>;

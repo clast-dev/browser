@@ -41,7 +41,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use clast_browser_sdk::{DriveInput, MAX_DRIVE_SCALE, Popup, WatchedDialogState};
+use clast_browser_sdk::{DriveInput, MAX_DRIVE_SCALE, Popup, Press, WatchedDialogState};
 use tokio::sync::mpsc;
 
 pub use state::{State, Step};
@@ -62,6 +62,8 @@ pub struct Frame {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Command {
     Input(DriveInput),
+    /// Input with another button than the left one, or with keys held.
+    Press(DriveInput, Press),
     /// Takes the tab for the person, with no input to its page.
     TakeControl,
     HandBack,
@@ -263,6 +265,22 @@ pub trait Drive: Send {
     /// Sends `input` to the page, first taking the tab if nobody drives it
     /// through here yet.
     fn send(&mut self, input: DriveInput) -> impl Future<Output = Result<Sent, DriveError>> + Send;
+
+    /// [`Drive::send`] for a press with another button than the left one, or
+    /// with keys held. A driver that does not tell the page of the keys
+    /// presses plainly.
+    fn send_press(
+        &mut self,
+        input: DriveInput,
+        press: Press,
+    ) -> impl Future<Output = Result<Sent, DriveError>> + Send {
+        async move {
+            match press.middle {
+                true => Ok(Sent::Unsupported),
+                false => self.send(input).await,
+            }
+        }
+    }
 
     /// Sends the tab to another page, or stops that.
     fn load(&mut self, input: DriveInput) -> impl Future<Output = Result<(), DriveError>> + Send {
@@ -608,7 +626,13 @@ impl Control {
         updates: &mut Vec<Update>,
     ) -> Option<Answered> {
         match command {
-            Command::Input(input) => return self.input(input, driver, updates).await,
+            Command::Input(input) => {
+                let plain = Press::default();
+                return self.input(input, plain, driver, updates).await;
+            }
+            Command::Press(input, press) => {
+                return self.input(input, press, driver, updates).await;
+            }
             Command::TakeControl => {
                 if !driver.driving() {
                     if let Err(error) = driver.take().await {
@@ -698,6 +722,7 @@ impl Control {
     async fn input(
         &mut self,
         input: DriveInput,
+        press: Press,
         driver: &mut impl Drive,
         updates: &mut Vec<Update>,
     ) -> Option<Answered> {
@@ -728,7 +753,11 @@ impl Control {
         if click {
             self.pressed_popup = None;
         }
-        let sent = match driver.send(input.clone()).await {
+        let sent = match press.is_plain() {
+            true => driver.send(input.clone()).await,
+            false => driver.send_press(input.clone(), press).await,
+        };
+        let sent = match sent {
             Ok(Sent::Unsupported) => {
                 updates.push(Update::Unsupported);
                 return None;

@@ -252,6 +252,7 @@ impl FakeTab {
             dialog,
             driving: self.connected,
             right_click: true,
+            middle_click: false,
             opening: self.opening,
             loading: self.opening,
         }
@@ -1177,6 +1178,31 @@ async fn a_right_click_the_service_does_not_know_is_not_sent_on() {
     let right_click = DriveInput::RightClick { x: 1.0, y: 1.0 };
     let state = drive_state(&mut tab, [Command::TakeControl, input(right_click)]).await;
     assert!(state.right_click_notice && state.driving);
+}
+
+#[tokio::test]
+async fn a_driver_without_the_keys_presses_plainly_and_never_the_wrong_button() {
+    let mut tab = FakeTab::default();
+    let click = DriveInput::Click {
+        x: 1.0,
+        y: 1.0,
+        count: 1,
+        extend: false,
+    };
+    let press = |middle| {
+        let press = Press {
+            middle,
+            platform: true,
+            shift: false,
+        };
+        Command::Press(click.clone(), press)
+    };
+    drive_state(&mut tab, [press(false), press(true)]).await;
+    let sent = tab
+        .calls
+        .iter()
+        .filter(|call| matches!(call, Call::Send(_)));
+    assert_eq!(sent.collect::<Vec<_>>(), [&Call::Send(click.clone())]);
 }
 
 #[tokio::test]

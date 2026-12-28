@@ -5,7 +5,7 @@
 use crate::host::BrowserApp;
 use crate::{
     AppAnswer, Client, DevServerProject, DriveInput, Error, ErrorBody, ErrorCode, Event,
-    GrantEntry, HistoryEntry, JoinGrant, JoinRole, JoinScope, Op, Popup, ProfileHost, Reply,
+    GrantEntry, HistoryEntry, JoinGrant, JoinRole, JoinScope, Op, Popup, Press, ProfileHost, Reply,
     Result, Screenshot, SecretValue, SessionInfo, Stats, StreamTransport, Tab, TabSummary,
     WaitingSession, Watch, WatchedDialogState, WorkspaceGrant, settings, unexpected,
 };
@@ -536,6 +536,7 @@ impl Browser<'_> {
             tab: tab.0.clone(),
             input,
             popups: false,
+            press: Press::default(),
         };
         self.0.done(op).await
     }
@@ -590,12 +591,14 @@ impl Browser<'_> {
                 dialog,
                 driving,
                 right_click,
+                middle_click,
                 opening,
                 loading,
             }) => Ok(WatchedDialogState {
                 dialog,
                 driving,
                 right_click,
+                middle_click,
                 opening,
                 loading: loading || opening,
             }),
@@ -627,11 +630,27 @@ impl Browser<'_> {
         tab: &Tab,
         input: DriveInput,
     ) -> Result<Option<Popup>> {
+        self.drive_press(session, tab, input, Press::default())
+            .await
+    }
+
+    /// Owner only: [`Browser::drive_popups`] for an input that `press` tells
+    /// more about: the middle button, or keys held with it. A service older
+    /// than this presses the left button plainly, so send the middle one only
+    /// for a tab with [`WatchedDialogState::middle_click`].
+    pub async fn drive_press(
+        self,
+        session: &str,
+        tab: &Tab,
+        input: DriveInput,
+        press: Press,
+    ) -> Result<Option<Popup>> {
         let op = Op::Drive {
             session: session.to_owned(),
             tab: tab.0.clone(),
             input,
             popups: true,
+            press,
         };
         match self.0.request(op).await? {
             Reply::Done => Ok(None),
@@ -650,6 +669,7 @@ impl Browser<'_> {
             tab: tab.0.clone(),
             input: DriveInput::Copy { cut },
             popups: false,
+            press: Press::default(),
         };
         match self.0.request(op).await? {
             Reply::Copied { text } => Ok(text),
@@ -669,6 +689,7 @@ impl Browser<'_> {
                 pressed: false,
             },
             popups: false,
+            press: Press::default(),
         };
         match self.0.request(op).await? {
             Reply::Cursor { cursor } => Ok(cursor),

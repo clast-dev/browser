@@ -93,6 +93,7 @@ agents. Your tabs stay open meanwhile.
 | Go somewhere | Type an address or a search, or pick a suggestion with the arrows and Enter or with the pointer. The start page lists the dev servers on this computer. |
 | Search a site directly | Add a search engine and a keyword in **Settings → Search**, then type the keyword and the query. |
 | Use the keyboard | Ctrl+T and Ctrl+W open and close a tab, Ctrl+Tab and Ctrl+Shift+Tab switch. Ctrl+L goes to the address, Alt+Left and Alt+Right through the history, and F5 or Ctrl+R reloads. |
+| Open a link in another tab | Ctrl+click or middle-click it: the tab waits behind the one you see. Shift+click or Ctrl+Shift+click shows it at once. |
 
 Your tabs and their sign-ins last until you quit the app or the service stops.
 Downloads and file pickers do not work in them yet, and you cannot annotate

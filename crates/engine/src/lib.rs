@@ -782,6 +782,16 @@ pub enum DriveInput {
     Stop,
 }
 
+/// How a press differs from a plain one of the left button.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Press {
+    /// The middle button, for [`DriveInput::Click`] only.
+    pub middle: bool,
+    /// Held with it: ⌘ on macOS and Ctrl elsewhere.
+    pub platform: bool,
+    pub shift: bool,
+}
+
 /// What [`Context::drive`] answers besides landing.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Driven {
@@ -2083,6 +2093,25 @@ pub trait Context: Send + Sync + 'static {
         input: &DriveInput,
     ) -> impl Future<Output = Result<Driven>> + Send {
         self.drive(tab, input)
+    }
+
+    /// [`Context::drive`], or with `popups` [`Context::drive_popups`], for an
+    /// input that `press` tells more about. An engine without this presses
+    /// plainly, and refuses the middle button.
+    fn drive_press(
+        &self,
+        tab: &TabId,
+        input: &DriveInput,
+        press: Press,
+        popups: bool,
+    ) -> impl Future<Output = Result<Driven>> + Send {
+        async move {
+            match (press.middle, popups) {
+                (true, _) => Err(EngineError::Unsupported(Capability::Drive)),
+                (_, true) => self.drive_popups(tab, input).await,
+                (_, false) => self.drive(tab, input).await,
+            }
+        }
     }
 
     /// Starts the tab's frame stream: a frame each time the page paints.

@@ -2666,13 +2666,16 @@ pub enum Op {
     /// Chromium would draw in no frame, keeps it closed and answers
     /// [`Reply::Popup`], and a date or time field keeps its picker closed.
     /// Without, popups open in the page as before; a service older than
-    /// the field ignores it.
+    /// the field ignores it. `press` says with which button and keys a press
+    /// was made; a service older than the field takes a plain left one.
     Drive {
         session: String,
         tab: String,
         input: DriveInput,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         popups: bool,
+        #[serde(default, skip_serializing_if = "Press::is_plain")]
+        press: Press,
     },
     /// The owner or the session's app grant ends its [`Op::Drive`] of the tab as
     /// [`Op::HandBack`] does: refs issued before are stale, and the watch
@@ -4507,6 +4510,32 @@ pub enum Gesture {
     Up { x: f64, y: f64 },
 }
 
+/// How a person's press in a tab they drive ([`Op::Drive`]) differs from a
+/// plain one of the left button. The page's mouse events carry the keys as
+/// held; no key goes down in the page, so none can stay down there.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Press {
+    /// The middle button, only with [`DriveInput::Click`] and only for a tab
+    /// whose [`Reply::WatchedDialog`] says `middle_click`: an older service
+    /// would press the left one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub middle: bool,
+    /// ⌘ on macOS and Ctrl elsewhere, for the page's platform, with
+    /// [`DriveInput::Click`], [`DriveInput::Down`] and [`DriveInput::Up`].
+    /// An engine that cannot say so presses plainly.
+    #[serde(default, rename = "mod", skip_serializing_if = "std::ops::Not::not")]
+    pub platform: bool,
+    /// Shift, as `mod`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shift: bool,
+}
+
+impl Press {
+    pub fn is_plain(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 /// What a person sends a tab they drive ([`Op::Drive`]), at points of the
 /// viewport in CSS pixels, not at elements.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -5238,6 +5267,9 @@ pub enum Reply {
         /// Whether the service understands the `right_click` drive input.
         #[serde(default)]
         right_click: bool,
+        /// Whether the tab takes a press of the middle button ([`Press`]).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        middle_click: bool,
         /// Whether the tab is loading another page that has not replaced
         /// this one yet. Chromium holds back input to this one meanwhile.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -6813,6 +6845,7 @@ mod tests {
                 extend: false,
             },
             popups,
+            press: Press::default(),
         };
         let plain = serde_json::to_value(drive(false)).unwrap();
         assert_eq!(plain.get("popups"), None, "{plain}");
@@ -6822,6 +6855,45 @@ mod tests {
         old.as_object_mut().unwrap().remove("popups");
         assert_eq!(serde_json::from_value::<Op>(old).unwrap(), drive(false));
         assert_eq!(serde_json::from_value::<Op>(opted).unwrap(), drive(true));
+    }
+
+    /// #1050: a service from before the field reads the plain click, and a
+    /// client from before it sends one.
+    #[test]
+    fn a_press_says_only_what_is_not_plain() {
+        let drive = |press| Op::Drive {
+            session: "s".into(),
+            tab: "t1".into(),
+            input: DriveInput::Down {
+                x: 1.0,
+                y: 2.0,
+                count: 1,
+            },
+            popups: false,
+            press,
+        };
+        let plain = serde_json::to_value(drive(Press::default())).unwrap();
+        assert_eq!(plain.get("press"), None, "{plain}");
+        let held = Press {
+            platform: true,
+            shift: true,
+            ..Press::default()
+        };
+        let mut sent = serde_json::to_value(drive(held)).unwrap();
+        assert_eq!(
+            sent["press"],
+            serde_json::json!({ "mod": true, "shift": true })
+        );
+        assert_eq!(
+            serde_json::from_value::<Op>(sent.clone()).unwrap(),
+            drive(held)
+        );
+        sent.as_object_mut().unwrap().remove("press");
+        assert_eq!(sent, plain);
+        assert_eq!(
+            serde_json::from_value::<Op>(plain).unwrap(),
+            drive(Press::default())
+        );
     }
 
     /// Every idle clock (tab unloading, engine sleep, session settling)

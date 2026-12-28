@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 use clast_browser_sdk::{
-    AnyEndpoint, Client, DialogKind, DriveInput, Error, ErrorCode, Tab, Watch, WatchFrame,
+    AnyEndpoint, Client, DialogKind, DriveInput, Error, ErrorCode, Press, Tab, Watch, WatchFrame,
     WatchedDialogState,
 };
 use tokio::time::timeout;
@@ -87,6 +87,7 @@ async fn sent(
     session: &str,
     tab: &Tab,
     input: DriveInput,
+    press: Press,
 ) -> Result<Sent, Error> {
     Ok(match input {
         DriveInput::Move {
@@ -100,7 +101,7 @@ async fn sent(
         }
         input => client
             .browser()
-            .drive_popups(session, tab, input)
+            .drive_press(session, tab, input, press)
             .await?
             .map_or(Sent::Done, Sent::Popup),
     })
@@ -137,7 +138,7 @@ impl Driver {
             self.client = Some(self.endpoint.driver().await?);
         }
         let client = self.client.as_mut().expect("connected above");
-        sent(client, &self.session, &self.tab, input).await
+        sent(client, &self.session, &self.tab, input, Press::default()).await
     }
 }
 
@@ -272,6 +273,7 @@ pub struct DialogDriver {
     dialog: Option<u64>,
     opening: bool,
     right_click: bool,
+    middle_click: bool,
     /// The service is from before watched dialogs: it is not asked again.
     legacy: bool,
 }
@@ -289,6 +291,7 @@ impl DialogDriver {
             dialog: None,
             opening: false,
             right_click: false,
+            middle_click: false,
             legacy: false,
         }
     }
@@ -303,6 +306,7 @@ impl DialogDriver {
     fn see(&mut self, watched: WatchedDialogState) -> WatchedDialogState {
         self.driving = watched.driving;
         self.right_click = watched.right_click;
+        self.middle_click = watched.middle_click;
         self.opening = watched.driving && watched.opening && watched.dialog.is_none();
         self.dialog = watched.dialog.as_ref().map(|open| open.id);
         watched
@@ -364,13 +368,21 @@ impl Drive for DialogDriver {
     }
 
     async fn send(&mut self, input: DriveInput) -> Result<Sent, DriveError> {
-        if matches!(input, DriveInput::RightClick { .. }) && !self.right_click {
+        self.send_press(input, Press::default()).await
+    }
+
+    async fn send_press(&mut self, input: DriveInput, press: Press) -> Result<Sent, DriveError> {
+        let unknown = match press.middle {
+            true => !self.middle_click,
+            false => matches!(input, DriveInput::RightClick { .. }) && !self.right_click,
+        };
+        if unknown {
             return Ok(Sent::Unsupported);
         }
         let Some(client) = &mut self.client else {
             return Ok(Sent::Done);
         };
-        let sent = sent(client, &self.session, &self.tab, input).await;
+        let sent = sent(client, &self.session, &self.tab, input, press).await;
         sent.map_err(|error| self.refused(error))
     }
 

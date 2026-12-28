@@ -6,7 +6,8 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{Read as _, Seek as _, Write as _};
 use std::path::Path;
-use std::sync::{LazyLock, Mutex, PoisonError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::Duration;
 
 use clast_browser_kit::tab_control::sdk::DialogDriver;
@@ -14,7 +15,7 @@ use clast_browser_kit::tab_control::{Drive, DriveError, Reach, Sent};
 use clast_browser_kit::tabs::Load;
 use clast_browser_kit::watched_input::SERVICE_STOPPED;
 use clast_browser_sdk::{
-    Client, DriveInput, Endpoint, Error, ErrorCode, Event, SessionInfo, SessionState, Tab,
+    Client, DriveInput, Endpoint, Error, ErrorCode, Event, Press, SessionInfo, SessionState, Tab,
     Viewport, WatchedDialogState, WorkspaceEngine, WorkspaceOptions,
 };
 use gpui::{App, Context, Entity, Global, Task, prelude::*};
@@ -162,7 +163,18 @@ pub(super) struct Workspace {
     pub endpoint: Endpoint,
 }
 
+/// Whether a tab that a page opens stays behind the shown one: the person's
+/// last press or key asked for that. The window says so before it sends the
+/// press.
+pub(super) type OpensBehind = Arc<AtomicBool>;
+
+pub(super) fn opens_behind(cx: &App) -> Option<OpensBehind> {
+    let own = cx.try_global::<Shared>()?;
+    Some(own.0.read(cx).opens_behind.clone())
+}
+
 pub(super) struct OwnTabs {
+    opens_behind: OpensBehind,
     endpoint: Endpoint,
     tasks: tokio::runtime::Handle,
     frame: Frame,
@@ -206,6 +218,7 @@ pub(super) fn own_tabs(
         })
         .detach();
         OwnTabs {
+            opens_behind: OpensBehind::default(),
             // A token in the environment is for one agent's workspace.
             endpoint: Endpoint {
                 token: None,
@@ -295,9 +308,10 @@ impl OwnTabs {
         let (tell, mut told) = mpsc::unbounded_channel();
         let running = WORKERS.subscribe();
         let endpoint = self.endpoint.clone();
+        let behind = self.opens_behind.clone();
         self.tasks.spawn(async move {
             let _running = running;
-            if let Err(why) = start(endpoint, asked, &tell).await {
+            if let Err(why) = start(endpoint, asked, &tell, &behind).await {
                 tell.send(Told::Ended(why)).ok();
             }
         });
@@ -389,6 +403,7 @@ async fn start(
     endpoint: Endpoint,
     asked: mpsc::UnboundedReceiver<Ask>,
     tell: &mpsc::UnboundedSender<Told>,
+    behind: &AtomicBool,
 ) -> Result<(), String> {
     tokio::select! {
         () = tell.closed() => return Ok(()),
@@ -398,7 +413,7 @@ async fn start(
                 .map_err(|error| failure(&error, &endpoint))?;
         }
     }
-    serve(endpoint, asked, tell).await
+    serve(endpoint, asked, tell, behind).await
 }
 
 /// Makes the workspace, carries out what the window asks and ends the
@@ -407,6 +422,7 @@ async fn serve(
     endpoint: Endpoint,
     asked: mpsc::UnboundedReceiver<Ask>,
     tell: &mpsc::UnboundedSender<Told>,
+    behind: &AtomicBool,
 ) -> Result<(), String> {
     let mut kept = match &endpoint.state_dir {
         Some(dir) => Kept::take_soon(dir).await,
@@ -424,7 +440,7 @@ async fn serve(
     tell.send(Told::Ready(own.id.clone(), person.clone())).ok();
     let ran = tokio::select! {
         () = tell.closed() => Ok(()),
-        ran = run(&person, asked, tell) => ran,
+        ran = run(&person, asked, tell, behind) => ran,
     };
     match &mut kept {
         Some(kept) => kept.end(&endpoint).await,
@@ -471,6 +487,7 @@ async fn run(
     person: &Endpoint,
     mut asked: mpsc::UnboundedReceiver<Ask>,
     tell: &mpsc::UnboundedSender<Told>,
+    behind: &AtomicBool,
 ) -> Result<(), ActionError> {
     let mut session = Session::connect(person).await?;
     session.refresh_dev_servers();
@@ -508,7 +525,9 @@ async fn run(
                     Event::TabOpened { tab, .. } => Some(Tab(tab.clone())),
                     _ => None,
                 };
-                let by_page = by_page.filter(|tab| session.tabs().get(tab).is_none());
+                let by_page = by_page
+                    .filter(|tab| session.tabs().get(tab).is_none())
+                    .filter(|_| !behind.load(Ordering::Acquire));
                 session.apply_event(&event).await?;
                 if let Some(tab) = by_page {
                     refusal(act(&mut session, &TabCommand::Select(tab)).await)?;
@@ -651,12 +670,16 @@ impl Drive for OwnDriver {
     }
 
     async fn send(&mut self, input: DriveInput) -> Result<Sent, DriveError> {
+        self.send_press(input, Press::default()).await
+    }
+
+    async fn send_press(&mut self, input: DriveInput, press: Press) -> Result<Sent, DriveError> {
         match input {
             DriveInput::Down { .. } => self.pressed = true,
             DriveInput::Up { .. } | DriveInput::Click { .. } => self.pressed = false,
             _ => {}
         }
-        self.drive.send(input).await
+        self.drive.send_press(input, press).await
     }
 
     async fn load(&mut self, input: DriveInput) -> Result<(), DriveError> {
@@ -841,6 +864,7 @@ pub(super) mod tests {
             told: UnboundedReceiver<Told>,
             workspace: Workspace,
             running: tokio::task::JoinHandle<Result<(), String>>,
+            behind: OpensBehind,
         }
 
         impl Worker {
@@ -848,7 +872,10 @@ pub(super) mod tests {
                 let (asks, asked) = mpsc::unbounded_channel();
                 let (tell, mut told) = mpsc::unbounded_channel();
                 let service = endpoint.clone();
-                let running = tokio::spawn(async move { serve(service, asked, &tell).await });
+                let behind = OpensBehind::default();
+                let opens = behind.clone();
+                let running =
+                    tokio::spawn(async move { serve(service, asked, &tell, &opens).await });
                 let Some(Told::Ready(id, endpoint)) = told.recv().await else {
                     panic!("no workspace");
                 };
@@ -857,6 +884,7 @@ pub(super) mod tests {
                     told,
                     workspace: Workspace { id, endpoint },
                     running,
+                    behind,
                 }
             }
 
@@ -1063,6 +1091,79 @@ pub(super) mod tests {
                 }
             });
             url
+        }
+
+        /// #1050: the tab of a click with Ctrl held or the middle button waits
+        /// behind the shown one.
+        #[tokio::test]
+        async fn a_link_opens_its_tab_behind_or_in_front_as_the_person_asks() {
+            let (_daemon, endpoint) = daemon::start().await;
+            let mut worker = Worker::start(&endpoint).await;
+            let frame = worker.act(TabCommand::Open(None)).await;
+            let shown = frame.active().unwrap().tab.clone();
+            let person = worker.workspace.endpoint.clone();
+            let id = worker.workspace.id.clone();
+            let mut driver = OwnDriver::new(person, id, shown.clone());
+            driver.take().await.unwrap();
+            let url = serve_page("<title>ready</title><a href=/ style=position:fixed;inset:0>a");
+            driver.load(DriveInput::Navigate { url }).await.unwrap();
+            let mut next = async |frame: &mut Frame| {
+                let told = timeout(Duration::from_secs(20), worker.told.recv()).await;
+                if let Some(Told::Changed(changed)) = told.expect("a change") {
+                    *frame = *changed;
+                }
+            };
+            let mut frame = frame;
+            while frame.active().unwrap().title != "ready" {
+                next(&mut frame).await;
+            }
+            // The page takes no click before it is drawn.
+            let loaded = timeout(Duration::from_secs(20), async {
+                loop {
+                    let state = driver.watched(true).await.unwrap().unwrap();
+                    if !state.loading {
+                        return state;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            });
+            assert!(loaded.await.expect("the page").middle_click);
+
+            let click = DriveInput::Click {
+                x: 50.,
+                y: 50.,
+                count: 1,
+                extend: false,
+            };
+            let press = |middle, platform, shift| Press {
+                middle,
+                platform,
+                shift,
+            };
+            for (tabs, press, behind) in [
+                (2, press(false, true, false), true),
+                (3, press(true, false, false), true),
+                (4, press(false, false, true), false),
+            ] {
+                // The window says so before each press.
+                worker.behind.store(behind, Ordering::Release);
+                driver.send_press(click.clone(), press).await.unwrap();
+                while frame.tabs().len() < tabs {
+                    next(&mut frame).await;
+                }
+                let made = frame.tabs().last().unwrap().tab.clone();
+                if !behind {
+                    while frame.active().unwrap().tab != made {
+                        next(&mut frame).await;
+                    }
+                }
+                // The next change of the new tab comes after its choice.
+                while frame.tabs().last().unwrap().title != "ready" {
+                    next(&mut frame).await;
+                }
+                let active = &frame.active().unwrap().tab;
+                assert_eq!(*active, if behind { shown.clone() } else { made });
+            }
         }
 
         #[tokio::test]

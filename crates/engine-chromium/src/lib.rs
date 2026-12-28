@@ -51,13 +51,14 @@ use clast_browser_engine::{
     CookieKey, Described, Dialog, DialogKind, DriveInput, Driven, ElementShot, Engine, EngineError,
     FrameStream, HeldKey, InspectOptions, InspectTarget, Inspected, InspectedPlace, Located,
     MediaFeatures, Messages, NetworkRequest, PageScripts, PageSnapshot, PickedRefs, PointFrame,
-    Pointer, Recorded, Recording, ReducedMotion, RequestDetails, RequestRules, ResponseBody,
+    Pointer, Press, Recorded, Recording, ReducedMotion, RequestDetails, RequestRules, ResponseBody,
     Result, Screenshot, ScriptQuery, SearchLink, SelectedOption, SetupItem, SignInState, SiteData,
     StreamFrame, TabEvent, TabEventKind, TabId, TabInfo, TabLifecycle, TabLifecycleEvent,
     TabObserver, TabStats, TestSetup, TraceSummary, Traffic, TrafficPoint, UploadFile, Usage,
     Viewport, anchor_expression, describe_expression, from_page_json, inspect_expression,
     parse_inspected,
 };
+use clast_browser_engine::{CONTROL, META, SHIFT};
 use clast_browser_engine::{passwords, popup};
 use futures_util::future::join_all;
 use serde_json::{Value, json};
@@ -732,6 +733,7 @@ impl Chromium {
             lifecycle: TabLifecycle::default(),
             openers: std::sync::Mutex::default(),
             attached: std::sync::Mutex::default(),
+            own_pages: std::sync::Mutex::default(),
             settling: Default::default(),
             traced: std::sync::Mutex::default(),
             certificates: Arc::default(),
@@ -792,6 +794,8 @@ mod shared {
         /// that opens a popup and closes before a scan still names it. Never
         /// locked across an await.
         pub(crate) attached: std::sync::Mutex<Option<Vec<Attached>>>,
+        /// The blank pages [`Shared::create_target`] makes.
+        pub(crate) own_pages: std::sync::Mutex<OwnPages>,
         /// While popups are adopted: who waits until each popup there is now
         /// is a tab or refused ([`ChromiumContext::settle_popups`]).
         pub(crate) settling: std::sync::OnceLock<
@@ -2644,6 +2648,7 @@ impl Shared {
                 cdp.send_and_forget(None, "Target.closeTarget", json!({ "targetId": target }));
             }
         });
+        let making = MakingPage::new(&self.own_pages);
         let target = self
             .cdp
             .call_creating(
@@ -2654,7 +2659,9 @@ impl Shared {
             )
             .await
             .map_err(engine)?;
-        str_field(&target, "targetId")
+        let target = str_field(&target, "targetId")?;
+        making.made(&target);
+        Ok(target)
     }
 
     /// Has the browser close the page `target`, and sees to it that it does.
@@ -4945,6 +4952,26 @@ impl Shared {
     }
 }
 
+/// `input` as a running pick takes it: only the left button picks.
+fn picked_by(input: &DriveInput, press: Press) -> std::borrow::Cow<'_, DriveInput> {
+    match input {
+        DriveInput::Click { at, .. } if press.middle => {
+            std::borrow::Cow::Owned(DriveInput::RightClick { at: *at })
+        }
+        input => std::borrow::Cow::Borrowed(input),
+    }
+}
+
+/// The keys held with `press`, as CDP's `modifiers`.
+fn keys_of(press: Press) -> u8 {
+    let platform = match (press.platform, cfg!(target_os = "macos")) {
+        (false, _) => 0,
+        (true, true) => META,
+        (true, false) => CONTROL,
+    };
+    platform | if press.shift { SHIFT } else { 0 }
+}
+
 /// How long adoption remembers a new popup until a scan decides on it
 /// ([`ChromiumContext::adopt_popups`]); the scan follows within
 /// milliseconds.
@@ -4977,6 +5004,38 @@ type Answers = std::pin::Pin<Box<dyn Future<Output = Result<()>> + Send>>;
 /// The replies still to come to the setup of a tab that a page opened, and
 /// whether it asked for certificate errors ([`Shared::finish_setup`]).
 type Setup = (Answers, bool);
+
+/// The pages this service makes itself. Like one that a click with Ctrl held
+/// opens, the browser names no opener for them.
+#[derive(Default)]
+struct OwnPages {
+    /// Calls under way, whose page may be there already.
+    making: usize,
+    made: Vec<(String, Instant)>,
+}
+
+/// One call of [`OwnPages::making`], also when it is dropped midway.
+struct MakingPage<'a>(&'a std::sync::Mutex<OwnPages>);
+
+impl<'a> MakingPage<'a> {
+    fn new(own: &'a std::sync::Mutex<OwnPages>) -> Self {
+        own.lock().unwrap_or_else(|e| e.into_inner()).making += 1;
+        Self(own)
+    }
+
+    fn made(&self, target: &str) {
+        let mut own = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        // Nobody takes an older one for a link's any more.
+        own.made.retain(|(_, at)| at.elapsed() < POPUP_HEARD_FOR);
+        own.made.push((target.to_owned(), Instant::now()));
+    }
+}
+
+impl Drop for MakingPage<'_> {
+    fn drop(&mut self) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).making -= 1;
+    }
+}
 
 /// A tab attached since adoption last looked: its target, id, session and
 /// passwords.
@@ -5013,6 +5072,15 @@ struct Opens {
     /// Sessions the browser attached for pages that are no popup, and
     /// popups nobody decided on: they wait to be resumed and let go.
     unwanted: Vec<String>,
+    /// Each link that asked for a new tab or window ([`cdp::LINK_OPENS`]) and
+    /// got none yet: its page's session, whether a click or key allowed it,
+    /// and when.
+    links: Vec<(String, bool, Instant)>,
+    /// The pages of the context made with no opener: such a link's, or one of
+    /// [`OwnPages`].
+    lone: Vec<(u64, String, Instant)>,
+    /// The ones of them held before their first script, as in `paused`.
+    lone_paused: HashMap<String, (String, Instant)>,
 }
 
 impl Opens {
@@ -5041,17 +5109,23 @@ impl Opens {
                 if !waiting || info["browserContextId"].as_str() != Some(&self.context) {
                     return false;
                 }
+                let paused = (session.to_owned(), Instant::now());
                 if info["openerId"].is_string() {
-                    let paused = (session.to_owned(), Instant::now());
                     (self.paused).insert(target.to_owned(), paused);
+                } else if !self.links.is_empty() {
+                    (self.lone_paused).insert(target.to_owned(), paused);
                 } else {
                     self.unwanted.push(session.to_owned());
                 }
                 true
             }
             // A refused popup is gone: a scan reports it.
-            ("Target.targetDestroyed", None) => (e.params["targetId"].as_str())
-                .is_some_and(|target| self.refused.contains_key(target)),
+            ("Target.targetDestroyed", None) => {
+                let gone = e.params["targetId"].as_str().unwrap_or_default();
+                self.lone.retain(|(_, target, _)| target != gone);
+                self.lone_paused.remove(gone);
+                self.refused.contains_key(gone)
+            }
             ("Page.windowOpen", Some(session)) => {
                 let allowed = e.params["userGesture"] == true;
                 (self.opens).push((self.next, session.clone(), allowed, Instant::now()));
@@ -5069,11 +5143,70 @@ impl Opens {
                         Instant::now(),
                         None,
                     ));
+                } else if let Some(target) = info["targetId"].as_str()
+                    && info["type"] == "page"
+                    && info["browserContextId"].as_str() == Some(&self.context)
+                    // One made before anybody listened has an address.
+                    && info["url"] == ""
+                {
+                    (self.lone).push((self.next, target.to_owned(), Instant::now()));
                 }
+                true
+            }
+            (cdp::LINK_OPENS, Some(session)) => {
+                let allowed = e.params["userGesture"] == true;
+                (self.links).push((session.clone(), allowed, Instant::now()));
                 true
             }
             _ => false,
         }
+    }
+
+    /// Lets go of the pages this service made.
+    fn leave_own(&mut self, own: &OwnPages) {
+        self.lone
+            .retain(|(_, target, _)| own.made.iter().all(|(made, _)| made != target));
+        for (made, _) in &own.made {
+            let paused = self.lone_paused.remove(made);
+            self.unwanted.extend(paused.map(|(session, _)| session));
+        }
+    }
+
+    /// Makes a popup of each page that a link opened with no opener, for the
+    /// tab with the link. True when another scan must tell.
+    fn match_links(&mut self, own: &OwnPages) -> bool {
+        self.leave_own(own);
+        self.forget_old_links();
+        if self.links.is_empty() || self.lone.is_empty() {
+            return false;
+        }
+        if own.making > 0 {
+            return true;
+        }
+        // Links of two tabs at once: nothing says which page is whose.
+        let first = self.links[0].0.clone();
+        if self.links.iter().any(|(session, ..)| *session != first) {
+            self.links
+                .iter_mut()
+                .for_each(|(_, allowed, _)| *allowed = false);
+        }
+        let pages = self.links.len().min(self.lone.len());
+        for ((session, allowed, _), (n, target, at)) in
+            self.links.drain(..pages).zip(self.lone.drain(..pages))
+        {
+            let opener = self
+                .known
+                .iter()
+                .find(|(_, (_, known, ..))| *known == session);
+            let (opener, id) = opener.map_or_else(Default::default, |(target, (id, ..))| {
+                (target.clone(), Some(id.clone()))
+            });
+            let paused = self.lone_paused.remove_entry(&target);
+            self.paused.extend(paused);
+            let decided = Some(id.filter(|_| allowed));
+            self.created.push((n, target, opener, at, decided));
+        }
+        false
     }
 
     /// Notes tab `id` live on `target` with `session`, and what its password
@@ -5209,12 +5342,25 @@ impl Opens {
         allowed.then_some(id)
     }
 
+    fn forget_old_links(&mut self) {
+        self.links.retain(|(.., at)| at.elapsed() < POPUP_HEARD_FOR);
+        self.lone.retain(|(.., at)| at.elapsed() < POPUP_HEARD_FOR);
+    }
+
     fn forget_old(&mut self) {
+        self.forget_old_links();
         let now = Instant::now();
         let fresh = |at: &Instant, within| now.duration_since(*at) < within;
         // A popup no decision came for must not wait for ever.
         let unwanted = &mut self.unwanted;
         self.paused.retain(|_, (session, at)| {
+            let keep = fresh(at, POPUP_HEARD_FOR);
+            if !keep {
+                unwanted.push(std::mem::take(session));
+            }
+            keep
+        });
+        self.lone_paused.retain(|_, (session, at)| {
             let keep = fresh(at, POPUP_HEARD_FOR);
             if !keep {
                 unwanted.push(std::mem::take(session));
@@ -5404,6 +5550,7 @@ impl ChromiumContext {
     ) -> Result<bool> {
         use tokio::sync::broadcast::error::TryRecvError;
         // A tab being opened waits for this before its first script.
+        opens.leave_own(&self.own_pages());
         self.let_go(opens).await;
         let reply = self
             .cdp
@@ -5428,29 +5575,15 @@ impl ChromiumContext {
         while let Ok(e) = discovery.held.try_recv() {
             again |= opens.hear(&e);
         }
+        opens.leave_own(&self.own_pages());
         self.let_go(opens).await;
+        self.note_live(opens).await;
+        again |= opens.match_links(&self.own_pages());
         let seen = &mut discovery.seen;
         let mut popups = opens.undecided(&reply, &self.context, seen)?;
         // A close that timed out, or a failed open's own, may have run.
         for opener in opens.refused_gone(&reply) {
             self.report_refused(&opener).await;
-        }
-        let attached = (self.attached.lock().unwrap_or_else(|e| e.into_inner()))
-            .as_mut()
-            .map(std::mem::take)
-            .unwrap_or_default();
-        for (target, id, session, held) in attached {
-            opens.live(&target, id, session, held);
-        }
-        for (id, slot) in self.tabs.lock().await.iter() {
-            if let Slot::Live(t) = slot {
-                opens.live(
-                    &t.target,
-                    TabId(id.clone()),
-                    t.session.clone(),
-                    held(&t.log),
-                );
-            }
         }
         // In the order they were made: a popup's opener that is a popup
         // itself is a tab before its own popup is decided.
@@ -5522,6 +5655,31 @@ impl ChromiumContext {
         opens.forget_old();
         self.let_go(opens).await;
         Ok(again)
+    }
+
+    fn own_pages(&self) -> std::sync::MutexGuard<'_, OwnPages> {
+        self.own_pages.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Tells `opens` of the tabs there are and were since the last call.
+    async fn note_live(&self, opens: &mut Opens) {
+        let attached = (self.attached.lock().unwrap_or_else(|e| e.into_inner()))
+            .as_mut()
+            .map(std::mem::take)
+            .unwrap_or_default();
+        for (target, id, session, held) in attached {
+            opens.live(&target, id, session, held);
+        }
+        for (id, slot) in self.tabs.lock().await.iter() {
+            if let Slot::Live(t) = slot {
+                opens.live(
+                    &t.target,
+                    TabId(id.clone()),
+                    t.session.clone(),
+                    held(&t.log),
+                );
+            }
+        }
     }
 
     async fn report_refused(&self, opener: &TabId) {
@@ -5633,16 +5791,22 @@ impl ChromiumContext {
     /// long. So input to the page is dropped then, a release is sent without
     /// waiting, and input already on its way stops waiting once the load
     /// starts.
-    async fn drive_input(&self, tab: &TabId, input: &DriveInput, popups: bool) -> Result<Driven> {
+    async fn drive_input(
+        &self,
+        tab: &TabId,
+        input: &DriveInput,
+        press: Press,
+        popups: bool,
+    ) -> Result<Driven> {
         use DriveInput as D;
         if matches!(
             input,
             D::Back | D::Forward | D::Navigate(_) | D::Reload | D::Stop | D::Scale(_)
         ) {
-            return self.send_input(tab, input, popups).await;
+            return self.send_input(tab, input, press, popups).await;
         }
         let live = self.tab(tab).await?;
-        if self.pick_takes(&live, input).await? {
+        if self.pick_takes(&live, &picked_by(input, press)).await? {
             return Ok(Driven::Done);
         }
         // Without waiting, a hover answers the plain arrow.
@@ -5667,6 +5831,7 @@ impl ChromiumContext {
                 json!({
                     "type": "mouseReleased", "x": x, "y": y,
                     "button": "left", "buttons": 0, "clickCount": count,
+                    "modifiers": keys_of(press),
                 }),
             )),
             // Cancelling with none open would delete the selection.
@@ -5679,11 +5844,11 @@ impl ChromiumContext {
                 // Chromium holds back no copy, and a cut that deleted the
                 // selection must say its text. The key that deletes stops
                 // waiting by itself.
-                return self.send_input(tab, input, popups).await;
+                return self.send_input(tab, input, press, popups).await;
             }
             let opened = live.revision.opened();
             tokio::select! {
-                driven = self.send_input(tab, input, popups) => return driven,
+                driven = self.send_input(tab, input, press, popups) => return driven,
                 () = opened => {}
             }
             if matches!(input, D::Compose { text, .. } if !text.is_empty()) {
@@ -5759,7 +5924,13 @@ impl ChromiumContext {
         Ok(())
     }
 
-    async fn send_input(&self, tab: &TabId, input: &DriveInput, popups: bool) -> Result<Driven> {
+    async fn send_input(
+        &self,
+        tab: &TabId,
+        input: &DriveInput,
+        press: Press,
+        popups: bool,
+    ) -> Result<Driven> {
         if let DriveInput::Paste(text) = input {
             let tab = self.tab(tab).await?;
             let _busy = tab.turn_on_any_page().await?;
@@ -5812,7 +5983,7 @@ impl ChromiumContext {
             return Err(loads_again());
         }
         // One that started since `drive_input` asked.
-        if self.pick_takes_now(&tab, input).await? {
+        if self.pick_takes_now(&tab, &picked_by(input, press)).await? {
             return Ok(Driven::Done);
         }
         let loads = match input {
@@ -5848,13 +6019,22 @@ impl ChromiumContext {
             _ => None,
         };
         let mouse = "Input.dispatchMouseEvent";
+        let modifiers = keys_of(press);
         match input {
             DriveInput::Click {
                 at: [x, y], count, ..
             } => {
-                let button = |kind| json!({ "type": kind, "x": x, "y": y, "button": "left", "clickCount": count });
+                let name = if press.middle { "middle" } else { "left" };
+                let button = |kind| {
+                    json!({
+                        "type": kind, "x": x, "y": y,
+                        "button": name, "clickCount": count, "modifiers": modifiers,
+                    })
+                };
                 self.call(&tab, mouse, json!({ "type": "mouseMoved", "x": x, "y": y }))
                     .await?;
+                // The middle button opens no menu.
+                let popups = popups && !press.middle;
                 let armed = self.arm(&tab, popups, true, Some([*x, *y])).await;
                 let clicked = async {
                     // A press is always followed by a release, so a dropped
@@ -5910,6 +6090,7 @@ impl ChromiumContext {
                 let press = json!({
                     "type": "mousePressed", "x": x, "y": y,
                     "button": "left", "buttons": 1, "clickCount": count,
+                    "modifiers": modifiers,
                 });
                 let pressed = self.call(&tab, mouse, press).await.map(drop);
                 if pressed.is_ok() {
@@ -5935,6 +6116,7 @@ impl ChromiumContext {
                 let release = json!({
                     "type": "mouseReleased", "x": x, "y": y,
                     "button": "left", "buttons": 0, "clickCount": count,
+                    "modifiers": modifiers,
                 });
                 // A color input opens its picker on the click; the menu a
                 // press answered stays open.
@@ -8107,11 +8289,23 @@ impl Context for ChromiumContext {
     }
 
     async fn drive(&self, tab: &TabId, input: &DriveInput) -> Result<Driven> {
-        self.drive_input(tab, input, false).await
+        let plain = Press::default();
+        self.drive_input(tab, input, plain, false).await
     }
 
     async fn drive_popups(&self, tab: &TabId, input: &DriveInput) -> Result<Driven> {
-        self.drive_input(tab, input, true).await
+        let plain = Press::default();
+        self.drive_input(tab, input, plain, true).await
+    }
+
+    async fn drive_press(
+        &self,
+        tab: &TabId,
+        input: &DriveInput,
+        press: Press,
+        popups: bool,
+    ) -> Result<Driven> {
+        self.drive_input(tab, input, press, popups).await
     }
 
     async fn frames(&self, tab: &TabId) -> Result<FrameStream> {
@@ -11540,6 +11734,84 @@ mod tests {
         let context = Arc::new(chromium.create_context().await.unwrap());
         context.set_max_loaded_tabs(Some(max)).unwrap();
         (chromium, context)
+    }
+
+    /// #1050: a link's page names no opener, and neither do the pages this
+    /// service makes, those from before anybody listened and those gone again.
+    #[test]
+    fn a_page_without_an_opener_belongs_to_the_link_that_asked_for_it() {
+        let event = |session: Option<&str>, method: &str, params: Value| cdp::Event {
+            session: session.map(str::to_owned),
+            method: method.into(),
+            params,
+        };
+        let link = |session: &str, allowed: bool| {
+            let params = json!({ "userGesture": allowed });
+            event(Some(session), cdp::LINK_OPENS, params)
+        };
+        let created = |target: &str, url: &str| {
+            let info = json!({
+                "targetId": target, "type": "page", "url": url, "browserContextId": "c",
+            });
+            let params = json!({ "targetInfo": info });
+            event(None, "Target.targetCreated", params)
+        };
+        let destroyed = |target: &str| {
+            let params = json!({ "targetId": target });
+            event(None, "Target.targetDestroyed", params)
+        };
+        let tab = |id: &str| Some(TabId(id.into()));
+        let none = OwnPages::default();
+        let mut opens = Opens::new("c");
+        opens.live("page-a", TabId("t1".into()), "a".into(), Default::default());
+        opens.live("page-b", TabId("t2".into()), "b".into(), Default::default());
+
+        for heard in [
+            created("before", "about:blank"),
+            created("gone", ""),
+            destroyed("gone"),
+            created("own", ""),
+            link("a", true),
+            created("clicked", ""),
+        ] {
+            opens.hear(&heard);
+        }
+        // The page of a call under way can be there before its reply.
+        let making = OwnPages {
+            making: 1,
+            ..OwnPages::default()
+        };
+        assert!(opens.match_links(&making), "looks again");
+        assert!(!opens.heard("clicked"));
+        let own = OwnPages {
+            making: 0,
+            made: vec![("own".into(), Instant::now())],
+        };
+        assert!(!opens.match_links(&own));
+        assert_eq!(opens.allowed("clicked"), tab("t1"));
+        for other in ["before", "gone", "own"] {
+            assert!(!opens.heard(other), "{other}");
+        }
+
+        // The page can come first, and a script's click opens nothing.
+        opens.hear(&created("early", ""));
+        assert!(!opens.match_links(&none) && !opens.heard("early"));
+        opens.hear(&link("b", false));
+        opens.match_links(&none);
+        assert_eq!((opens.heard("early"), opens.allowed("early")), (true, None));
+
+        // Nothing says which page is whose: no tab gets the other one's.
+        for heard in [
+            link("a", true),
+            link("b", true),
+            created("first", ""),
+            created("second", ""),
+        ] {
+            opens.hear(&heard);
+        }
+        opens.match_links(&none);
+        assert_eq!(opens.allowed("first"), None);
+        assert_eq!(opens.allowed("second"), None);
     }
 
     /// #534: each popup takes the allowance of its own open and names

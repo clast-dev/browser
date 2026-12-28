@@ -46,6 +46,11 @@ public static class Desk {
   static void Button(int x, int y, uint down) { Move(x, y); mouse_event(down, 0, 0, 0, IntPtr.Zero); Thread.Sleep(30); mouse_event(down * 2, 0, 0, 0, IntPtr.Zero); Thread.Sleep(150); }
   public static void Click(int x, int y) { Button(x, y, 2); }
   public static void RightClick(int x, int y) { Button(x, y, 8); }
+  public static void MiddleClick(int x, int y) { Button(x, y, 0x20); }
+  // Clicks with the key held.
+  public static void ClickWith(int key, int x, int y) {
+    Key((byte)key, false); Thread.Sleep(30); Click(x, y); Key((byte)key, true); Thread.Sleep(60);
+  }
   public static void Wheel(int notches) { mouse_event(0x800, 0, 0, notches * 120, IntPtr.Zero); }
   static void Key(byte key, bool up) {
     uint extended = key == 0xA5 ? 1u : 0u;
@@ -382,6 +387,39 @@ try {
   [Desk]::Press(0x11, 0x57)
   Await 'Ctrl+W closes the tab' { $app.Refresh(); $app.MainWindowTitle -eq 'Clast Browser' -and -not (FindPage) } | Out-Null
   Capture 'own-closed'
+  # A link over its whole page. The new tab waits behind the shown one for Ctrl
+  # and the middle button, and shows at once for Shift.
+  $dir = New-Item -ItemType Directory "$state-links"
+  Set-Content "$dir/index.html" '<title>Links</title><a href="next.html" style="position:fixed;inset:0;font-size:40px">The next page</a>'
+  Set-Content "$dir/next.html" '<title>Next</title><h1>The next page</h1>'
+  $servers += Start-Process python -PassThru -WindowStyle Hidden -ArgumentList '-m', 'http.server', '18997', '--bind', '127.0.0.1', '--directory', "`"$dir`""
+  Await 'the page with a link is served' { Test-Connection 127.0.0.1 -TcpPort 18997 -Quiet } | Out-Null
+  [Desk]::Press(0x11, 0x54)
+  TypeAddress '127.0.0.1:18997'
+  [Desk]::Press(0x0D)
+  Await 'the page with a link opens' { $app.Refresh(); $app.MainWindowTitle -match '^Links' } 40 | Out-Null
+  Start-Sleep 1
+  $size = [Box]::new(); [void][Desk]::GetClientRect($script:window, [ref]$size); $at = Origin
+  $x = $at.X + [int]($size.R * 0.7); $y = $at.Y + [int]($size.B * 0.6)
+  foreach ($way in 'Ctrl+click', 'the middle button') {
+    if ($way -eq 'Ctrl+click') { [Desk]::ClickWith(0x11, $x, $y) } else { [Desk]::MiddleClick($x, $y) }
+    Start-Sleep 3
+    $app.Refresh()
+    Check "$way leaves the shown tab" ($app.MainWindowTitle -match '^Links') $app.MainWindowTitle
+    Capture "own-link-$($way -replace '\W', '-')"
+    [Desk]::Press(0x11, 0x09)
+    Await "$way opened the link behind it" { $app.Refresh(); $app.MainWindowTitle -match '^Next' } | Out-Null
+    [Desk]::Press(0x11, 0x57)
+    Await "the tab of $way closes" { $app.Refresh(); $app.MainWindowTitle -match '^Links' } | Out-Null
+    Start-Sleep 1
+  }
+  [Desk]::ClickWith(0x10, $x, $y)
+  Await 'Shift+click shows the tab of the link' { $app.Refresh(); $app.MainWindowTitle -match '^Next' } | Out-Null
+  Capture 'own-link-shift'
+  [Desk]::Press(0x11, 0x57)
+  Await 'the tab of Shift+click closes' { $app.Refresh(); $app.MainWindowTitle -match '^Links' } | Out-Null
+  [Desk]::Press(0x11, 0x57)
+  Await 'the page with a link closes' { $app.Refresh(); $app.MainWindowTitle -eq 'Clast Browser' } | Out-Null
   # Two servers that no scan has seen, on the last ports of the range. A new tab
   # starts a scan, unless one that waits for closed ports still runs.
   $sites = @(@{ Ip = '127.0.0.1'; Port = 9998 }, @{ Ip = '::1'; Port = 9999 })
@@ -461,7 +499,7 @@ try {
     Copy-Item "$state/service.log" "$out/service.log"
     Get-Content "$state/service.log" -Tail 40
   }
-  Remove-Item $state, "$state-site-*" -Recurse -Force -ErrorAction SilentlyContinue
+  Remove-Item $state, "$state-links", "$state-site-*" -Recurse -Force -ErrorAction SilentlyContinue
 }
 # The refused call above left its own exit code.
 exit 0

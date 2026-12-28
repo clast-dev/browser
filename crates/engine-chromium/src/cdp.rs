@@ -9,7 +9,7 @@ use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak, mpsc as std_mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use clast_browser_engine::passwords::{self, Passwords};
 use clast_browser_engine::request_rules::Rules;
@@ -261,6 +261,14 @@ struct Tracked {
     /// The session ended.
     detached: bool,
     intercept_picker: bool,
+    /// The last press or key, until the page opened a tab for it.
+    gesture: Option<Instant>,
+}
+
+impl Tracked {
+    fn take_gesture(&mut self) -> bool {
+        (self.gesture.take()).is_some_and(|at| at.elapsed() < GESTURE_LASTS)
+    }
 }
 
 /// The page that `session` belongs to: its own session, or that of one of
@@ -292,6 +300,26 @@ pub struct Shown {
 
 const ATTACHED: &str = "Target.attachedToTarget";
 
+/// A link sends its page somewhere, for a click with keys held or the middle
+/// button to a new tab or window. Chromium names no opener for that one, and
+/// does it for a click that a script made too.
+pub(crate) const LINK_OPENS: &str = "Page.frameRequestedNavigation";
+
+/// How long after a press or key a page may still open a tab for it, as in
+/// Chromium.
+const GESTURE_LASTS: Duration = Duration::from_secs(5);
+
+/// Whether the command is input that lets a page open a tab.
+fn is_gesture(method: &str, params: &Value) -> bool {
+    match (method, params["type"].as_str()) {
+        ("Input.dispatchMouseEvent", Some(kind)) => {
+            matches!(kind, "mousePressed" | "mouseReleased")
+        }
+        ("Input.dispatchKeyEvent", Some(kind)) => kind != "keyUp",
+        _ => false,
+    }
+}
+
 /// The writing end of the pipe.
 struct Commands {
     next_id: AtomicU64,
@@ -316,17 +344,11 @@ impl Commands {
         let _ = self.out.send(bytes);
     }
 
-    /// Whether somebody took the page in `params` that waits to be resumed.
-    fn held_page(&self, params: &Value) -> bool {
+    /// Whether somebody took `event`: a page that waits to be resumed, or a
+    /// link that asks for a page.
+    fn held_page(&self, event: &Event) -> bool {
         let mut takers = lock(&self.held_pages);
-        takers.retain(|taker| {
-            let event = Event {
-                session: None,
-                method: ATTACHED.to_owned(),
-                params: params.clone(),
-            };
-            taker.send(event).is_ok()
-        });
+        takers.retain(|taker| taker.send(event.clone()).is_ok());
         !takers.is_empty()
     }
 
@@ -428,6 +450,13 @@ impl Cdp {
         on_late: Option<Late>,
         timeout: Duration,
     ) -> Reply {
+        // Before it is sent, so that the reader finds it.
+        if let Some(session) = session
+            && is_gesture(method, &params)
+            && let Some(page) = page_of(&mut lock(&self.revisions), session)
+        {
+            page.gesture = Some(Instant::now());
+        }
         let id = self.commands.next_id.fetch_add(1, Ordering::Relaxed);
         let mut msg = json!({ "id": id, "method": method, "params": params });
         if let Some(s) = session {
@@ -620,6 +649,7 @@ impl Cdp {
             replaced: HashMap::new(),
             detached: false,
             intercept_picker: false,
+            gesture: None,
         };
         lock(&self.revisions).insert(session.to_owned(), tracked);
         Revision {
@@ -1365,8 +1395,31 @@ fn read_loop(
             if session.is_none()
                 && method == ATTACHED
                 && params["waitingForDebugger"] == true
-                && (commands.upgrade()).is_some_and(|commands| commands.held_page(&params))
+                && let Some(commands) = commands.upgrade()
             {
+                let event = Event {
+                    session: None,
+                    method: method.clone(),
+                    params: params.clone(),
+                };
+                if commands.held_page(&event) {
+                    continue;
+                }
+            }
+            if method == LINK_OPENS {
+                let new = matches!(params["disposition"].as_str(), Some("newTab" | "newWindow"));
+                let asks = session.filter(|_| new).and_then(|session| {
+                    let mut tracked = lock(&revisions);
+                    let page = page_of(&mut tracked, &session)?;
+                    Some(Event {
+                        session: Some(page.session.clone()),
+                        method,
+                        params: json!({ "userGesture": page.take_gesture() }),
+                    })
+                });
+                if let (Some(asks), Some(commands)) = (asks, commands.upgrade()) {
+                    commands.held_page(&asks);
+                }
                 continue;
             }
             // Recorded before any state below changes, so a caller that saw

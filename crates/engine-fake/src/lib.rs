@@ -15,8 +15,8 @@ use clast_browser_engine::{
     CloseReason, Context, Cookie, CookieCopy, CookieKey, Described, Dialog, DialogKind, DriveInput,
     Driven, EVENT_BUFFER, Engine, EngineError, FileActivity, FileOutcome, FrameStream, HeldKey,
     LoadState, Located, LoginBinding, LoginField, OverlayItem, OverlayPlacement, PageSnapshot,
-    PointFrame, Pointer, Popup, PopupOption, ProcessStats, Result, Screenshot, SelectedOption,
-    SignInState, StreamFrame, TabEvent, TabEventKind, TabId, TabInfo, TabLifecycle,
+    PointFrame, Pointer, Popup, PopupOption, Press, ProcessStats, Result, Screenshot,
+    SelectedOption, SignInState, StreamFrame, TabEvent, TabEventKind, TabId, TabInfo, TabLifecycle,
     TabLifecycleEvent, TabObserver, TabStats, UploadFile,
 };
 
@@ -1593,6 +1593,30 @@ impl Context for FakeContext {
 
     async fn drive_popups(&self, tab: &TabId, input: &DriveInput) -> Result<Driven> {
         self.drive_fake(tab, input, true).await
+    }
+
+    /// Logs `drive_press t1 middle mod shift`, with what applies, before the
+    /// input.
+    async fn drive_press(
+        &self,
+        tab: &TabId,
+        input: &DriveInput,
+        press: Press,
+        popups: bool,
+    ) -> Result<Driven> {
+        let told = [
+            (press.middle, "middle"),
+            (press.platform, "mod"),
+            (press.shift, "shift"),
+        ];
+        let told: Vec<_> = (told.iter())
+            .filter(|(on, _)| *on)
+            .map(|(_, name)| *name)
+            .collect();
+        if !told.is_empty() {
+            self.log(format!("drive_press {} {}", tab.0, told.join(" ")));
+        }
+        self.drive_fake(tab, input, popups).await
     }
 
     /// Only a driving context: one [`FAKE_JPEG`] frame. Logs
