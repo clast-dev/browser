@@ -206,6 +206,7 @@ pub async fn follow(
     loop {
         let asking = async {
             let answer = ask(&endpoint, &mut connected).await;
+            let refused = matches!(&answer, Answer::Failed(failure) if failure.sign_in);
             let pause = pause(&answer, &mut wait);
             answers.send_if_modified(|last| {
                 let changed = last.as_ref() != Some(&answer);
@@ -213,7 +214,13 @@ pub async fn follow(
                 changed || tell
             });
             tell = false;
-            tokio::time::sleep(pause).await;
+            // The person can sign in with a tab they watch there.
+            let signed_in = async {
+                while !refused || !endpoint.is_connected() {
+                    tokio::time::sleep(POLL_EVERY).await;
+                }
+            };
+            tokio::time::timeout(pause, signed_in).await.ok();
         };
         tokio::select! {
             () = answers.closed() => return,

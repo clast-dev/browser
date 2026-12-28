@@ -196,6 +196,14 @@ impl RemoteEndpoint {
         Some(login.trim().to_owned()).filter(|login| !login.is_empty())
     }
 
+    /// Whether the shared connection is there now, so that a call or a watch
+    /// signs in nobody. It opens none.
+    pub fn is_connected(&self) -> bool {
+        // Locked: another call connects right now.
+        let shared = self.shared.try_lock();
+        shared.is_ok_and(|shared| shared.as_ref().is_some_and(|client| !client.is_lost()))
+    }
+
     /// As [`Endpoint::list_sessions`].
     pub async fn list_sessions(&self) -> Result<Vec<SessionInfo>> {
         self.shared().await?.browser().list_sessions().await

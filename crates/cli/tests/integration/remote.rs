@@ -224,12 +224,15 @@ async fn a_lost_connection_is_opened_again_by_the_next_call() {
     let server = server().await;
     let ssh = Ssh::new();
     let remote = ssh.to(&server.state);
+    assert!(!remote.is_connected());
     let mut watch = remote.watch(&server.session, &server.tab).await.unwrap();
+    assert!(remote.is_connected());
     let pid = ssh.starts()[0].split(' ').next().unwrap().to_owned();
     // SAFETY: only signals the process this test started.
     unsafe { libc::kill(pid.parse().unwrap(), libc::SIGKILL) };
     let lost = async { while let Ok(Some(_)) = watch.next().await {} };
     timeout(SOON, lost).await.unwrap();
+    assert!(!remote.is_connected());
     remote.list_sessions().await.unwrap();
     assert_eq!(ssh.starts().len(), 2);
 }

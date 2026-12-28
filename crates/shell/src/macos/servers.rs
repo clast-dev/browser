@@ -824,6 +824,42 @@ mod tests {
         });
     }
 
+    /// Without the list no alert would come from there.
+    #[test]
+    fn after_a_refused_sign_in_the_list_goes_on_with_the_persons_next_one() {
+        let machine = Machine::new();
+        let refuses = machine.dir.path().join("refuses");
+        std::fs::write(&refuses, "").unwrap();
+        let script = format!(
+            r#"if [ -e '{}' ]; then
+                   echo 'debug1: SSH2_MSG_SERVICE_ACCEPT received' >&2
+                   exit 255
+               fi
+               [ "$1" = -G ] && exit
+               while [ "$1" != -- ]; do shift; done
+               exec /usr/bin/nc -U "$2""#,
+            refuses.display()
+        );
+        let endpoint = Server::new(&machine.name()).endpoint().unwrap();
+        let endpoint = endpoint.with_ssh("/bin/sh", ["-c", &script, "ssh"]);
+        machine.runtime.block_on(async {
+            let (answers, mut answered) = watch::channel(None);
+            tokio::spawn(follow(endpoint.clone(), Arc::default(), answers));
+            let mut answer = async |within| {
+                let changed = tokio::time::timeout(Duration::from_secs(within), answered.changed());
+                changed.await.ok()?.unwrap();
+                answered.borrow_and_update().clone()
+            };
+            let refused = answer(20).await;
+            assert!(matches!(refused, Some(Answer::Failed(failure)) if failure.sign_in));
+            std::fs::remove_file(&refuses).unwrap();
+            assert_eq!(answer(7).await, None, "it signs in by itself");
+            // As a tab does that the person watches there.
+            endpoint.list_sessions().await.unwrap();
+            assert!(matches!(answer(20).await, Some(Answer::Sessions { .. })));
+        });
+    }
+
     /// An Undo clicked right after End comes after it, and none of them, nor a
     /// watch, is about a session that got the id since it was listed.
     #[test]
