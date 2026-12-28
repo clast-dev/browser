@@ -14,6 +14,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::time::{Duration, Instant};
 
 use block2::RcBlock;
 use clast_browser_engine::{
@@ -81,9 +82,14 @@ pub(crate) struct DialogState {
     pending: RefCell<Option<Pending>>,
     /// Set while the tab closes: a dialog then is dismissed unseen.
     closed: Cell<bool>,
-    /// The page's `window.open` that runs now was put to this delegate.
-    asked: Cell<bool>,
+    /// When WebKit last asked about a window that a script opens. The page's
+    /// `window.open` returns right after that ([`RETURNS_WITHIN`]).
+    asked: Cell<Option<Instant>>,
 }
+
+/// How long after the answer a `window.open` is still the one that was asked
+/// about. The page may never tell of it: `document.open` opens windows too.
+const RETURNS_WITHIN: Duration = Duration::from_secs(1);
 
 define_class!(
     // SAFETY: NSObject permits subclassing. WebKit calls its UI delegate on
@@ -205,17 +211,17 @@ define_class!(
             _: &AnyObject,
         ) -> Option<Retained<WKWebView>> {
             let state = self.ivars();
-            // SAFETY: WebKit hands over a live action on the main thread.
-            // A link and a form have types of their own.
-            if unsafe { action.navigationType() } == WKNavigationType::Other {
-                state.asked.set(true);
-            }
             // A closing tab opens nothing.
             let popup = (!state.closed.get() && takes_gesture(action))
                 .then(|| crate::lifecycle::open_popup(self.mtm(), state.context, &state.tab, config))
                 .flatten();
             if popup.is_none() {
                 self.report_refused();
+            }
+            // SAFETY: WebKit hands over a live action on the main thread.
+            // A link and a form have types of their own.
+            if unsafe { action.navigationType() } == WKNavigationType::Other {
+                state.asked.set(Some(Instant::now()));
             }
             popup
         }
@@ -264,7 +270,7 @@ impl DialogDelegate {
             shown: watch::Sender::default(),
             pending: RefCell::default(),
             closed: Cell::new(false),
-            asked: Cell::new(false),
+            asked: Cell::new(None),
         });
         // SAFETY: the allocated NSObject is initialized exactly once.
         unsafe { msg_send![super(this), init] }
@@ -367,7 +373,8 @@ impl DialogDelegate {
     /// without that WebKit did not ask this delegate about was refused by the
     /// popup blocker. With `noopener` it returns none for a tab that opened.
     pub(crate) fn open_returned(&self, window: bool) {
-        if !self.ivars().asked.take() && !window {
+        let asked = self.ivars().asked.take();
+        if !window && asked.is_none_or(|at| at.elapsed() > RETURNS_WITHIN) {
             self.report_refused();
         }
     }

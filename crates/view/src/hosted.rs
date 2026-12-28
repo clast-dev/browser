@@ -980,18 +980,28 @@ impl HostedViews {
         self.drain_picks(&mut delivery, sender).await
     }
 
+    /// Reports the refused popups of pages that are tabs of the service by
+    /// now, before anything that came after them.
+    async fn send_refused(
+        &self,
+        refused: &mut VecDeque<TabId>,
+        sender: &HostSender,
+    ) -> clast_browser_sdk::Result<()> {
+        for page in std::mem::take(refused) {
+            match self.service_tab(&page) {
+                Some(tab) => sender.event(&tab, HostEvent::PopupRefused).await?,
+                None => refused.push_back(page),
+            }
+        }
+        Ok(())
+    }
+
     async fn drain_picks(
         &self,
         delivery: &mut Delivery,
         sender: &HostSender,
     ) -> clast_browser_sdk::Result<()> {
-        // Those of a page that is a tab by now go before its later events.
-        for page in std::mem::take(&mut delivery.refused) {
-            match self.service_tab(&page) {
-                Some(tab) => sender.event(&tab, HostEvent::PopupRefused).await?,
-                None => delivery.refused.push_back(page),
-            }
-        }
+        self.send_refused(&mut delivery.refused, sender).await?;
         for _ in 0..delivery.picks.len() {
             match delivery.picks.try_recv() {
                 Ok(event)
@@ -1017,6 +1027,7 @@ impl HostedViews {
                         TabEventKind::DialogOpened(_) | TabEventKind::Closed
                     ) {
                         self.drain_updates(&mut delivery.updates, sender).await?;
+                        self.send_refused(&mut delivery.refused, sender).await?;
                     }
                     self.relay_picker_event(event, sender).await?
                 }

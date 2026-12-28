@@ -209,6 +209,18 @@ async fn a_page_opens_one_tab_per_click_and_none_on_load(engine: &WebKitEngine) 
     );
     assert_eq!(context.list_tabs().await.unwrap().len(), 5);
 
+    // Nor does it for a frame that it reused.
+    let page = "data:text/html,<iframe name=report></iframe>\
+                <script>open('about:blank', 'report', 'noopener')</script>";
+    context.navigate(&many, page).await.unwrap();
+    assert_eq!(refused().await, [], "a frame that was reused");
+
+    // A page that rewrites its document takes the listeners of its window.
+    let page = "data:text/html,<script>onload = () => setTimeout(() => { document.open(); \
+                document.write('Rewritten'); document.close(); open('about:blank') })</script>";
+    context.navigate(&many, page).await.unwrap();
+    assert_eq!(refused().await, [many], "in a rewritten document");
+
     // A refused window leaves the page's own navigation alone.
     let leaving = context
         .open_tab(Some(&fixture_url("popup-form-while-leaving.html")))
