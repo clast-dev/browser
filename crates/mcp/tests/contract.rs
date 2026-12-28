@@ -4661,6 +4661,148 @@ async fn note_tools_require_acknowledgement_of_the_current_request() {
     assert!(answered.contains("(answered)"), "{answered}");
 }
 
+#[tokio::test]
+async fn linked_notes_on_one_element_share_an_answer_without_waking_the_agent_again() {
+    use clast_browser_sdk::{Client, NoteStatus};
+
+    let (browser, base) = (browser().await, fixtures().await);
+    let owner = std::fs::read_to_string(browser.state.path().join("owner-token")).unwrap();
+    let socket = browser.state.path().join("browser.sock");
+    let grant = Client::connect(&socket, &owner)
+        .await
+        .unwrap()
+        .create_workspace()
+        .await
+        .unwrap();
+    let mut person = Client::connect(&socket, &grant.host_token).await.unwrap();
+    let mut agent = Mcp::start_with(|cmd| {
+        cmd.env_clear()
+            .env("CLAST_BROWSER_SOCKET", &socket)
+            .env("CLAST_BROWSER_TOKEN", &grant.token);
+    })
+    .await;
+    let tab = person
+        .open_tab(Some(&format!("{base}/counter.html")))
+        .await
+        .unwrap();
+    agent.ok("claim", json!({ "tab": tab.0 })).await;
+    let page = person.snapshot(&tab).await.unwrap();
+    let button = ref_of(&page.content.text, r#"button "Add one""#);
+    for words in ["Make it taller", "Make it wider", "Make it red"] {
+        person
+            .notes()
+            .create_note(&tab, &button, page.revision, words, false)
+            .await
+            .unwrap();
+    }
+    let sent = person.notes().send_tab_notes(&tab).await.unwrap();
+    let [first, second, third] = sent.as_slice() else {
+        panic!("{sent:?}")
+    };
+    for note in &sent {
+        let changed = agent.recv("original note change").await;
+        assert_eq!(changed["method"], "notifications/clast/note_changed");
+        assert_eq!(changed["params"]["note"], note.note);
+        assert_eq!(
+            agent.recv("original note wake").await["method"],
+            "notifications/claude/channel"
+        );
+    }
+
+    person
+        .notes()
+        .link_notes(&[second.note.clone(), first.note.clone()])
+        .await
+        .unwrap();
+    let changed = agent.recv("linked note change").await;
+    assert_eq!(changed["method"], "notifications/clast/note_group_changed");
+    assert_eq!(changed["params"], json!({ "tab": tab.0 }));
+    let more = tokio::time::timeout(Duration::from_millis(250), agent.lines.next_line()).await;
+    assert!(
+        more.is_err(),
+        "linking already delivered notes must stay quiet: {more:?}"
+    );
+    agent.ok("release", json!({ "tab": tab.0 })).await;
+
+    let private = person
+        .notes()
+        .create_note(&tab, &button, page.revision, "Private draft", false)
+        .await
+        .unwrap();
+    person
+        .notes()
+        .edit_note(&second.note, 2, "Make it wider too")
+        .await
+        .unwrap();
+    agent
+        .ok(
+            "note_ack",
+            json!({ "note": first.note, "request_revision": 2 }),
+        )
+        .await;
+    let text = "Both dimensions changed";
+    let partly = agent
+        .ok(
+            "note_answer",
+            json!({ "text": text, "notes": [
+                { "note": first.note, "request_revision": 2 },
+                { "note": second.note, "request_revision": 2 },
+                { "note": private.note, "request_revision": 1 },
+            ]}),
+        )
+        .await;
+    assert!(
+        partly.starts_with(&format!("answered {}\n", first.note)),
+        "{partly}"
+    );
+    assert!(
+        partly.contains(&format!("{} not answered: note_state:", second.note)),
+        "{partly}"
+    );
+    assert!(
+        partly.contains(&format!("{} not answered: unknown_note:", private.note)),
+        "{partly}"
+    );
+    let notes = person.notes().list_notes(false).await.unwrap();
+    assert_eq!(notes[1].status, NoteStatus::Open);
+    assert_eq!(notes[2].status, NoteStatus::Open);
+
+    agent
+        .ok(
+            "note_ack",
+            json!({ "note": second.note, "request_revision": 3 }),
+        )
+        .await;
+    let both = json!({ "text": text, "notes": [
+        { "note": first.note, "request_revision": 2 },
+        { "note": second.note, "request_revision": 3 },
+    ]});
+    let expected = format!("answered {}, {}", first.note, second.note);
+    assert_eq!(agent.ok("note_answer", both.clone()).await, expected);
+    let answered = person.notes().list_notes(false).await.unwrap();
+    assert_eq!(agent.ok("note_answer", both).await, expected);
+    assert_eq!(person.notes().list_notes(false).await.unwrap(), answered);
+    assert_eq!(answered[2].note, third.note);
+    assert_eq!(answered[2].status, NoteStatus::Open);
+    assert_eq!(answered[2].group, None);
+    let listed = agent.ok("notes", json!({})).await;
+    assert!(
+        listed.contains(&format!("group {}: 2 notes", first.note)),
+        "{listed}"
+    );
+    for (note, words) in [(first, "Make it taller"), (second, "Make it wider too")] {
+        assert!(
+            listed.contains(&format!("for {} the person wrote: {words}", note.note)),
+            "{listed}"
+        );
+    }
+    assert_eq!(listed.matches(text).count(), 1, "{listed}");
+    assert!(
+        !listed.contains("Private draft") && !listed.contains("png_base64"),
+        "{listed}"
+    );
+}
+
 // #823: a claimed tab's notes reach the agent without polling.
 #[tokio::test]
 async fn a_claimed_tab_forwards_its_notes_to_the_claimant() {
