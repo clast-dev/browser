@@ -320,9 +320,11 @@ impl Shell {
     /// The tab on show.
     fn file_place(&self) -> Option<(Kind, &Tab)> {
         if let Some(watch) = &self.watching {
-            let kind = match watch.personal {
-                true => Kind::Personal,
-                false => Kind::Agent(watch.session.clone()),
+            let session = watch.session.clone();
+            let kind = match (&watch.server, watch.personal) {
+                (Some(on), _) => Kind::Server(on.id, session),
+                (None, true) => Kind::Personal,
+                (None, false) => Kind::Agent(session),
             };
             return Some((kind, &watch.tab));
         }

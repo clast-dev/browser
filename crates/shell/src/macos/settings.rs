@@ -435,7 +435,8 @@ impl Shell {
             "Settings (⌘,)"
         };
         let place = Place::Sidebar(self.sidebar_width());
-        let button = hinted("settings-hint", hint, place, button);
+        let button = hinted("settings-hint", hint, place, button)
+            .debug_selector(|| "settings-entry".to_owned());
         div()
             .flex_shrink_0()
             .flex()

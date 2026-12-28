@@ -4,7 +4,7 @@
 use std::rc::Rc;
 
 use clast_browser_sdk::{Endpoint, SessionInfo, Tab};
-use gpui::{App, Context, Entity, SharedString, Subscription, Window, div, prelude::*};
+use gpui::{App, Context, Entity, Pixels, SharedString, Subscription, Window, div, prelude::*};
 use gpui_component::{ActiveTheme as _, Sizable as _, button::Button};
 use tokio::sync::mpsc;
 
@@ -87,6 +87,7 @@ impl SessionsUi {
             SessionsEvent::Ask(change) => {
                 shell.change_session(change.clone(), cx);
             }
+            SessionsEvent::AddServer => shell.add_server(window, cx),
         });
         Self {
             open,
@@ -306,7 +307,9 @@ impl Shell {
     fn change_session(&mut self, change: Change, cx: &mut Context<Self>) -> bool {
         if let Change::DeleteSpace(id) = &change
             && (self.sessions.waking.as_ref()).is_some_and(|(session, ..)| session == id)
-                | self.watched().is_some_and(|(session, _)| session == id)
+                | self
+                    .watched_here()
+                    .is_some_and(|(session, _)| session == id)
         {
             self.stop_watching(cx);
         }
@@ -370,18 +373,23 @@ impl Shell {
         rows.find(|row| row.id == id).map(|row| row.card)
     }
 
+    /// The most that the sessions here, or those on servers, take of the
+    /// sidebar, which leaves room for tabs in a low window. Where the two
+    /// together do not, they shrink.
+    pub(super) fn section_height(&self, most: f32) -> Pixels {
+        let most = theme::ui(most);
+        self.viewport
+            .map_or(most, |viewport| most.min(viewport.height * 0.35))
+    }
+
     /// The section above the sidebar's footer. The rail has no room for it.
     pub(super) fn sessions_section(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let waking = self.sessions.waking.as_ref();
         let watched = self
-            .watched()
+            .watched_here()
             .or_else(|| waking.map(|(session, tab, _)| (session.as_str(), tab)))
             .map(|(session, tab)| (session.to_owned(), tab.clone()));
-        // The list leaves room for tabs in a low window.
-        let height = theme::ui(SECTION_HEIGHT);
-        let max_height = self
-            .viewport
-            .map_or(height, |viewport| height.min(viewport.height * 0.35));
+        let max_height = self.section_height(SECTION_HEIGHT);
         let place = Place::Sidebar(self.sidebar_width());
         let (open, acts) = (self.sessions.open, self.can_act());
         self.sessions.view.update(cx, |view, _| {

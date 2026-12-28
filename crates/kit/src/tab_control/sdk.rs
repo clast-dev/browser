@@ -10,7 +10,10 @@ use clast_browser_sdk::{
 use tokio::time::timeout;
 
 use super::{DIALOG_POLL, Drive, DriveError, Frame, Frames, Reach, Sent};
-use crate::watched_input::{SERVICE_STOPPED, connection_message, ended_message};
+use crate::watched_input::{CONNECTION_LOST, SERVICE_STOPPED, connection_message, ended_message};
+
+/// How often a driver looks whether its connection still is one.
+const LOST_POLL: Duration = Duration::from_millis(500);
 
 /// The service's stream of the tab's viewport, connected on the first
 /// frame asked for.
@@ -141,6 +144,17 @@ impl Driver {
 impl Drive for Driver {
     fn driving(&self) -> bool {
         self.client.is_some()
+    }
+
+    async fn lost(&self) -> String {
+        let connection = self.client.as_ref().and_then(Client::multiplex);
+        let Some(connection) = connection else {
+            return std::future::pending().await;
+        };
+        while !connection.is_lost() {
+            tokio::time::sleep(LOST_POLL).await;
+        }
+        CONNECTION_LOST.into()
     }
 
     async fn send(&mut self, input: DriveInput) -> Result<Sent, DriveError> {

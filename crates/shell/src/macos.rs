@@ -25,6 +25,7 @@ mod profile;
 mod recording;
 mod save_offer;
 mod search_link;
+mod servers;
 mod sessions;
 mod settings;
 mod share;
@@ -104,6 +105,7 @@ use crate::history::Change;
 use crate::launch::{daemon_next_to_shell, ensure_service};
 use crate::search::{search_engine, search_url, submission_url};
 use crate::ui::address::{AddressFacts, Destination, address_input, submitted_address};
+use crate::ui::servers::ServerId;
 use crate::ui::settings::agents::{AgentApps, agent_apps};
 use crate::ui::{
     self,
@@ -814,12 +816,18 @@ pub struct Shell {
     page_had_focus_on_mouse_down: bool,
     workspace_token: Option<String>,
     actions: mpsc::Sender<Command>,
+    /// From the watched tab of a server, whose stream is no part of the
+    /// connection to this computer's service.
+    server_updates: mpsc::Sender<Update>,
     connected: bool,
     /// From the Restart browser click until the window is ready again or
     /// the restart is refused: no action may name a tab of the old
     /// workspace, whose ids the new one reuses.
     restarting: bool,
     error: Option<String>,
+    /// The last error about a watched tab, and the server it is on, or about
+    /// something else that the person asked of a server.
+    watch_error: Option<(Option<ServerId>, String)>,
     notice: Option<String>,
     /// Copy for Agent's worker on the current connection (#565).
     sharing: Option<share::Sharing>,
@@ -831,6 +839,7 @@ pub struct Shell {
     preferences: Option<PathBuf>,
     sidebar_collapsed: bool,
     sessions: SessionsUi,
+    servers: Option<servers::ServersUi>,
     /// The headless tab shown live in the page area, if any (#9).
     watching: Option<Watching>,
     unfinished: watch::Unfinished,
@@ -881,7 +890,7 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
         actions: mpsc::Sender<Command>,
-        mut updates: mpsc::Receiver<Update>,
+        updates: mpsc::Receiver<Update>,
         preferences: Option<PathBuf>,
     ) -> Self {
         theme::set_interface_size(preferences.as_deref().map_or(100, interface_size), cx);
@@ -942,19 +951,22 @@ impl Shell {
                 cx.notify();
             }
         });
-        cx.spawn_in(window, async move |shell, cx| {
-            while let Some(update) = updates.recv().await {
-                if cx
-                    .update(|window, cx| {
-                        shell.update(cx, |shell, cx| shell.update(update, window, cx))
-                    })
-                    .is_err()
-                {
-                    break;
+        let (server_updates, from_servers) = mpsc::channel(32);
+        for mut updates in [updates, from_servers] {
+            cx.spawn_in(window, async move |shell, cx| {
+                while let Some(update) = updates.recv().await {
+                    if cx
+                        .update(|window, cx| {
+                            shell.update(cx, |shell, cx| shell.update(update, window, cx))
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
                 }
-            }
-        })
-        .detach();
+            })
+            .detach();
+        }
         cx.spawn(async move |shell, cx| {
             loop {
                 if shell
@@ -1013,9 +1025,11 @@ impl Shell {
             page_had_focus_on_mouse_down: false,
             workspace_token: None,
             actions,
+            server_updates,
             connected: false,
             restarting: false,
             error: None,
+            watch_error: None,
             notice: None,
             sharing: None,
             share_notice_tab: None,
@@ -1031,6 +1045,7 @@ impl Shell {
             viewport: None,
             lights_size: 100,
             sidebar_resize: None,
+            servers: servers::ServersUi::new(preferences.clone(), window, cx),
             sessions: SessionsUi::new(
                 preferences
                     .as_deref()
@@ -1369,6 +1384,7 @@ impl Shell {
             self.show_restart(Restart::Idle, cx);
         }
         self.connected = false;
+        self.retry_workspace = None;
         self.sessions.waking = None;
         self.sessions
             .view
@@ -1398,8 +1414,8 @@ impl Shell {
         self.personal.workspaces.clear();
         self.disconnect_usage(window, cx);
         // The connection's end took the stream with it, and the sessions
-        // list that offered a backstage tab.
-        if self.personal_tab().is_none() {
+        // list that offered a backstage tab. A server's tab goes on.
+        if self.personal_tab().is_none() && self.watched_server().is_none() {
             self.keep_unfinished_note(cx);
             self.watching = None;
             self.watch_view.clear();
@@ -1979,7 +1995,9 @@ impl Shell {
         // Explicit WebKit actions already leave Chromium in send(). A
         // background selection change must not take the person's keyboard.
         let personal = self.personal_tab().is_some();
-        if selected && !personal && !keep_home {
+        // Nor does a new connection end the watch of a server's tab.
+        let keep_server = ready && self.watched_server().is_some();
+        if selected && !personal && !keep_home && !keep_server {
             self.reset_address_edit(cx);
             self.stop_watching(cx);
         }
@@ -2063,7 +2081,7 @@ impl Shell {
             self.page.unmount();
             match self.frame.active() {
                 // The person keeps the focus they had, in this window or not.
-                _ if personal || keep_home => {}
+                _ if personal || keep_home || keep_server => {}
                 Some(_) if selected_by_agent => {}
                 Some(_) if submitted_from_home || self.page_should_have_focus => {
                     self.focus_page(window, cx);
@@ -2400,6 +2418,20 @@ impl Shell {
         {
             self.focus_page(window, cx);
         }
+    }
+
+    /// The connection waits for it while the workspace is another window's.
+    fn fresh_workspace_button(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        self.retry_workspace.as_ref()?;
+        let button = Button::new("open-fresh-workspace")
+            .ml_3()
+            .label("Open Fresh Hosted Workspace")
+            .on_click(cx.listener(|shell, _, _, cx| shell.open_fresh_workspace(cx)));
+        Some(
+            div()
+                .debug_selector(|| "open-fresh-workspace".to_owned())
+                .child(button),
+        )
     }
 
     fn open_fresh_workspace(&mut self, cx: &mut Context<Self>) {
@@ -2806,16 +2838,7 @@ impl Render for Shell {
                                 .text_color(theme.danger)
                                 .bg(theme.muted)
                                 .child(error)
-                                .when(self.retry_workspace.is_some(), |banner| {
-                                    banner.child(
-                                        Button::new("open-fresh-workspace")
-                                            .ml_3()
-                                            .label("Open Fresh Hosted Workspace")
-                                            .on_click(cx.listener(|shell, _, _, cx| {
-                                                shell.open_fresh_workspace(cx);
-                                            })),
-                                    )
-                                }),
+                                .children(self.fresh_workspace_button(cx)),
                         )
                     })
                     .children(self.lost_notes(cx))
@@ -2932,7 +2955,10 @@ impl Render for Shell {
                                 .py_2()
                                 .text_sm()
                                 .text_color(theme.muted_foreground)
-                                .child("Connecting to browser service…"),
+                                .child("Connecting to browser service…")
+                                // Another message can have taken the place of
+                                // the one that this answers.
+                                .children(self.fresh_workspace_button(cx)),
                         )
                     })
                     .child(
@@ -3825,9 +3851,15 @@ mod tests {
                 shell.update(Update::Watch(slot.clone(), refused), window, cx);
                 assert!(!shell.driving());
                 assert_eq!(
-                    shell.error.take().as_deref(),
+                    shell.error.as_deref(),
                     Some("Someone else controls this tab.")
                 );
+                shell.update(
+                    Update::Watch(slot.clone(), WatchUpdate::Driving),
+                    window,
+                    cx,
+                );
+                assert_eq!(shell.error, None, "the next input reached it");
 
                 shell.send(Action::Tab(TabCommand::Select(t2.clone())), cx);
                 assert_eq!(shell.watched(), None);
@@ -4257,22 +4289,32 @@ mod tests {
     #[gpui::test]
     fn rejected_workspace_can_request_a_fresh_one(cx: &mut gpui::TestAppContext) {
         cx.update(gpui_component::init);
-        let window = cx.add_window(|window, cx| {
+        let (shell, cx) = cx.add_window_view(|window, cx| {
             let (actions, _) = mpsc::channel(1);
             let (_, updates) = mpsc::channel(1);
             Shell::new(window, cx, actions, updates, None)
         });
         let (retry, mut requested) = oneshot::channel();
-        window
-            .update(cx, |shell, window, cx| {
-                let reason = "Another Clast Browser window is using this workspace.";
+        let reason = "Another Clast Browser window is using this workspace.";
+        cx.update(|window, cx| {
+            shell.update(cx, |shell, cx| {
                 shell.update(Update::WorkspaceRejected(reason, Some(retry)), window, cx);
                 assert_eq!(shell.error.as_deref(), Some(reason));
-                shell.open_fresh_workspace(cx);
-                assert!(shell.error.is_none());
-                assert_eq!(requested.try_recv(), Ok(()));
-            })
-            .unwrap();
+            });
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("open-fresh-workspace").is_some());
+        // As after a message about a server's tab that is over.
+        shell.update(cx, |shell, cx| {
+            shell.error = None;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let button = cx.debug_bounds("open-fresh-workspace").unwrap().center();
+        cx.simulate_click(button, gpui::Modifiers::none());
+        assert!(cx.read(|cx| shell.read(cx).error.is_none()));
+        assert_eq!(requested.try_recv(), Ok(()));
+        assert!(cx.debug_bounds("open-fresh-workspace").is_none());
     }
 
     #[test]
