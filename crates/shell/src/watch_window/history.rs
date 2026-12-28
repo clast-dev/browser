@@ -11,10 +11,10 @@ use gpui::{
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 
-use super::home::{HomeWindow, NO_ANSWER, Selected, failure};
-use super::replace_view;
+use super::browser_window::Back;
+use super::session_list::{NO_ANSWER, failure};
 use crate::history::{Change, change};
-use crate::ui::history::{Back, HistoryEvent, HistoryView};
+use crate::ui::history::{self, HistoryEvent, HistoryView};
 use crate::ui::theme;
 
 actions!(history_window, [CloseHistory]);
@@ -66,8 +66,7 @@ pub(super) struct HistoryWindow {
     endpoint: Endpoint,
     tasks: tokio::runtime::Handle,
     svg: SvgRenderer,
-    /// The session marked in the list the person came from.
-    selected: Option<Selected>,
+    back: Back,
     /// The keys that opened the screen are still down, and their repeats do
     /// not close it.
     held: bool,
@@ -84,7 +83,7 @@ impl HistoryWindow {
         endpoint: Endpoint,
         tasks: tokio::runtime::Handle,
         svg: SvgRenderer,
-        selected: Option<Selected>,
+        back: Back,
         held: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -93,11 +92,11 @@ impl HistoryWindow {
         let (asks, asked) = mpsc::unbounded_channel();
         let (answers, mut answered) = mpsc::unbounded_channel();
         tasks.spawn(answer(endpoint.clone(), asked, answers));
-        let back = Back {
-            label: "Back to sessions",
+        let button = history::Back {
+            label: back.label(),
             shortcut: "Ctrl+H",
         };
-        let view = cx.new(|cx| HistoryView::new(back, window, cx));
+        let view = cx.new(|cx| HistoryView::new(button, window, cx));
         let events = cx.subscribe_in(&view, window, |host, _, event, window, cx| match event {
             HistoryEvent::Ask(change, text) => {
                 host.asks.send((change.clone(), text.clone())).ok();
@@ -119,7 +118,7 @@ impl HistoryWindow {
             endpoint,
             tasks,
             svg,
-            selected,
+            back,
             held,
             asks,
             error: None,
@@ -137,10 +136,7 @@ impl HistoryWindow {
 
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (endpoint, tasks) = (self.endpoint.clone(), self.tasks.clone());
-        let (svg, selected) = (self.svg.clone(), self.selected.clone());
-        replace_view(window, cx, |window, cx| {
-            HomeWindow::new(endpoint, tasks, svg, selected, window, cx)
-        });
+        (self.back).open(endpoint, tasks, self.svg.clone(), window, cx);
     }
 }
 
