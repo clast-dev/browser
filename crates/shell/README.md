@@ -147,6 +147,13 @@ process: it keeps serving agents after you quit the shell and stops Chromium
 after its idle timeout. If a service is already running, the shell attaches
 to it instead.
 
+When the service ends under an open window, the window says so and tries again
+after 1 second, then after ever longer waits of up to a minute. **Try again**
+does it at once. A try starts the service as above when none answers. The
+window then has a new workspace: it opens its own tabs again at their
+addresses, and agents that had joined have to ask again. A server's tab that
+you watch or control stays on show.
+
 To use a custom socket or state directory, start the service in one terminal
 and copy the state directory it prints.
 
@@ -192,7 +199,8 @@ A hostname without a scheme uses HTTPS. Click the page or press **⌘⇧L** to
 return focus to the page. The window selects a neighboring tab when you
 close the active tab. Quit with **⌘Q**. Stop a service you started in a
 terminal with **Ctrl+C**; stop one the shell started with
-`pkill -f 'clast-browser serve --socket'`.
+`pkill -f 'clast-browser serve --socket'`. Quit the shell first: an open
+window starts it again.
 
 **Settings…** (**⌘,**, the app menu, the menu-bar item or the sidebar's gear) edits
 `settings.toml` and `agent-cursor.json`. Under Service, **Start at login**

@@ -152,6 +152,11 @@ actions!(
 const PAGE_INSET: f32 = 8.;
 const WINDOW_TITLE: &str = "Clast Browser";
 
+/// How long a window without its service waits before it tries to connect
+/// again. Each failure doubles it, up to [`CONNECT_AGAIN_WITHIN`].
+const CONNECT_AGAIN_AFTER: Duration = Duration::from_secs(1);
+const CONNECT_AGAIN_WITHIN: Duration = Duration::from_secs(60);
+
 const INSPECT_HINT: &str = "Inspection is on for this tab. In Safari, choose Develop → Inspect Apps and Devices, then this page. No Develop menu? Turn on Safari Settings → Advanced → Show features for web developers.";
 
 enum Update {
@@ -192,6 +197,8 @@ enum Update {
     /// The same of a tab of the agent's session with this id.
     AgentFile(String, FileEvent, watch::ToSession),
     WorkspaceRejected(&'static str, Option<oneshot::Sender<()>>),
+    /// The connection was lost, or another try to connect failed. The window
+    /// tries again for as long as something reads its commands.
     Disconnected(String),
     /// The service's effective settings; `None` when it did not answer.
     Settings(Option<Vec<clast_browser_sdk::settings::Setting>>),
@@ -268,6 +275,8 @@ enum Command {
     WatchNotes(watch::NotesStart),
     /// Restart the service so startup settings apply, then reconnect.
     Restart,
+    /// Connect now rather than after the wait.
+    Connect,
 }
 
 impl From<Action> for Command {
@@ -276,8 +285,8 @@ impl From<Action> for Command {
     }
 }
 
-/// The window's tabs by address, and which one it showed, kept across a
-/// restart of the service: the restarted service has none of them.
+/// The window's tabs by address, and which one it showed, kept until the
+/// window connects again: a service that started since has none of them.
 #[derive(Debug, Default, PartialEq)]
 struct Reopen {
     urls: Vec<String>,
@@ -332,9 +341,36 @@ async fn advertise(requests: &mut Client, profile: bool) -> clast_browser_sdk::R
     }
 }
 
+/// What a connection leaves for the next one.
+struct Left {
+    commands: mpsc::Receiver<Command>,
+    reopen: Reopen,
+    /// Why the connection failed; `None` when the person restarts the service.
+    error: Option<String>,
+}
+
+/// Waits until the window should try to connect again: for `wait`, or until
+/// the person asks for it. `None` once the window is gone. What it was asked
+/// before names tabs of the old workspace, whose ids the next one reuses.
+async fn connect_again(
+    mut commands: mpsc::Receiver<Command>,
+    wait: Duration,
+) -> Option<mpsc::Receiver<Command>> {
+    let asked = async {
+        loop {
+            match commands.recv().await {
+                Some(Command::Connect) => return true,
+                Some(_) => {}
+                None => return false,
+            }
+        }
+    };
+    let open = tokio::time::timeout(wait, asked).await.unwrap_or(true);
+    open.then_some(commands)
+}
+
 /// Runs one connection to the service until the window closes, the
-/// connection fails, or the person restarts the service. Then it hands
-/// back the window's commands and the tabs to open again.
+/// connection fails, or the person restarts the service.
 async fn drive(
     endpoint: Endpoint,
     token: Option<String>,
@@ -342,8 +378,8 @@ async fn drive(
     mut actions: mpsc::Receiver<Command>,
     updates: mpsc::Sender<Update>,
     timeout: Duration,
-    reopen: Reopen,
-) -> Option<(mpsc::Receiver<Command>, Reopen)> {
+    mut reopen: Reopen,
+) -> Option<Left> {
     async fn run(
         endpoint: Endpoint,
         token: Option<String>,
@@ -351,8 +387,8 @@ async fn drive(
         actions: &mut mpsc::Receiver<Command>,
         updates: &mpsc::Sender<Update>,
         timeout: Duration,
-        reopen: Reopen,
-    ) -> Result<Option<Reopen>, ActionError> {
+        reopen: &mut Reopen,
+    ) -> Result<Option<()>, ActionError> {
         let mut view_events = host.take_view_events().expect("new host receiver");
         let (file_answers, mut file_events) = host.answer_files();
         let mut session = Session::connect(&endpoint).await?;
@@ -427,6 +463,7 @@ async fn drive(
             .and_then(crate::usage::Process::identify);
         loop {
             let tabs = session.tabs();
+            *reopen = Reopen::of(tabs);
             let active = tabs.active().map(|tab| tab.tab.clone());
             idle.observe(tabs.tabs(), active.as_ref(), Instant::now());
             let idle_check = !timeout.is_zero() && sweep.is_none();
@@ -471,7 +508,6 @@ async fn drive(
                             continue;
                         }
                         Some(Command::Restart) => {
-                            let reopen = Reopen::of(session.tabs());
                             // The service ends this workspace with it, so
                             // the next connection opens the tabs again.
                             let message = match endpoint.stop_service().await {
@@ -480,7 +516,7 @@ async fn drive(
                                     // the old workspace, whose ids the new one
                                     // reuses for other tabs.
                                     while actions.try_recv().is_ok() {}
-                                    return Ok(Some(reopen));
+                                    return Ok(Some(()));
                                 }
                                 Err(Error::Service(error)) => error.message,
                                 Err(error) => error.to_string(),
@@ -490,6 +526,8 @@ async fn drive(
                             }
                             continue;
                         }
+                        // It is connected already.
+                        Some(Command::Connect) => continue,
                         Some(Command::Settings) => {
                             let running = endpoint.settings().await.ok();
                             if updates.send(Update::Settings(running)).await.is_err() {
@@ -708,8 +746,7 @@ async fn drive(
                     Ok(ViewEvent::LoginForm(tab, form)) => Update::LoginForm(tab, form),
                     Ok(ViewEvent::Attached) | Err(broadcast::error::RecvError::Lagged(_)) => Update::ViewChanged(None),
                     Err(broadcast::error::RecvError::Closed) => {
-                        let _ = updates.send(Update::Disconnected("The workspace host disconnected.".into())).await;
-                        return Ok(None);
+                        return Err(Error::Protocol("The workspace host disconnected.".into()).into());
                     }
                 },
                 () = Sweep::wait(sweep.as_mut()), if sweep.is_some() => {
@@ -749,31 +786,30 @@ async fn drive(
             }
         }
     }
-    match run(
+    let ended = run(
         endpoint,
         token,
         host,
         &mut actions,
         &updates,
         timeout,
-        reopen,
+        &mut reopen,
     )
-    .await
-    {
-        Ok(Some(reopen)) => {
+    .await;
+    let error = match ended {
+        Ok(Some(())) => {
             let _ = updates.send(Update::Restarting).await;
-            Some((actions, reopen))
-        }
-        Ok(None) => None,
-        Err(error) => {
-            let message = match error {
-                ActionError::Sdk(error) => disconnect_message(&error),
-                error => error.to_string(),
-            };
-            let _ = updates.send(Update::Disconnected(message)).await;
             None
         }
-    }
+        Ok(None) => return None,
+        Err(ActionError::Sdk(error)) => Some(disconnect_message(&error)),
+        Err(error) => Some(error.to_string()),
+    };
+    Some(Left {
+        commands: actions,
+        reopen,
+        error,
+    })
 }
 
 /// What the prompt for an agent's login fill shows, for native checks.
@@ -835,6 +871,8 @@ pub struct Shell {
     /// the restart is refused: no action may name a tab of the old
     /// workspace, whose ids the new one reuses.
     restarting: bool,
+    /// While the service is away, until the person chooses Try again.
+    offers_connect: bool,
     error: Option<String>,
     /// The last error about a watched tab, and the server it is on, or about
     /// something else that the person asked of a server.
@@ -1044,6 +1082,7 @@ impl Shell {
             server_updates,
             connected: false,
             restarting: false,
+            offers_connect: false,
             error: None,
             watch_error: None,
             notice: None,
@@ -1803,6 +1842,9 @@ impl Shell {
             Update::SearchLink(tab, link) => return self.personal_search_link(&tab, &link, cx),
             Update::Ready(frame, host, token, workspace) => {
                 self.connected = true;
+                if std::mem::take(&mut self.offers_connect) {
+                    self.error = None;
+                }
                 self.report_focus(window, cx);
                 if let Some(host) = host {
                     self.page.attach(host);
@@ -1973,9 +2015,16 @@ impl Shell {
                 return;
             }
             Update::Disconnected(error) => {
-                self.close_viewer(window, cx);
-                self.disconnect(Some(error), window, cx);
-                self.sync_joins(None, window, cx);
+                self.offers_connect = !self.actions.is_closed();
+                if self.connected || self.restarting {
+                    self.close_viewer(window, cx);
+                    self.disconnect(Some(error), window, cx);
+                    self.sync_joins(None, window, cx);
+                } else {
+                    // Another try failed. What the person does meanwhile, such
+                    // as help on a server, goes on.
+                    self.error = Some(error);
+                }
                 cx.notify();
                 return;
             }
@@ -2449,14 +2498,38 @@ impl Shell {
     fn fresh_workspace_button(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
         self.retry_workspace.as_ref()?;
         let button = Button::new("open-fresh-workspace")
-            .ml_3()
+            .small()
             .label("Open Fresh Hosted Workspace")
             .on_click(cx.listener(|shell, _, _, cx| shell.open_fresh_workspace(cx)));
         Some(
             div()
+                .flex_shrink_0()
                 .debug_selector(|| "open-fresh-workspace".to_owned())
                 .child(button),
         )
+    }
+
+    fn connect_button(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let button = Button::new("connect-now")
+            .small()
+            .label("Try again")
+            .on_click(cx.listener(|shell, _, _, cx| shell.connect_now(cx)));
+        self.offers_connect.then(|| {
+            div()
+                .flex_shrink_0()
+                .debug_selector(|| "connect-now".to_owned())
+                .child(button)
+        })
+    }
+
+    fn connect_now(&mut self, cx: &mut Context<Self>) {
+        self.offers_connect = false;
+        self.error = self
+            .actions
+            .try_send(Command::Connect)
+            .err()
+            .map(|_| "The browser connection closed.".into());
+        cx.notify();
     }
 
     fn open_fresh_workspace(&mut self, cx: &mut Context<Self>) {
@@ -2471,11 +2544,10 @@ impl Shell {
 }
 
 async fn connect_workspace(
-    endpoint: Result<Endpoint, Error>,
+    mut endpoint: Endpoint,
     runtime: &tokio::runtime::Handle,
     updates: &mpsc::Sender<Update>,
 ) -> Result<Option<(Endpoint, Option<String>, AppKitHost)>, String> {
-    let mut endpoint = endpoint.map_err(|error| error.to_string())?;
     let probe = endpoint.clone();
     runtime
         .spawn(async move { ensure_service(&probe, daemon_next_to_shell).await })
@@ -2859,13 +2931,17 @@ impl Render for Shell {
                     .when_some(error, |frame, error| {
                         frame.child(
                             div()
+                                .flex()
+                                .items_center()
+                                .gap_3()
                                 .px_4()
                                 .py_2()
                                 .text_sm()
                                 .text_color(theme.danger)
                                 .bg(theme.muted)
-                                .child(error)
-                                .children(self.fresh_workspace_button(cx)),
+                                .child(div().flex_1().min_w_0().child(error))
+                                .children(self.fresh_workspace_button(cx))
+                                .children(self.connect_button(cx)),
                         )
                     })
                     .children(self.lost_notes(cx))
@@ -2978,14 +3054,23 @@ impl Render for Shell {
                     .when(!self.connected && self.error.is_none(), |frame| {
                         frame.child(
                             div()
+                                .flex()
+                                .items_center()
+                                .gap_3()
                                 .px_4()
                                 .py_2()
                                 .text_sm()
                                 .text_color(theme.muted_foreground)
-                                .child("Connecting to browser service…")
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .child("Connecting to browser service…"),
+                                )
                                 // Another message can have taken the place of
                                 // the one that this answers.
-                                .children(self.fresh_workspace_button(cx)),
+                                .children(self.fresh_workspace_button(cx))
+                                .children(self.connect_button(cx)),
                         )
                     })
                     .child(
@@ -3156,38 +3241,63 @@ fn open_window(
         personal::start(preferences.clone(), service, updates.clone())
     };
     cx.spawn(async move |_| {
-        let mut reopen = Reopen::default();
-        let (mut endpoint, mut commands) = (endpoint, commands);
-        loop {
-            let (connected, token, host) =
-                match connect_workspace(endpoint, &runtime, &updates).await {
-                    Ok(Some(connection)) => connection,
-                    Ok(None) => return,
-                    Err(error) => {
-                        let _ = updates.send(Update::Disconnected(error)).await;
-                        return;
-                    }
-                };
-            // The restarted service knows none of this workspace's tokens.
-            let mut next = connected.clone();
-            (next.token, next.host_token) = (None, None);
-            let run = drive(
-                connected,
-                token,
-                host,
-                commands,
-                updates.clone(),
-                timeout,
-                reopen,
-            );
-            match runtime.spawn(run).await {
-                Ok(Some((back, tabs))) => (endpoint, commands, reopen) = (Ok(next), back, tabs),
-                Ok(None) => return,
-                Err(error) => {
-                    let _ = updates.send(Update::Disconnected(error.to_string())).await;
-                    return;
-                }
+        let mut endpoint = match endpoint {
+            Ok(endpoint) => endpoint,
+            Err(error) => {
+                drop(commands);
+                let _ = updates.send(Update::Disconnected(error.to_string())).await;
+                return;
             }
+        };
+        let (mut commands, mut reopen) = (commands, Reopen::default());
+        let mut wait = CONNECT_AGAIN_AFTER;
+        loop {
+            let error = match connect_workspace(endpoint.clone(), &runtime, &updates).await {
+                Ok(Some((connected, token, host))) => {
+                    // A service that started since knows none of this
+                    // workspace's tokens. Without a state directory there
+                    // is no other way in.
+                    if endpoint.state_dir.is_some() {
+                        (endpoint.token, endpoint.host_token) = (None, None);
+                    }
+                    let since = Instant::now();
+                    let run = drive(
+                        connected,
+                        token,
+                        host,
+                        commands,
+                        updates.clone(),
+                        timeout,
+                        reopen,
+                    );
+                    let left = match runtime.spawn(run).await {
+                        Ok(Some(left)) => left,
+                        Ok(None) => return,
+                        Err(error) => {
+                            let _ = updates.send(Update::Disconnected(error.to_string())).await;
+                            return;
+                        }
+                    };
+                    (commands, reopen) = (left.commands, left.reopen);
+                    // One that fails right after each connection is not
+                    // started again every second.
+                    if since.elapsed() >= CONNECT_AGAIN_WITHIN {
+                        wait = CONNECT_AGAIN_AFTER;
+                    }
+                    let Some(error) = left.error else { continue };
+                    error
+                }
+                Ok(None) => return,
+                Err(error) => error,
+            };
+            if updates.send(Update::Disconnected(error)).await.is_err() {
+                return;
+            }
+            commands = match runtime.spawn(connect_again(commands, wait)).await {
+                Ok(Some(commands)) => commands,
+                Ok(None) | Err(_) => return,
+            };
+            wait = (wait * 2).min(CONNECT_AGAIN_WITHIN);
         }
     })
     .detach();
@@ -4342,6 +4452,82 @@ mod tests {
         assert!(cx.read(|cx| shell.read(cx).error.is_none()));
         assert_eq!(requested.try_recv(), Ok(()));
         assert!(cx.debug_bounds("open-fresh-workspace").is_none());
+    }
+
+    /// The window says that the service is away for as long as it is, and
+    /// another failed try takes nothing from the person.
+    #[gpui::test]
+    #[cfg(debug_assertions)]
+    fn a_window_without_its_service_offers_to_connect(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_component::init);
+        let (actions, mut commands) = mpsc::channel(8);
+        let (shell, cx) = cx.add_window_view(|window, cx| {
+            let (_, updates) = mpsc::channel(1);
+            Shell::new(window, cx, actions, updates, None)
+        });
+        let mut frame = Frame::default();
+        frame.opened(Tab("t1".into()));
+        frame.usage = Some(clast_browser_sdk::Usage {
+            loaded_tabs: 1,
+            unloaded_tabs: 0,
+            max_loaded_tabs: None,
+        });
+        let update = |cx: &mut gpui::VisualTestContext, update: Update| {
+            cx.update(|window, cx| shell.update(cx, |shell, cx| shell.update(update, window, cx)));
+            cx.run_until_parked();
+        };
+        update(cx, Update::Ready(frame.clone(), None, None, None));
+        assert!(cx.debug_bounds("usage-dot").is_some());
+        assert!(cx.debug_bounds("connect-now").is_none());
+
+        update(cx, Update::Disconnected("stopped".into()));
+        assert!(cx.debug_bounds("usage-dot").is_none());
+        assert!(cx.debug_bounds("connect-now").is_some());
+        shell.update(cx, |shell, _| shell.notes_visible = true);
+        update(cx, Update::Disconnected("not found".into()));
+        cx.read(|cx| {
+            let shell = shell.read(cx);
+            assert_eq!(shell.error.as_deref(), Some("not found"));
+            assert!(shell.notes_visible, "what is open stays");
+        });
+
+        while commands.try_recv().is_ok() {}
+        let button = cx.debug_bounds("connect-now").unwrap().center();
+        cx.simulate_click(button, gpui::Modifiers::none());
+        assert!(matches!(commands.try_recv(), Ok(Command::Connect)));
+        assert!(cx.read(|cx| shell.read(cx).error.is_none()));
+        assert!(cx.debug_bounds("connect-now").is_none());
+
+        update(cx, Update::Disconnected("not found".into()));
+        assert!(cx.debug_bounds("connect-now").is_some());
+        update(cx, Update::Ready(frame, None, None, None));
+        assert!(cx.read(|cx| shell.read(cx).error.is_none()));
+        assert!(cx.debug_bounds("connect-now").is_none());
+
+        // Nothing tries again once the connection's task is gone.
+        drop(commands);
+        update(cx, Update::Disconnected("panicked".into()));
+        assert!(cx.debug_bounds("connect-now").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_window_connects_again_after_the_wait_or_when_asked_until_it_closes() {
+        let (actions, commands) = mpsc::channel(8);
+        actions.send(Command::Restart).await.unwrap();
+        let soon = Duration::from_millis(1);
+        let mut commands = connect_again(commands, soon).await.expect("waited");
+        assert!(
+            commands.try_recv().is_err(),
+            "nothing for the old workspace"
+        );
+
+        let long = Duration::from_secs(3600);
+        actions.send(Command::Settings).await.unwrap();
+        actions.send(Command::Connect).await.unwrap();
+        let commands = connect_again(commands, long).await.expect("asked");
+
+        drop(actions);
+        assert!(connect_again(commands, long).await.is_none());
     }
 
     #[test]
