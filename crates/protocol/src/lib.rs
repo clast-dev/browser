@@ -883,13 +883,16 @@ pub enum HostOp {
     /// watch and drive them. With `undo`, the service closes what the person
     /// left open (a composition, a held button, their display's density),
     /// maybe after they went on to another tab: it is not their input. A host
-    /// older than the field ignores it.
+    /// older than the field ignores it. Only a host that declares
+    /// `drive_press` gets a `press`.
     Drive {
         input: DriveInput,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         popups: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         undo: bool,
+        #[serde(default, skip_serializing_if = "Press::is_plain")]
+        press: Press,
     },
     /// The tab's viewport in CSS pixels; answers [`HostResult::Viewport`].
     /// Hosts that declare `drive`.

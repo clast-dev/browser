@@ -6845,11 +6845,7 @@ impl Service {
             lock(&state.open).popup = None;
         }
         let hover = matches!(input, D::Move { pressed: false, .. });
-        let press = clast_browser_engine::Press {
-            middle: press.middle,
-            platform: press.platform,
-            shift: press.shift,
-        };
+        let press = engine_press(press);
         let reply = ws.drive_press(&TabId(tab), &input, press, popups).await;
         if let Ok(clast_browser_engine::Driven::Popup(popup)) = &reply {
             lock(&state.open).popup = Some(popup.id());
@@ -6921,7 +6917,7 @@ impl Service {
                 dialog: current().await?,
                 driving: false,
                 right_click: true,
-                middle_click: entry.hosted.is_none(),
+                middle_click: self.caps(entry).contains(&Capability::DrivePress),
                 opening: ws.opening(tab).await.map_err(fail)?,
                 loading: ws.loading(tab).await.map_err(fail)?,
             });
@@ -6971,7 +6967,7 @@ impl Service {
             dialog,
             driving,
             right_click: true,
-            middle_click: entry.hosted.is_none(),
+            middle_click: self.caps(entry).contains(&Capability::DrivePress),
             opening: ws.opening(tab).await.map_err(fail)?,
             loading: ws.loading(tab).await.map_err(fail)?,
         })
@@ -10745,6 +10741,14 @@ pub(crate) fn pointer(gesture: &Gesture) -> Result<Pointer, ErrorBody> {
         Gesture::Move { x, y } => Pointer::Move([*x, *y]),
         Gesture::Up { x, y } => Pointer::Up([*x, *y]),
     })
+}
+
+fn engine_press(press: Press) -> clast_browser_engine::Press {
+    clast_browser_engine::Press {
+        middle: press.middle,
+        platform: press.platform,
+        shift: press.shift,
+    }
 }
 
 /// A person's drive input for the engine, or why it is malformed.

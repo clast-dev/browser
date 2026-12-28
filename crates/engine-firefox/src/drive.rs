@@ -9,15 +9,15 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use clast_browser_engine::drive_script::{COPY_SELECTION, CURSOR_AT, PASTE_EVENT};
-use clast_browser_engine::{Chord, DriveInput, Driven, EngineError, Result, TabId, popup};
+use clast_browser_engine::{Chord, DriveInput, Driven, EngineError, Press, Result, TabId, popup};
 use futures_util::FutureExt as _;
-use futures_util::future::join_all;
+use futures_util::future::{join, join_all};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::time::Instant;
 
 use crate::bidi::Bidi;
-use crate::{CALL, FirefoxContext, SANDBOX, chord_actions, engine, lock};
+use crate::{CALL, FirefoxContext, SANDBOX, chord_actions, engine, lock, run_script};
 
 /// How long a load that cannot start gets to say so.
 const QUICK_FAILURE: Duration = Duration::from_millis(500);
@@ -219,6 +219,57 @@ pub(crate) const SWALLOW: &str = "((on) => {
         event.stopImmediatePropagation();
     };
     for (const type of ['click', 'drop']) addEventListener(type, clastSwallow, true);
+})";
+
+/// Run in each document from its start: opens the link of a click with Ctrl or
+/// Shift or the middle button as a `_blank` link, which the popup blocker counts
+/// like any other. Firefox would open it as a second tab of the window, and one
+/// with Shift without naming its opener. The handler comes last at every node on
+/// the event's way, so the page can prevent the click or stop it anywhere; one it
+/// stops with `stopImmediatePropagation` stays Firefox's. The page hears nothing
+/// of [`Held::keys`].
+pub(crate) const LINKS: &str = "(() => {
+    globalThis.clastHideKey ??= (event) => {
+        if (!event.isTrusted || !['ControlRight', 'ShiftRight'].includes(event.code)) return;
+        event.stopImmediatePropagation();
+    };
+    globalThis.clastOpenLink ??= (event) => {
+        if (event.button > 1 || !(event.button || event.ctrlKey || event.shiftKey)) return;
+        const path = event.composedPath();
+        const target = path[0];
+        // Firefox follows no link there.
+        if (target.isContentEditable || target.ownerDocument?.designMode === 'on') return;
+        if (['INPUT', 'TEXTAREA'].includes(target.tagName)) return;
+        const href = (node) => node.getAttribute('href') ?? node.getAttribute('xlink:href');
+        const link = path.find((node) => ['a', 'area'].includes(node.localName) && href(node) !== null);
+        const url = link && URL.parse(href(link), link.baseURI);
+        if (!url || url.protocol === 'javascript:') return;
+        // The one before, if a page stopped its click.
+        globalThis.clastLinkOver?.abort();
+        const over = globalThis.clastLinkOver = new AbortController();
+        const end = event.bubbles ? window : target;
+        const last = (now) => {
+            if (now !== event) return;
+            const ends = now.eventPhase !== Event.CAPTURING_PHASE && now.currentTarget === end;
+            if (!ends && !now.cancelBubble) return;
+            over.abort();
+            if (now.defaultPrevented) return;
+            now.preventDefault();
+            const open = document.createElement('a');
+            open.href = url.href;
+            open.target = '_blank';
+            open.rel = link.relList?.contains('noreferrer') ? 'noreferrer' : 'noopener';
+            open.referrerPolicy = link.referrerPolicy ?? '';
+            open.click();
+        };
+        for (const node of path) {
+            for (const capture of [true, false]) {
+                node.addEventListener(event.type, last, { capture, signal: over.signal });
+            }
+        }
+    };
+    for (const type of ['keydown', 'keyup']) addEventListener(type, clastHideKey, true);
+    for (const type of ['click', 'auxclick']) addEventListener(type, clastOpenLink, true);
 })";
 
 /// Whether the focus is in this document or a frame this sandbox reaches.
@@ -604,6 +655,22 @@ impl Mouse {
     }
 }
 
+/// What is held with a press that is no plain one of the left button.
+struct Held {
+    keys: Vec<&'static str>,
+    /// The document it goes to.
+    document: String,
+}
+
+/// The keys held with `press`. Those on the right, which nothing else sends, so
+/// that [`LINKS`] can tell them from keys the page is to hear.
+fn held_keys(press: Press) -> Vec<&'static str> {
+    // There is a pinned Firefox for Linux only.
+    let platform = press.platform.then_some("\u{E051}");
+    let shift = press.shift.then_some("\u{E050}");
+    platform.into_iter().chain(shift).collect()
+}
+
 /// The mouse in one tab, apart from the call that uses it: a click that a
 /// dialog cuts short still lets go of the button.
 struct Pointer {
@@ -616,8 +683,18 @@ impl Pointer {
     /// Does `actions` one by one, each with the tab in front. Sent together,
     /// Firefox would hold the later ones back until the page handled the first,
     /// and send them to the tab that is in front then.
-    async fn run(self, device: &'static str, actions: Vec<Value>) -> Result<()> {
+    async fn run(
+        self,
+        device: &'static str,
+        actions: Vec<Value>,
+        held: Option<Held>,
+    ) -> Result<()> {
         for action in actions {
+            let presses = action["type"] == "pointerDown";
+            let held = held.as_ref().filter(|_| action["type"] != "pointerMove");
+            if let Some(held) = held {
+                self.keys("keyDown", &held.keys).await;
+            }
             let turn = self.mouse.turn.lock().await;
             self.mouse.bring_to_front(&self.bidi, &self.context).await?;
             let source = json!({
@@ -629,7 +706,14 @@ impl Pointer {
             let acts = self
                 .bidi
                 .call("input.performActions", params, Duration::MAX);
-            let mut acts = std::pin::pin!(acts);
+            // Sent right behind it, not after its answer: nothing else that goes
+            // to the tab finds the keys down.
+            let let_go = async {
+                if let Some(held) = held {
+                    self.keys("keyUp", &held.keys).await;
+                }
+            };
+            let mut acts = std::pin::pin!(join(acts, let_go).map(|(acted, ())| acted));
             let handled = tokio::time::timeout(HANDLED_WITHIN, &mut acts).await;
             self.mouse.back_to_person(&self.bidi, &self.context).await;
             drop(turn);
@@ -637,8 +721,43 @@ impl Pointer {
                 Ok(done) => done?,
                 Err(_) => acts.await?,
             };
+            if let Some(held) = held.filter(|_| presses) {
+                self.renew_activation(&held.document).await;
+            }
         }
         Ok(())
+    }
+
+    /// Presses or lets go of `keys`. Firefox notes that before it tells the page,
+    /// so a page that is gone changes nothing.
+    async fn keys(&self, kind: &str, keys: &[&str]) {
+        if keys.is_empty() {
+            return;
+        }
+        let actions: Vec<_> = keys
+            .iter()
+            .map(|key| json!({ "type": kind, "value": key }))
+            .collect();
+        let source = json!({ "type": "key", "id": "person-held", "actions": actions });
+        let params = json!({ "context": self.context, "actions": [source] });
+        let _ = self
+            .bidi
+            .call("input.performActions", params, Duration::MAX)
+            .await;
+    }
+
+    /// Gives `document` the user activation of the press once more, unless the
+    /// page used it. Firefox keeps the keys and the button with it, and would
+    /// open what the click opens as a second tab of the window.
+    async fn renew_activation(&self, document: &str) {
+        let active = format!("{LINKS}(); String(navigator.userActivation.isActive)");
+        let renewed = async {
+            let active = run_script(&self.bidi, document, active, false).await;
+            if active.is_ok_and(|active| active == "true") {
+                let _ = run_script(&self.bidi, document, "''".into(), true).await;
+            }
+        };
+        let _ = tokio::time::timeout(ARMED_WITHIN, renewed).await;
     }
 }
 
@@ -665,12 +784,19 @@ impl FirefoxContext {
         &self,
         tab: &TabId,
         input: &DriveInput,
+        press: Press,
         popups: bool,
     ) -> Result<Driven> {
         use DriveInput as D;
         let in_use = self.awake(tab).await?;
         let context: &String = &in_use;
-        if self.pick_takes(context, input).await? {
+        // A pick takes the middle button as the right one, which picks nothing.
+        let other_button = match input {
+            D::Click { at, .. } if press.middle => Some(D::RightClick { at: *at }),
+            _ => None,
+        };
+        let picks = other_button.as_ref().unwrap_or(input);
+        if self.pick_takes(context, picks).await? {
             return Ok(Driven::Done);
         }
         // As for a Chromium tab, input to a page that is being replaced is
@@ -702,7 +828,7 @@ impl FirefoxContext {
         let sent = self.page(context, |page| page.sent)?;
         let _disarm = popups.then(|| Disarm(self, context));
         let driven = self
-            .unless_dialog(context, self.send_input(context, input, popups))
+            .unless_dialog(context, self.send_input(context, input, press, popups))
             .await;
         let Err(EngineError::DialogOpened(dialog)) = driven else {
             return driven;
@@ -715,7 +841,13 @@ impl FirefoxContext {
         Err(EngineError::DialogOpened(dialog))
     }
 
-    async fn send_input(&self, context: &str, input: &DriveInput, popups: bool) -> Result<Driven> {
+    async fn send_input(
+        &self,
+        context: &str,
+        input: &DriveInput,
+        press: Press,
+        popups: bool,
+    ) -> Result<Driven> {
         let mouse_by = Instant::now() + MOUSE_ARMED_WITHIN;
         let goes_on = matches!(
             input,
@@ -739,8 +871,10 @@ impl FirefoxContext {
                     None => self.document_at(context, *at, mouse_by).await,
                 };
                 let at = *at;
+                let held = held(press, &document);
                 self.set_pressed(context, Some(Pressed { at, document }));
-                let pressed = self.mouse(context, at, &[button("pointerDown", 0)]).await;
+                let down = [button("pointerDown", 0)];
+                let pressed = self.press_mouse(context, at, &down, held).await;
                 return self.taken(context, armed, pressed).await;
             }
             // The service lets go of a press outside the page when it takes the
@@ -773,7 +907,9 @@ impl FirefoxContext {
                 let armed = self
                     .arm(context, popups, false, Some((*at, mouse_by)))
                     .await?;
-                let released = self.mouse(context, *at, &[button("pointerUp", 0)]).await;
+                let held = held(press, context);
+                let up = [button("pointerUp", 0)];
+                let released = self.press_mouse(context, *at, &up, held).await;
                 self.set_pressed(context, None);
                 if let Some(noted) = noted {
                     noted.double_click().await;
@@ -782,14 +918,22 @@ impl FirefoxContext {
             }
             DriveInput::Click { at, count, .. } => {
                 let second = *count == 2;
-                let press = self.note_press(context, second);
+                let note = self.note_press(context, second);
                 let (noted, ()) =
-                    tokio::join!(self.note_click(context, second, *at, mouse_by), press);
+                    tokio::join!(self.note_click(context, second, *at, mouse_by), note);
+                // The middle button opens no menu.
+                let popups = popups && !press.middle;
                 let armed = self
                     .arm(context, popups, true, Some((*at, mouse_by)))
                     .await?;
-                let click = [button("pointerDown", 0), button("pointerUp", 0)];
-                let clicked = self.mouse(context, *at, &click).await;
+                let held = match (press == Press::default(), armed.target()) {
+                    (true, _) => None,
+                    (false, Some(document)) => held(press, &document),
+                    (false, None) => held(press, &self.document_at(context, *at, mouse_by).await),
+                };
+                let which = u8::from(press.middle);
+                let click = [button("pointerDown", which), button("pointerUp", which)];
+                let clicked = self.press_mouse(context, *at, &click, held).await;
                 if let Some(noted) = noted {
                     noted.double_click().await;
                 }
@@ -818,7 +962,7 @@ impl FirefoxContext {
                     "deltaX": dx,
                     "deltaY": dy,
                 });
-                self.point(context, "wheel", vec![scroll]).await?;
+                self.point(context, "wheel", vec![scroll], None).await?;
             }
             DriveInput::Text(text) => self.type_keys(context, text).await?,
             DriveInput::Key(chord) => {
@@ -1057,13 +1201,30 @@ impl FirefoxContext {
     /// outside the viewport, where a drag may end: the nearest one inside
     /// takes their place.
     async fn mouse(&self, context: &str, at: [f64; 2], then: &[Value]) -> Result<()> {
+        self.press_mouse(context, at, then, None).await
+    }
+
+    /// [`Self::mouse`] with what is held.
+    async fn press_mouse(
+        &self,
+        context: &str,
+        at: [f64; 2],
+        then: &[Value],
+        held: Option<Held>,
+    ) -> Result<()> {
         let [x, y] = self.inside(context, at).await?;
         let mut actions = vec![json!({ "type": "pointerMove", "x": x, "y": y })];
         actions.extend_from_slice(then);
-        self.point(context, "pointer", actions).await
+        self.point(context, "pointer", actions, held).await
     }
 
-    async fn point(&self, context: &str, device: &'static str, actions: Vec<Value>) -> Result<()> {
+    async fn point(
+        &self,
+        context: &str,
+        device: &'static str,
+        actions: Vec<Value>,
+        held: Option<Held>,
+    ) -> Result<()> {
         if let Some(page) = lock(&self.tabs).0.get_mut(context) {
             page.sent += 1;
         }
@@ -1072,7 +1233,7 @@ impl FirefoxContext {
             mouse: self.mouse.clone(),
             context: context.to_owned(),
         };
-        let run = tokio::spawn(pointer.run(device, actions));
+        let run = tokio::spawn(pointer.run(device, actions, held));
         let done = tokio::time::timeout(CALL, run).await;
         let done = done.map_err(|_| EngineError::Timeout("input.performActions".into()))?;
         self.named(done.map_err(|e| engine(format!("the mouse stopped: {e}")))?)
@@ -1398,6 +1559,14 @@ fn lenient<T>(result: Result<T>) -> Result<()> {
         Ok(_) | Err(EngineError::Engine(_)) => Ok(()),
         Err(e) => Err(e),
     }
+}
+
+/// What is held with `press`, which goes to `document`, if it is no plain one.
+fn held(press: Press, document: &str) -> Option<Held> {
+    (press != Press::default()).then(|| Held {
+        keys: held_keys(press),
+        document: document.to_owned(),
+    })
 }
 
 fn button(kind: &str, button: u8) -> Value {

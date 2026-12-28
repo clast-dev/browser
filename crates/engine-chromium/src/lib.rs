@@ -132,6 +132,7 @@ pub const CAPABILITIES: &[Capability] = &[
     Capability::Accessibility,
     Capability::Stats,
     Capability::Drive,
+    Capability::DrivePress,
     Capability::SiteCookies,
     Capability::LocalCertificates,
     Capability::RequestRules,

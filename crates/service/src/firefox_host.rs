@@ -843,14 +843,15 @@ impl Session {
                 input,
                 popups,
                 undo,
+                press,
             } => {
                 *lock(&self.driven) = Some(tokio::time::Instant::now());
                 let input =
                     crate::drive_input(input).map_err(|e| EngineError::Engine(e.message))?;
-                let driven = match (undo, popups) {
-                    (true, _) => ctx.undo(&page, &input).await?,
-                    (_, true) => ctx.drive_popups(&page, &input).await?,
-                    (_, false) => ctx.drive(&page, &input).await?,
+                let press = crate::engine_press(*press);
+                let driven = match undo {
+                    true => ctx.undo(&page, &input).await?,
+                    false => ctx.drive_press(&page, &input, press, *popups).await?,
                 };
                 match driven {
                     Driven::Done => HostResult::Done,

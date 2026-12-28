@@ -27,7 +27,7 @@ use clast_browser_engine::passwords::{self, Passwords};
 use clast_browser_engine::{
     ALT, AnchorMatch, AppRequests, Area, CONTROL, Capability, Chord, ConsoleMessage, Context,
     DOWNLOAD_STARTED, Dialog, DriveInput, Driven, Engine, EngineError, Level, META, NetworkRequest,
-    PageSnapshot, Recorded, Result, SHIFT, Screenshot, SelectedOption, TabEventKind, TabId,
+    PageSnapshot, Press, Recorded, Result, SHIFT, Screenshot, SelectedOption, TabEventKind, TabId,
     TabInfo, Viewport, from_page_json,
 };
 use serde::Deserialize;
@@ -91,6 +91,7 @@ pub const CAPABILITIES: &[Capability] = &[
     Capability::Console,
     Capability::Network,
     Capability::Drive,
+    Capability::DrivePress,
     Capability::Dialogs,
     Capability::Downloads,
     Capability::FilePicker,
@@ -900,8 +901,9 @@ impl Engine for Firefox {
         // password typed into it stays masked, also once the page shows it.
         let dom = dom_function();
         let watch = format!(
-            "() => {{ ({dom})('visible', 0); {}(false); }}",
-            drive::SWALLOW
+            "() => {{ ({dom})('visible', 0); {}(false); {}(); }}",
+            drive::SWALLOW,
+            drive::LINKS
         );
         let params = json!({
             "functionDeclaration": watch,
@@ -1855,17 +1857,26 @@ impl Context for FirefoxContext {
     }
 
     async fn drive(&self, tab: &TabId, input: &DriveInput) -> Result<Driven> {
-        self.person_in(tab, input)?;
-        self.drive_input(tab, input, false).await
+        self.drive_press(tab, input, Press::default(), false).await
     }
 
     async fn undo(&self, tab: &TabId, input: &DriveInput) -> Result<Driven> {
-        self.drive_input(tab, input, false).await
+        self.drive_input(tab, input, Press::default(), false).await
     }
 
     async fn drive_popups(&self, tab: &TabId, input: &DriveInput) -> Result<Driven> {
+        self.drive_press(tab, input, Press::default(), true).await
+    }
+
+    async fn drive_press(
+        &self,
+        tab: &TabId,
+        input: &DriveInput,
+        press: Press,
+        popups: bool,
+    ) -> Result<Driven> {
         self.person_in(tab, input)?;
-        self.drive_input(tab, input, true).await
+        self.drive_input(tab, input, press, popups).await
     }
 
     /// The result waits at [`FirefoxContext::pick_ends`]: this engine has no
