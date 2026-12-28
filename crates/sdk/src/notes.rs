@@ -111,6 +111,43 @@ impl Notes<'_> {
         .await
     }
 
+    /// Group sent notes awaiting answers on one page, as the person.
+    pub async fn link_notes(self, notes: &[String]) -> Result<Vec<Note>> {
+        self.notes(Op::NoteLink {
+            notes: notes.to_vec(),
+            session: None,
+        })
+        .await
+    }
+
+    /// Like [`Notes::link_notes`], in the named session as the owner.
+    pub async fn link_notes_in(self, session: &str, notes: &[String]) -> Result<Vec<Note>> {
+        self.notes(Op::NoteLink {
+            notes: notes.to_vec(),
+            session: Some(session.into()),
+        })
+        .await
+    }
+
+    /// Remove a note from its group, as the person. Returns the former
+    /// members, or the note alone if ungrouped.
+    pub async fn unlink_note(self, note: &str) -> Result<Vec<Note>> {
+        self.notes(Op::NoteUnlink {
+            note: note.into(),
+            session: None,
+        })
+        .await
+    }
+
+    /// Like [`Notes::unlink_note`], in the named session as the owner.
+    pub async fn unlink_note_in(self, session: &str, note: &str) -> Result<Vec<Note>> {
+        self.notes(Op::NoteUnlink {
+            note: note.into(),
+            session: Some(session.into()),
+        })
+        .await
+    }
+
     /// Save exactly the draft or waiting request the person read.
     pub async fn edit_note(self, note: &str, request_revision: u64, text: &str) -> Result<Note> {
         self.note(Op::NoteEdit {

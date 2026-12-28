@@ -211,20 +211,30 @@ pub struct Config {
 /// Starts and removes the browser of each session, for a service whose
 /// sessions each have their own ([`Service::set_session_browsers`]).
 pub struct SessionBrowsers {
-    /// Starts session `id`'s browser on the profile its earlier ones left,
-    /// or on a new one.
+    /// Starts a browser on the profile its earlier ones left, or on a new
+    /// one.
     pub launch: LaunchSession,
     /// Deletes session `id`'s profile, if it has one; none of its browsers
     /// runs. Fails with why it could not.
     pub remove: RemoveSession,
 }
 
-/// Starts the browser of the session it is given.
+/// Starts a session's browser on the profile it is given.
 pub type LaunchSession = Box<
-    dyn Fn(&str) -> Pin<Box<dyn Future<Output = clast_browser_engine::Result<DynEngine>> + Send>>
+    dyn Fn(
+            Profile<'_>,
+        ) -> Pin<Box<dyn Future<Output = clast_browser_engine::Result<DynEngine>> + Send>>
         + Send
         + Sync,
 >;
+
+/// Where a session's browser keeps its site data.
+pub enum Profile<'a> {
+    /// Of the session with this id; it goes when the session ends.
+    Session(&'a str),
+    /// Of the person's own tabs ([`Op::CreatePersonWorkspace`]); it stays.
+    Person,
+}
 
 /// Deletes the profile of the session it is given.
 pub type RemoveSession =
@@ -240,6 +250,9 @@ pub struct Service {
     session_browsers: std::sync::OnceLock<SessionBrowsers>,
     /// Set by [`Service::close_browsers`]: no browser starts after it.
     browsers_closed: AtomicBool,
+    /// Held while a workspace for the person's tabs takes the place of the
+    /// last one: there is one at a time.
+    replacing_person: tokio::sync::Mutex<()>,
     /// Read-locked by each Firefox host until it and its profile are gone.
     firefox_hosts_run: Arc<tokio::sync::RwLock<()>>,
     relaunch: Option<Relaunch>,
@@ -530,6 +543,13 @@ impl<W> Grant<W> {
     }
 }
 
+/// How long the helper processes of a Chromium that crashed may still write
+/// to its profile. They took up to 0.1 s.
+const HELPERS_GONE_WITHIN: Duration = Duration::from_millis(500);
+
+/// How long the connection of an app that quit or was killed may still count.
+const HOST_GONE_WITHIN: Duration = Duration::from_secs(1);
+
 /// What a new workspace is for.
 #[derive(Clone, Copy, PartialEq)]
 enum Purpose {
@@ -538,6 +558,8 @@ enum Purpose {
     PrivateTest,
     /// [`Op::CreateLentWorkspace`].
     Lent,
+    /// [`Op::CreatePersonWorkspace`].
+    Person,
 }
 
 /// Ends a lent workspace with its host's connection.
@@ -623,6 +645,12 @@ async fn started(mut startup: tokio::sync::watch::Receiver<Startup>) -> Result<(
         .await
         .map_err(|_| gone())?;
     ended.clone().unwrap_or_else(|| Err(gone()))
+}
+
+/// A token of a new workspace that its client knows: the person's own has no
+/// agent token to give.
+fn either<'a>(token: &'a str, host_token: &'a str) -> &'a str {
+    if token.is_empty() { host_token } else { token }
 }
 
 /// Each workspace once: by its agent token, of which it has exactly one.
@@ -744,6 +772,10 @@ struct WorkspaceEntry<C> {
     private_test: bool,
     /// Its tabs are the hosting app's own ([`Op::CreateLentWorkspace`]).
     lent: bool,
+    /// Its tabs are the person's own ([`Op::CreatePersonWorkspace`]).
+    person: bool,
+    /// Connections with its host token.
+    hosts: AtomicUsize,
     /// Whether it may hold a part of a test sign-in (#619), so it can only
     /// end. Written for as long as a restore runs; read by the operations
     /// that could meet one in a workspace without tabs.
@@ -824,6 +856,7 @@ struct WorkspaceEntry<C> {
 struct Recorded {
     event: Event,
     exit: Option<u64>,
+    group: Option<Arc<notes::GroupChange>>,
 }
 
 impl Recorded {
@@ -831,7 +864,11 @@ impl Recorded {
         let event = Event::Lagged {
             missed: Some(missed),
         };
-        Self { event, exit: None }
+        Self {
+            event,
+            exit: None,
+            group: None,
+        }
     }
 }
 
@@ -1016,7 +1053,11 @@ impl Stream {
             self.human.close_tab(tab);
             self.marks.close(tab);
         }
-        let _ = self.sender.send(Recorded { event, exit: None });
+        let _ = self.sender.send(Recorded {
+            event,
+            exit: None,
+            group: None,
+        });
     }
 
     /// Names its workspace's tabs, once.
@@ -1138,7 +1179,11 @@ impl Stream {
         self.marks.clear();
         self.history.clear();
         let exit = Some(self.claims.end_browser());
-        let _ = self.sender.send(Recorded { event: last, exit });
+        let _ = self.sender.send(Recorded {
+            event: last,
+            exit,
+            group: None,
+        });
     }
 
     /// After the engine events of `generation` lagged: ends the claims on
@@ -1363,6 +1408,7 @@ impl Service {
             next_generation: (generation + 1).into(),
             session_browsers: std::sync::OnceLock::new(),
             browsers_closed: AtomicBool::new(false),
+            replacing_person: tokio::sync::Mutex::default(),
             firefox_hosts_run: Arc::default(),
             relaunch: config.relaunch,
             forget_cookies,
@@ -1483,13 +1529,22 @@ impl Service {
                 if self.browsers_closed.load(Ordering::SeqCst) {
                     return Err(err(ErrorCode::Engine, "the service is stopping"));
                 }
-                if slot.crashed {
-                    (own.remove)(&ws.id)
-                        .await
-                        .map_err(|e| err(ErrorCode::Engine, &e))?;
-                    slot.crashed = false;
+                if ws.person {
+                    // What the person signed in to outlasts a crash.
+                    if slot.crashed {
+                        tokio::time::sleep(HELPERS_GONE_WITHIN).await;
+                        slot.crashed = false;
+                    }
+                    (own.launch)(Profile::Person).await
+                } else {
+                    if slot.crashed {
+                        (own.remove)(&ws.id)
+                            .await
+                            .map_err(|e| err(ErrorCode::Engine, &e))?;
+                        slot.crashed = false;
+                    }
+                    (own.launch)(Profile::Session(&ws.id)).await
                 }
-                (own.launch)(&ws.id).await
             }
             (None, Some(relaunch)) => relaunch().await,
             (None, None) => {
@@ -1984,7 +2039,7 @@ impl Service {
             tokio::select! {
                 event = events.recv() => {
                     let event = match event {
-                        Ok(e) => view.filter(e.event),
+                        Ok(e) => view.filter(e),
                         Err(broadcast::error::RecvError::Lagged(n)) => Some(view.lagged(n)),
                         Err(broadcast::error::RecvError::Closed) => return Ok(()),
                     };
@@ -2730,6 +2785,10 @@ impl Service {
         // already listed.
         let closed = match &grant {
             Grant::Workspace(w, _) => Some(w.session.watch()),
+            _ => None,
+        };
+        let _host = match &grant {
+            Grant::Workspace(w, Access::Host) => Some(Counted::enter(&w.hosts)),
             _ => None,
         };
         let _agent = match &grant {
@@ -3494,10 +3553,13 @@ impl Service {
     /// before that, the workspace would keep running, and keep its place,
     /// with nobody who knows its tokens.
     fn unheard(&self, result: &Result<Reply, ErrorBody>) -> Option<Unstarted> {
-        let Ok(Reply::Workspace { token, .. }) = result else {
+        let Ok(Reply::Workspace {
+            token, host_token, ..
+        }) = result
+        else {
             return None;
         };
-        let (service, token) = (self.me.clone(), digest(token));
+        let (service, token) = (self.me.clone(), digest(either(token, host_token)));
         Some(Unstarted(Some(Box::new(move || {
             let Ok(runtime) = tokio::runtime::Handle::try_current() else {
                 return;
@@ -3513,8 +3575,12 @@ impl Service {
     }
 
     async fn created_identity(&self, result: &Result<Reply, ErrorBody>) -> Option<ReplyIdentity> {
-        let Ok(Reply::Workspace { token, .. } | Reply::Resumed { token, .. }) = result else {
-            return None;
+        let token = match result {
+            Ok(Reply::Workspace {
+                token, host_token, ..
+            }) => either(token, host_token),
+            Ok(Reply::Resumed { token, .. }) => token,
+            _ => return None,
         };
         match self.grants.read().await.get(&digest(token)) {
             Some(Grant::Workspace(w, _)) => Some(self.workspace_identity(w)),
@@ -3715,6 +3781,16 @@ impl Service {
                 }
                 return (created, None);
             }
+            (Grant::Owner, Op::CreatePersonWorkspace {}) => {
+                let _one = self.replacing_person.lock().await;
+                if let Err(e) = self.end_last_person_workspace().await {
+                    return (Err(e), None);
+                }
+                let engine = Some(WorkspaceEngine::Chromium);
+                let created =
+                    self.create_keyed_workspace(engine, None, None, false, Purpose::Person, None);
+                return (created.await, None);
+            }
             (Grant::Owner, Op::ListWaiting) => return (Ok(self.waiting_sessions()), None),
             (Grant::Owner, Op::ResumeSession { session_key }) => {
                 let resumed = resume(
@@ -3792,6 +3868,26 @@ impl Service {
                 return (Err(err(ErrorCode::BadRequest, e)), None);
             }
             (Grant::Owner, Op::Stats) => return (Ok(self.stats().await), None),
+            (Grant::Owner, op @ (Op::NoteLink { .. } | Op::NoteUnlink { .. })) => {
+                let (Op::NoteLink { session, .. } | Op::NoteUnlink { session, .. }) = &op else {
+                    unreachable!("matched above")
+                };
+                let Some(session) = session else {
+                    return (
+                        Err(err(
+                            ErrorCode::BadRequest,
+                            "the owner token names the session whose notes it means",
+                        )),
+                        None,
+                    );
+                };
+                let entry = match self.find_session(session).await {
+                    Ok(entry) => entry,
+                    Err(e) => return (Err(e), None),
+                };
+                let grant = Grant::Workspace(entry, Access::Owner);
+                return Box::pin(self.run_op(&grant, conn, op, dispatched)).await;
+            }
             (Grant::Owner, Op::JournalList) => {
                 return (self.journal.read(journal::Query::List).await, None);
             }
@@ -3971,7 +4067,8 @@ impl Service {
                 Grant::Workspace(..),
                 Op::CreateWorkspace { .. }
                 | Op::CreatePrivateWorkspace { .. }
-                | Op::CreateLentWorkspace { .. },
+                | Op::CreateLentWorkspace { .. }
+                | Op::CreatePersonWorkspace { .. },
             ) => {
                 let denied = forbidden("a workspace token cannot create workspaces");
                 return (Err(denied), None);
@@ -4086,6 +4183,27 @@ impl Service {
             }
             (Grant::Workspace(w, access), op) => (w, access, op),
         };
+        if let Op::NoteLink { session, .. } | Op::NoteUnlink { session, .. } = &op
+            && *access != Access::Owner
+        {
+            if !access.writes_for_person() {
+                return (
+                    Err(forbidden(
+                        "only the person changes note groups in this workspace",
+                    )),
+                    None,
+                );
+            }
+            if session.is_some() {
+                return (
+                    Err(err(
+                        ErrorCode::BadRequest,
+                        "only the owner token names the session whose notes it means",
+                    )),
+                    None,
+                );
+            }
+        }
         // A settling pass that is unloading the tabs finishes first.
         drop(ws.session.settling.lock().await);
         let host_only = matches!(
@@ -4210,14 +4328,17 @@ impl Service {
             },
             _ => None,
         };
-        // Nobody joins it and none of its tabs is shared (#610).
-        if ws.private_test
+        // Nobody joins them and none of their tabs is shared (#610, #1049).
+        if (ws.private_test || ws.person)
             && matches!(
                 op,
                 Op::SetJoinable { .. } | Op::AnswerJoin { .. } | Op::ShareTab { .. }
             )
         {
-            let denied = forbidden("a private test workspace takes no joins and shares no tabs");
+            let denied = forbidden(match ws.person {
+                true => "the person's own tabs take no joins and are not shared",
+                false => "a private test workspace takes no joins and shares no tabs",
+            });
             return (Err(denied), None);
         }
         if matches!(op, Op::RequestSiteSignin { .. })
@@ -5073,6 +5194,38 @@ impl Service {
             _ => None,
         };
         let keeps = matches!(&op, Op::NoteAnswerAt { keep: true, .. });
+        let resolves = matches!(&op, Op::NoteResolve { .. });
+        let scope = match access {
+            Access::Tab { share, .. } => Some(TabScope {
+                share,
+                tabs: &entry.tabs,
+                notes: &entry.notes,
+            }),
+            _ => None,
+        };
+        let reaches = |tab: &str, sent: notes::Sent| {
+            scope
+                .as_ref()
+                .is_none_or(|scope| sent.reaches(scope.share.notes_after) && scope.reaches(tab))
+        };
+        let check_reach = |store: &notes::Notes, id: &str| {
+            if scope
+                .as_ref()
+                .is_some_and(|scope| !scope.reaches_note_in(store, id))
+            {
+                return Err(forbidden(OUTSIDE_TAB_GRANT));
+            }
+            Ok(())
+        };
+        let project = |store: &notes::Notes, note: &mut Note| {
+            if !access.writes_for_person() {
+                store.project_group(note, |n, sent| reaches(&n.tab, sent), false);
+            }
+        };
+        let note_reply = |store: &notes::Notes, mut note: Note| {
+            project(store, &mut note);
+            store.answer_with(note, hides)
+        };
         // To an agent a draft of the person's is like no note at all.
         if !access.writes_for_person()
             && let Some(note) = named_note(&op)
@@ -5083,6 +5236,7 @@ impl Service {
             Op::CreateWorkspace { .. }
             | Op::CreatePrivateWorkspace { .. }
             | Op::CreateLentWorkspace { .. }
+            | Op::CreatePersonWorkspace { .. }
             | Op::Settings
             | Op::Stats
             | Op::ListSessions
@@ -6230,31 +6384,23 @@ impl Service {
                     access.writes_for_person(),
                 )?;
                 store.shows(&note.note, hidden);
-                Ok(store.answer_with(note, hides))
+                Ok(note_reply(&store, note))
             }
             Op::NoteSend { tab } => {
                 // Announced under the lock, so events keep the store's order.
                 let mut store = lock(&entry.notes);
-                let notes = store.send(
+                let mut notes = store.send(
                     epoch,
                     tab.map(|t| canonical_tab(&t)).as_deref(),
                     access.writes_for_person(),
                 );
-                for n in &notes {
+                for n in &mut notes {
                     entry.events.send(note_changed(n));
+                    project(&store, n);
                 }
                 Ok(store.answer_with_all(notes, hides))
             }
             Op::NoteList { drafts, revisions } => {
-                let share = match access {
-                    Access::Tab { share, .. } => Some(share),
-                    _ => None,
-                };
-                let reaches = |tab: &str, sent: notes::Sent| {
-                    share.is_none_or(|share| {
-                        sent.reaches(share.notes_after) && lock(&entry.tabs).within(share, tab)
-                    })
-                };
                 let mut store = lock(&entry.notes);
                 if !revisions && *access != Access::Host {
                     for note in store.deliver_legacy(epoch, conn, reaches) {
@@ -6263,16 +6409,30 @@ impl Service {
                 }
                 let mut notes = store.list(epoch, drafts, access.writes_for_person(), reaches);
                 if access.writes_for_person() {
-                    let shares = entry.pairing.shared_tabs();
-                    store.mark_unreached(&mut notes, |tab, sent| {
-                        entry.events.claims.held_by_joined(tab)
-                            || shares.iter().any(|(_, share)| {
-                                sent.reaches(share.notes_after)
-                                    && lock(&entry.tabs).within(share, tab)
-                            })
-                    });
+                    mark_unreached(entry, &store, &mut notes);
                 }
                 Ok(store.answer_with_all(notes, hides))
+            }
+            op @ (Op::NoteLink { .. } | Op::NoteUnlink { .. }) => {
+                let mut store = lock(&entry.notes);
+                let before = store.group_ids(epoch);
+                let (mut members, changed) = match op {
+                    Op::NoteLink { notes, .. } => store.link(epoch, &notes)?,
+                    Op::NoteUnlink { note, .. } => store.unlink(epoch, &note, true)?,
+                    _ => unreachable!("matched above"),
+                };
+                if changed {
+                    let group = Arc::new(store.group_change(before, &members));
+                    let _ = entry.events.sender.send(Recorded {
+                        event: Event::NoteGroupChanged {
+                            tab: group.tab.clone(),
+                        },
+                        exit: None,
+                        group: Some(group),
+                    });
+                }
+                mark_unreached(entry, &store, &mut members);
+                Ok(store.answer_with_all(members, hides))
             }
             Op::NoteSendAgain { note } => {
                 if !access.writes_for_person() {
@@ -6300,7 +6460,7 @@ impl Service {
                 if publish {
                     entry.events.send(note_changed(&saved));
                 }
-                Ok(store.answer_with(saved, hides))
+                Ok(note_reply(&store, saved))
             }
             Op::NotePick {
                 note,
@@ -6342,14 +6502,14 @@ impl Service {
                 let mut store = lock(&entry.notes);
                 let saved = store.reply(epoch, &note, request_revision, text, pick, conn)?;
                 entry.events.send(note_changed(&saved));
-                Ok(store.answer_with(saved, hides))
+                Ok(note_reply(&store, saved))
             }
             Op::NoteFollowUp { note, text, pick } => {
                 check_text(&text)?;
                 let writer = (conn, access.writes_for_person());
                 let mut store = lock(&entry.notes);
                 let draft = store.follow_up(epoch, &note, text, pick, writer)?;
-                Ok(store.answer_with(draft, hides))
+                Ok(note_reply(&store, draft))
             }
             Op::SetNoteMarkers {
                 tab,
@@ -6368,34 +6528,36 @@ impl Service {
             .map_err(Failure::from),
             Op::NoteAck { note } | Op::NoteAckAt { note, .. } => {
                 let mut store = lock(&entry.notes);
+                check_reach(&store, &note)?;
                 let revision = expected.or_else(|| store.delivered_revision(epoch, &note, conn));
                 let (picked, changed) = store.acknowledge(epoch, &note, revision)?;
                 if changed {
                     entry.events.send(note_changed(&picked));
                 }
-                Ok(store.answer_with(picked, hides))
+                Ok(note_reply(&store, picked))
             }
-            Op::NoteResolve { note } => {
-                let from = &[S::Open, S::Acknowledged, S::Answered];
-                note_step(entry, epoch, &note, from, S::Resolved, hides).map_err(Failure::from)
+            Op::NoteResolve { note } | Op::NoteReopen { note } => {
+                let (from, to): (&[_], _) = if resolves {
+                    (&[S::Open, S::Acknowledged, S::Answered], S::Resolved)
+                } else {
+                    (&[S::Answered, S::Resolved], S::Open)
+                };
+                let mut store = lock(&entry.notes);
+                let (note, changed) = store.step(epoch, &note, from, to)?;
+                if changed {
+                    entry.events.send(note_changed(&note));
+                }
+                Ok(note_reply(&store, note))
             }
-            Op::NoteReopen { note } => note_step(
-                entry,
-                epoch,
-                &note,
-                &[S::Answered, S::Resolved],
-                S::Open,
-                hides,
-            )
-            .map_err(Failure::from),
             Op::NoteAnswer { note, text } | Op::NoteAnswerAt { note, text, .. } => {
                 check_text(&text)?;
                 let target = {
                     let mut store = lock(&entry.notes);
+                    check_reach(&store, &note)?;
                     let revision =
                         expected.or_else(|| store.delivered_revision(epoch, &note, conn));
                     if keeps && let Some(kept) = store.answered(epoch, &note, revision, &text) {
-                        return Ok(store.answer_with(kept, hides));
+                        return Ok(note_reply(&store, kept));
                     }
                     store.target(epoch, &note, revision)?
                 };
@@ -6408,7 +6570,7 @@ impl Service {
                 let note = store.answer(epoch, &note, &target, answer, png)?;
                 store.shows(&note.note, [hidden]);
                 entry.events.send(note_changed(&note));
-                Ok(store.answer_with(note, hides))
+                Ok(note_reply(&store, note))
             }
             Op::NoteRoundImage { note, round } => {
                 let png = lock(&entry.notes).round_image(epoch, &note, round)?;
@@ -7331,9 +7493,11 @@ impl Service {
             Op::Drive { .. } | Op::DriveEnd { .. } | Op::WatchedDialog { .. } => true,
             // The watch window's ([`Self::watch_url`]).
             Op::TabInfo { .. } => *access == Access::Owner,
-            Op::NoteCreate { .. } | Op::NoteSend { .. } | Op::NoteList { .. } => {
-                access.writes_for_person()
-            }
+            Op::NoteCreate { .. }
+            | Op::NoteSend { .. }
+            | Op::NoteList { .. }
+            | Op::NoteLink { .. }
+            | Op::NoteUnlink { .. } => access.writes_for_person(),
             op => named_note(op).is_some() && access.writes_for_person(),
         };
         Self::hides_passwords(ws, access) && !shows
@@ -7543,7 +7707,8 @@ impl Service {
             engine.or_else(|| self.saved_agent_engine()),
             self.prefer_webkit,
         );
-        let limited = engine != WorkspaceEngine::Hosted && self.admission.limited();
+        let for_agents = engine != WorkspaceEngine::Hosted && purpose != Purpose::Person;
+        let limited = for_agents && self.admission.limited();
         let mut place = None;
         // A keyed workspace is looked up and made under one write lock, so
         // two harness processes with the same key share one session. The
@@ -7621,6 +7786,7 @@ impl Service {
             show_revealed_passwords,
             private_test,
             lent: purpose == Purpose::Lent,
+            person: purpose == Purpose::Person,
             half_restored: Arc::default(),
             service_host: service_host(engine),
             webkit_store: (engine == WorkspaceEngine::Webkit).then(|| random_hex()[..32].into()),
@@ -7635,11 +7801,16 @@ impl Service {
             ..self.new_entry(self.next_id(), events, tabs, binding, session)
         });
         let id = entry.id.clone();
-        let (token, mut host_token) = (random_hex(), random_hex());
+        let (mut token, mut host_token) = (random_hex(), random_hex());
+        // Also for the person's tabs: the grants list each workspace by it.
         grants.insert(
             digest(&token),
             Grant::Workspace(entry.clone(), Access::Agent),
         );
+        if entry.person {
+            // No agent works in it, so nobody learns the token.
+            token.clear();
+        }
         grants.insert(
             digest(&host_token),
             Grant::Workspace(entry.clone(), Access::Host),
@@ -7707,6 +7878,41 @@ impl Service {
             token,
             host_token,
         })
+    }
+
+    /// Ends the last workspace for the person's tabs, which an app that quit
+    /// or crashed left, so that the next one's browser gets its profile.
+    /// Refuses while an app is connected to it.
+    async fn end_last_person_workspace(&self) -> Result<(), ErrorBody> {
+        if self.session_browsers.get().is_none() {
+            let why = "this service has no browser for each session, so it keeps no sign-ins";
+            return Err(err(ErrorCode::Unsupported, why));
+        }
+        let mut last = workspaces(&*self.grants.read().await);
+        last.retain(|ws| ws.person && !ws.session.is_closed());
+        let deadline = Instant::now() + HOST_GONE_WITHIN;
+        for ws in last {
+            while ws.hosts.load(Ordering::Relaxed) > 0 {
+                if Instant::now() >= deadline {
+                    let why = "your tabs are open in another copy of the app; quit that one first";
+                    return Err(err(ErrorCode::Busy, why));
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            // Also ends the grace of one that was ending. Nobody can undo it
+            // once closed; an undo that came before that does not count.
+            while !ws.session.is_closed() {
+                self.end_after(&ws, Duration::ZERO);
+                if let Some(place) = self.begin_close(&ws).await
+                    && let Some(service) = self.me.upgrade()
+                {
+                    // The next browser waits for the end of this one.
+                    let ws = ws.clone();
+                    tokio::spawn(async move { service.finish_close(&ws, place).await });
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Removes a workspace whose start failed and ends its host. Its place
@@ -7812,6 +8018,8 @@ impl Service {
             show_revealed_passwords: false,
             private_test: false,
             lent: false,
+            person: false,
+            hosts: AtomicUsize::default(),
             half_restored: Arc::default(),
             binding: tokio::sync::Mutex::new(binding),
             evidence: std::sync::Mutex::default(),
@@ -8367,15 +8575,33 @@ impl Service {
     /// The end of an `ending` session: its tokens go, its open connections
     /// close, then its tabs and context.
     async fn close_session(&self, ws: &Arc<WorkspaceEntry<Ctx<DynContext>>>) {
+        if let Some(place) = self.begin_close(ws).await {
+            self.finish_close(ws, place).await;
+        }
+    }
+
+    /// Closes an `ending` session for good, with the place it still holds:
+    /// [`Service::finish_close`] has to follow. `None` when it was not ending.
+    async fn begin_close(
+        &self,
+        ws: &Arc<WorkspaceEntry<Ctx<DynContext>>>,
+    ) -> Option<Option<admission::Place>> {
         // Closed, it no longer counts, but its place frees only once its
         // browser is gone. Both under one lock, as when it was made.
-        let grants = self.grants.write().await;
+        let _grants = self.grants.write().await;
         let place = admission::counts(ws).then(|| self.admission.hold(ws));
         if !ws.session.close() {
-            return;
+            return None;
         }
         ws.events.apps.close();
-        drop(grants);
+        Some(place)
+    }
+
+    async fn finish_close(
+        &self,
+        ws: &Arc<WorkspaceEntry<Ctx<DynContext>>>,
+        place: Option<admission::Place>,
+    ) {
         self.signins.closed(&ws.id);
         // Before its tabs close, which would be kept as a space with none.
         self.delete_space(ws);
@@ -8427,6 +8653,7 @@ impl Service {
 
     /// Ends a closed session's own browser, if it has one, and deletes its
     /// profile once the process is gone: its logins leave the disk with it.
+    /// The profile of the person's tabs stays.
     async fn end_own_browser(&self, ws: &WorkspaceEntry<Ctx<DynContext>>) {
         let Some(own) = self.session_browsers.get() else {
             return;
@@ -8440,7 +8667,9 @@ impl Service {
         if let Some(r) = slot.running.take() {
             r.engine.close().await;
         }
-        let _ = (own.remove)(&ws.id).await;
+        if !ws.person {
+            let _ = (own.remove)(&ws.id).await;
+        }
         lock(&self.browsers).remove(&ws.id);
     }
 
@@ -9116,6 +9345,10 @@ impl Service {
         if ws.session.is_closed() {
             return Err(err(ErrorCode::UnknownSession, "the workspace has ended"));
         }
+        if ws.person {
+            let e = "the person's own tabs take no features and apps";
+            return Err(forbidden(e));
+        }
         // There the person decides, in the window.
         if ws.pairing.advert().is_some() || ws.pairing.is_profile() {
             let e = "a window shows this workspace: the person approves joins there";
@@ -9528,10 +9761,13 @@ impl TabScope<'_> {
     /// Only what the person sent since the claim, the notes that came with
     /// the code included: a tab shared later tells nothing of earlier ones.
     fn reaches_note(&self, note: &str) -> bool {
-        let tab = lock(self.notes)
+        self.reaches_note_in(&lock(self.notes), note)
+    }
+
+    fn reaches_note_in(&self, store: &notes::Notes, note: &str) -> bool {
+        store
             .sent_on(note, self.share.notes_after)
-            .map(str::to_owned);
-        tab.is_some_and(|tab| self.reaches(&tab))
+            .is_some_and(|tab| self.reaches(tab))
     }
 
     fn allows(&self, op: &Op, tab: Option<&str>) -> bool {
@@ -9591,9 +9827,30 @@ struct EventView<'a> {
 }
 
 impl EventView<'_> {
-    fn filter(&self, mut event: Event) -> Option<Event> {
+    fn filter(
+        &self,
+        Recorded {
+            mut event, group, ..
+        }: Recorded,
+    ) -> Option<Event> {
         if event == Event::SharesChanged {
             return self.person.then_some(event);
+        }
+        if let Event::NoteGroupChanged { tab } = &event {
+            let visible = if self.person {
+                true
+            } else if let Some(scope) = &self.tab {
+                if !scope.reaches(tab) {
+                    return None;
+                }
+                let store = lock(scope.notes);
+                let notes_after = scope.share.notes_after;
+                let current = store.sent_ids_on(tab, notes_after);
+                group?.affects(|id, sent| sent.reaches(notes_after) && current.contains(id))
+            } else {
+                group?.affects(|_, _| true)
+            };
+            return visible.then_some(event);
         }
         if let Some(scope) = &self.tab {
             let tab = match &mut event {
@@ -9655,31 +9912,29 @@ fn claim_events(
     claims: &claims::Claims,
     conn: u64,
     view: &EventView,
-    Recorded { event, exit }: Recorded,
+    record: Recorded,
 ) -> Vec<Event> {
     let closed = |tabs: Vec<String>| tabs.into_iter().map(|tab| Event::TabClosed { tab });
-    let heard = match event {
-        Event::NoteChanged {
-            tab: Some(ref tab), ..
-        } if claims.holds(conn, tab) => vec![event],
-        Event::TabClosed { ref tab } if claims.take_closed(conn, tab) => vec![event],
-        Event::BrowserExited { .. } => {
-            closed(exit.map_or_else(Vec::new, |n| claims.take_exit(conn, n))).collect()
+    match &record.event {
+        Event::NoteChanged { tab: Some(tab), .. } | Event::NoteGroupChanged { tab, .. }
+            if claims.holds(conn, tab) =>
+        {
+            view.filter(record).into_iter().collect()
         }
-        Event::Lagged { .. } => std::iter::once(event)
+        Event::TabClosed { tab } if claims.take_closed(conn, tab) => vec![record.event],
+        Event::BrowserExited { .. } => closed(
+            record
+                .exit
+                .map_or_else(Vec::new, |n| claims.take_exit(conn, n)),
+        )
+        .collect(),
+        Event::Lagged { .. } => view
+            .filter(record)
+            .into_iter()
             .chain(closed(claims.take_all(conn)))
             .collect(),
         _ => Vec::new(),
-    };
-    heard
-        .into_iter()
-        .filter_map(|event| match event {
-            // Its claim was in the view. The tab's ancestry, which the view
-            // asks for, may be forgotten by now.
-            Event::TabClosed { .. } => Some(event),
-            event => view.filter(event),
-        })
-        .collect()
+    }
 }
 
 fn agent_called<C>(grant: &Grant<C>) {
@@ -10910,22 +11165,14 @@ fn stale_note_ref(r: &str, asked: u64, now: u64) -> ErrorBody {
     }
 }
 
-/// Moves a note of `entry` from one of `from` to `to`, announcing it.
-fn note_step<C>(
-    entry: &WorkspaceEntry<C>,
-    epoch: u32,
-    note: &str,
-    from: &[NoteStatus],
-    to: NoteStatus,
-    hides: bool,
-) -> Result<Reply, ErrorBody> {
-    // Announced under the lock, so events keep the store's order.
-    let mut store = lock(&entry.notes);
-    let (note, changed) = store.step(epoch, note, from, to)?;
-    if changed {
-        entry.events.send(note_changed(&note));
-    }
-    Ok(store.answer_with(note, hides))
+fn mark_unreached<C>(entry: &WorkspaceEntry<C>, store: &notes::Notes, notes: &mut [Note]) {
+    let shares = entry.pairing.shared_tabs();
+    store.mark_unreached(notes, |tab, sent| {
+        entry.events.claims.held_by_joined(tab)
+            || shares.iter().any(|(_, share)| {
+                sent.reaches(share.notes_after) && lock(&entry.tabs).within(share, tab)
+            })
+    });
 }
 
 fn note_changed(note: &Note) -> Event {
@@ -11653,6 +11900,7 @@ fn tab_of(op: &mut Op) -> Option<&mut String> {
         Op::CreateWorkspace { .. }
         | Op::CreatePrivateWorkspace { .. }
         | Op::CreateLentWorkspace { .. }
+        | Op::CreatePersonWorkspace { .. }
         | Op::Settings
         | Op::Stats
         | Op::ListSessions
@@ -11698,6 +11946,8 @@ fn tab_of(op: &mut Op) -> Option<&mut String> {
         | Op::NoteAckAt { .. }
         | Op::NoteAnswerAt { .. }
         | Op::NoteSend { .. }
+        | Op::NoteLink { .. }
+        | Op::NoteUnlink { .. }
         | Op::NoteList { .. }
         | Op::NoteAck { .. }
         | Op::NoteAnswer { .. }
@@ -11781,6 +12031,8 @@ fn needs_page(op: &Op) -> Option<&str> {
         | Op::NoteAckAt { .. }
         | Op::NoteAnswerAt { .. }
         | Op::NoteSend { .. }
+        | Op::NoteLink { .. }
+        | Op::NoteUnlink { .. }
         | Op::NoteList { .. }
         | Op::NoteAck { .. }
         | Op::NoteResolve { .. }
@@ -11791,6 +12043,7 @@ fn needs_page(op: &Op) -> Option<&str> {
         Op::CreateWorkspace { .. }
         | Op::CreatePrivateWorkspace { .. }
         | Op::CreateLentWorkspace { .. }
+        | Op::CreatePersonWorkspace { .. }
         | Op::Settings
         | Op::Stats
         | Op::ListSessions
@@ -11911,6 +12164,7 @@ fn capability(op: &Op) -> Option<Capability> {
         Op::CreateWorkspace { .. }
         | Op::CreatePrivateWorkspace { .. }
         | Op::CreateLentWorkspace { .. }
+        | Op::CreatePersonWorkspace { .. }
         | Op::Settings
         | Op::Stats
         | Op::ListSessions
@@ -11948,6 +12202,8 @@ fn capability(op: &Op) -> Option<Capability> {
         | Op::NoteRoundImage { .. }
         | Op::NoteAckAt { .. }
         | Op::NoteSend { .. }
+        | Op::NoteLink { .. }
+        | Op::NoteUnlink { .. }
         | Op::NoteList { .. }
         | Op::NoteAck { .. }
         | Op::NoteResolve { .. }
@@ -12278,6 +12534,97 @@ mod tests {
         assert_eq!(hides(Access::App("g".into())), [false, true, true]);
         assert_eq!(hides(Access::Owner), [true, false, true]);
         assert_eq!(hides(Access::Host), [false, false, false]);
+        for op in [
+            Op::NoteLink {
+                notes: vec![],
+                session: Some(workspace.clone()),
+            },
+            Op::NoteUnlink {
+                note: "n1".into(),
+                session: Some(workspace.clone()),
+            },
+        ] {
+            assert!(Service::hides_in(&entry, &Access::Owner, &op));
+            assert!(!Service::hides_in(&entry, &Access::App("g".into()), &op));
+        }
+    }
+
+    #[tokio::test]
+    async fn an_ack_refuses_a_note_handed_over_after_the_tab_grant_check() {
+        use super::{Access, Dispatch, Grant, Op, Reply, Service, WorkspaceEngine, lock};
+        use clast_browser_engine_fake::FakeEngine;
+
+        let files = tempfile::tempdir().unwrap();
+        let (service, _) = Service::new(FakeEngine, files.path().to_path_buf());
+        let Reply::Workspace { workspace, .. } = service
+            .create_workspace(Some(WorkspaceEngine::Chromium), None)
+            .await
+            .unwrap()
+        else {
+            panic!("expected a workspace")
+        };
+        let entry = service.find_session(&workspace).await.unwrap();
+        let host = Grant::Workspace(entry.clone(), Access::Host);
+        let dispatch = Dispatch::default();
+        let (opened, _) = service
+            .run_op(
+                &host,
+                0,
+                Op::OpenTab {
+                    url: Some("http://fixture.test/a".into()),
+                },
+                &dispatch,
+            )
+            .await;
+        let Reply::Tab { tab } = opened.unwrap() else {
+            panic!("expected a tab")
+        };
+        let (pinned, _) = service
+            .run_op(
+                &host,
+                0,
+                Op::NoteCreate {
+                    tab: tab.clone(),
+                    r#ref: "e1".into(),
+                    revision: 1,
+                    text: "Make it taller".into(),
+                    screenshot: false,
+                    group: None,
+                },
+                &dispatch,
+            )
+            .await;
+        let Reply::Note(note) = pinned.unwrap() else {
+            panic!("expected a note")
+        };
+        let mut share = lock(&entry.tabs).share_scope(&tab);
+        {
+            let mut store = lock(&entry.notes);
+            let handover = store.handover(&tab);
+            share.notes_after = store.hand_over(&handover).0;
+        }
+        let agent = Grant::Workspace(
+            entry.clone(),
+            Access::Tab {
+                grant: "fixture".into(),
+                share,
+            },
+        );
+        let ack = Op::NoteAckAt {
+            note: note.note,
+            request_revision: 2,
+        };
+        assert!(agent.tab_scope().unwrap().allows(&ack, None));
+        {
+            let mut store = lock(&entry.notes);
+            let handover = store.handover(&tab);
+            store.hand_over(&handover);
+        }
+        let (result, _) = service.run_op(&agent, 1, ack, &Dispatch::default()).await;
+        assert_eq!(
+            result.unwrap_err().code,
+            clast_browser_protocol::ErrorCode::Forbidden
+        );
     }
 
     /// Its call ran, so the reply stays, without the page's text.

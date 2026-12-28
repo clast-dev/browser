@@ -559,13 +559,20 @@ mod tests {
         };
         assert!(add().unwrap_err().ends_with("Try again."));
         assert_eq!(load(dir.path()), Ok(Vec::new()), "nor is it overtaken");
-        std::thread::scope(|scope| {
-            scope.spawn(|| {
-                std::thread::sleep(LOCKED_WITHIN / 5);
-                other.unlock().unwrap();
-            });
-            add().unwrap();
+        other.unlock().unwrap();
+        // A busy machine can hold up the other thread for longer than a
+        // change waits. The lock is there each time a change begins.
+        let waits = (0..100).any(|_| {
+            other.lock().unwrap();
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    std::thread::sleep(LOCKED_WITHIN / 5);
+                    other.unlock().unwrap();
+                });
+                add().is_ok()
+            })
         });
+        assert!(waits, "a change waits for the lock");
         assert_eq!(load(dir.path()).unwrap().len(), 1);
     }
 

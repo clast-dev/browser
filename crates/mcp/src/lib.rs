@@ -906,6 +906,7 @@ fn check_args(args: &Value, spec: &[Arg]) -> Result<(), String> {
 
 /// MCP notification method of a note change on a claimed tab.
 const NOTE_CHANGED: &str = "notifications/clast/note_changed";
+const NOTE_GROUP_CHANGED: &str = "notifications/clast/note_group_changed";
 /// MCP notification method saying changes on claimed tabs may have been
 /// missed, so the agent reads `notes` again.
 const NOTES_MISSED: &str = "notifications/clast/notes_missed";
@@ -1023,6 +1024,7 @@ struct Outbox {
 struct Missed {
     tabs: std::collections::BTreeSet<String>,
     claims_lost: bool,
+    wake: bool,
 }
 
 impl Outbox {
@@ -1057,7 +1059,11 @@ impl Outbox {
         let Some(missed) = owed.take() else {
             return true;
         };
-        match self.send(notes_missed(&missed.tabs, missed.claims_lost)) {
+        let mut messages = notes_missed(&missed.tabs, missed.claims_lost);
+        if !missed.wake {
+            messages.truncate(1);
+        }
+        match self.send(messages) {
             Ok(()) => true,
             Err(TrySendError::Full(_)) => {
                 *owed = Some(missed);
@@ -1079,12 +1085,13 @@ impl Outbox {
         let missed = owed.get_or_insert_default();
         missed.tabs.extend(affected);
         missed.claims_lost |= lost;
+        missed.wake = true;
         self.flush_into(&mut owed)
     }
 
     /// Queues a change on `tab` after any `notes_missed` owed; while that
     /// cannot go out, the change joins it. False once the main loop is gone.
-    fn push(&self, tab: &str, messages: Vec<Value>) -> bool {
+    fn push(&self, tab: &str, messages: Vec<Value>, wake: bool) -> bool {
         use tokio::sync::mpsc::error::TrySendError;
         let mut owed = self.missed();
         if !self.flush_into(&mut owed) {
@@ -1097,8 +1104,10 @@ impl Outbox {
                 Err(TrySendError::Full(_)) => {}
             }
         }
-        drop(owed);
-        self.miss(vec![tab.to_owned()], false)
+        let missed = owed.get_or_insert_default();
+        missed.tabs.insert(tab.to_owned());
+        missed.wake |= wake;
+        self.flush_into(&mut owed)
     }
 }
 
@@ -1246,7 +1255,11 @@ async fn run_claims(
                         announced.insert(note.clone(), revision);
                         false
                     });
-                    duplicate || outbox.push(&tab, note_changed(&note, &tab, status, request_revision))
+                    duplicate || outbox.push(&tab, note_changed(&note, &tab, status, request_revision), true)
+                }
+                Ok(Some(Event::NoteGroupChanged { tab })) if held.contains(&tab) => {
+                    let changed = notification(NOTE_GROUP_CHANGED, json!({ "tab": tab }));
+                    outbox.push(&tab, vec![changed], false)
                 }
                 Ok(Some(Event::TabClosed { tab })) => {
                     !held.remove(&tab) || outbox.miss(vec![tab], true)
@@ -2803,9 +2816,15 @@ fn group_text(members: &[&Note]) -> String {
                 std::cmp::Reverse(members.iter().position(|n| n.text == **text)),
             )
         })
-        .expect("a group has members");
+        .filter(|text| {
+            members
+                .iter()
+                .filter(|n| n.text.as_str() == text.as_str())
+                .count()
+                > 1
+        });
     let mut text = format!(
-        "group {}: {} on tab {} of {}; pass several as notes to note_ack or note_answer; note_image has each note's pictures\nthe person wrote: {shared}",
+        "group {}: {} on tab {} of {}; pass several as notes to note_ack or note_answer; note_image has each note's pictures",
         first.group.as_deref().unwrap_or(&first.note),
         match members.len() {
             1 => "1 note".to_owned(),
@@ -2814,6 +2833,9 @@ fn group_text(members: &[&Note]) -> String {
         first.tab,
         first.url
     );
+    if let Some(shared) = shared {
+        text.push_str(&format!("\nthe person wrote: {shared}"));
+    }
     let mut told = std::collections::HashMap::new();
     for n in members {
         text.push_str(&format!(
@@ -2830,9 +2852,10 @@ fn group_text(members: &[&Note]) -> String {
         if !n.history.is_empty() {
             text.push_str(&format!("; earlier rounds: {}", n.history.len()));
         }
-        if n.text != *shared {
+        if shared != Some(&n.text) {
+            let instead = if shared.is_some() { " instead" } else { "" };
             text.push_str(&format!(
-                "\nfor {} the person wrote instead: {}",
+                "\nfor {} the person wrote{instead}: {}",
                 n.note, n.text
             ));
         }
@@ -3043,7 +3066,7 @@ fn a_full_notification_queue_reports_what_it_dropped() {
     let missed = |tabs: &[&str], lost: bool| {
         notes_missed(&tabs.iter().map(|t| t.to_string()).collect(), lost)
     };
-    let push = |n| outbox.push("t1", change(n));
+    let push = |n| outbox.push("t1", change(n), true);
 
     // The last change dropped is reported once the client reads again,
     // with no later change to carry it.
@@ -3061,8 +3084,15 @@ fn a_full_notification_queue_reports_what_it_dropped() {
     outbox.flush();
     assert_eq!(queue.try_recv().unwrap().1, missed(&["t1", "t2"], true));
 
+    assert!(push(5));
+    let group = notification(NOTE_GROUP_CHANGED, json!({ "tab": "t1" }));
+    assert!(outbox.push("t1", vec![group], false));
+    assert_eq!(queue.try_recv().unwrap().1, change(5));
+    outbox.flush();
+    assert_eq!(queue.try_recv().unwrap().1, missed(&["t1"], false)[..1]);
+
     drop(queue);
-    assert!(!push(5), "the main loop is gone");
+    assert!(!push(7), "the main loop is gone");
 }
 
 /// #565: changes queued before a switch to a shared tab are not written.
@@ -3075,7 +3105,7 @@ fn a_change_queued_before_a_workspace_switch_is_dropped() {
         epoch: std::sync::atomic::AtomicU64::default(),
     };
     let change = note_changed("n1", "t1", NoteStatus::Acknowledged, None);
-    assert!(outbox.push("t1", change.clone()));
+    assert!(outbox.push("t1", change.clone(), true));
     assert!(outbox.miss(vec!["t2".into()], true));
     outbox.advance();
     for _ in 0..2 {
@@ -3086,7 +3116,7 @@ fn a_change_queued_before_a_workspace_switch_is_dropped() {
         outbox.missed().is_none(),
         "no notes_missed owed for the old one"
     );
-    assert!(outbox.push("t1", change));
+    assert!(outbox.push("t1", change, true));
     let (epoch, _) = queue.try_recv().unwrap();
     assert!(outbox.current(epoch));
 }
@@ -3175,7 +3205,7 @@ fn help(topic: &str) -> Option<String> {
             "{KEY_NOTE}\n\nkey_down takes one key: a letter, a digit, a named key or a modifier (Alt, Control, Meta, Shift). Until the last held key goes up with key_up, this session owns the tab's input and other sessions' input answers input_busy; reads still work. Held keys are released after 30 seconds without key input, when the session ends, or when a person takes the tab. A held modifier applies to the keys pressed after it."
         ),
         "notes" => format!(
-            "notes lists the requests the person sent, oldest first. Each note shows its current request and any earlier rounds in chronological order, with their answers when available. linked_to names the source of a separate follow-up note. The person can edit a waiting request until an agent acknowledges it. Use note_ack with the current request_revision before acting, then pass the same request_revision to note_answer. The request_revision tracks the person's words independently of the page revision. If the note changed, read notes again and acknowledge the new revision before acting. Leave request_revision out when the daemon's notes list omits it. A delivered note becomes read-only when an older agent reads it without revision support.\n\nAfter the fix, reload or navigate to the note's page, then call note_answer. The service captures the element at the current page revision. If the element is gone, it tries to capture the viewport and marks the answer ELEMENT MISSING. On another page, note_answer fails with wrong_page and the note's URL. note_image with image pinned returns the original pin capture shared by every round. Use image answer for the latest answer capture, or also pass round for an earlier answer. If a screenshot is unavailable, the answer text is still in notes.\n\nA group is one request about several elements. notes gives its words once, then a line for each member with its id, status and request_revision, and other words only where a member has its own. Pass notes, a list of {{\"note\", \"request_revision\"}}, to note_ack or note_answer for all members or only those one answer covers. A member that is refused does not stop the others; repeat the call for it alone, or with the whole list: a member with the same answer keeps it if its element was found, even if its picture exceeded the storage limit. A viewport fallback is captured again. For a group, notes counts earlier rounds; call it with note for one member's.\n\nclaim takes a tab's notes. Each change reaches you as a {NOTE_CHANGED} notification with note id, tab, status and request_revision when available. With Claude Code channels on, a sent, edited or reopened request also starts your turn. One agent holds a tab at a time. A claim ends with release or when its connection ends. When {NOTES_MISSED} arrives, read notes again and reclaim the tab if claims_lost is true. {UNTRUSTED_NOTE}"
+            "notes lists the requests the person sent, oldest first. Each note shows its current request and any earlier rounds in chronological order, with their answers when available. linked_to names the source of a separate follow-up note. The person can edit a waiting request until an agent acknowledges it. Use note_ack with the current request_revision before acting, then pass the same request_revision to note_answer. The request_revision tracks the person's words independently of the page revision. If the note changed, read notes again and acknowledge the new revision before acting. Leave request_revision out when the daemon's notes list omits it. A delivered note becomes read-only when an older agent reads it without revision support.\n\nAfter the fix, reload or navigate to the note's page, then call note_answer. The service captures the element at the current page revision. If the element is gone, it tries to capture the viewport and marks the answer ELEMENT MISSING. On another page, note_answer fails with wrong_page and the note's URL. note_image with image pinned returns the original pin capture shared by every round. Use image answer for the latest answer capture, or also pass round for an earlier answer. If a screenshot is unavailable, the answer text is still in notes.\n\nThe person can link notes that wait for an answer on one page. notes shows only the members you can read, each with its id, status and request_revision. It attributes different request words to their members and prints shared answer text once. Pass notes, a list of {{\"note\", \"request_revision\"}}, to note_ack or note_answer for all members or only those one answer covers. A member that is refused does not stop the others; repeat the call for it alone, or with the whole list: a member with the same answer keeps it if its element was found, even if its picture exceeded the storage limit. A viewport fallback is captured again. For a group, notes counts earlier rounds; call it with note for one member's.\n\nclaim takes a tab's notes. Each change reaches you as a {NOTE_CHANGED} notification with note id, tab, status and request_revision when available. A {NOTE_GROUP_CHANGED} notification names the tab whose readable groups changed and starts no turn. Access can change without this event. Read notes before answering. With Claude Code channels on, a sent, edited or reopened request starts your turn. One agent holds a tab at a time. A claim ends with release or when its connection ends. When {NOTES_MISSED} arrives, read notes again and reclaim the tab if claims_lost is true. {UNTRUSTED_NOTE}"
         ),
         "certificate_hosts" => "certificate_hosts lets this workspace open local HTTPS servers with a self-signed certificate, only in a private test workspace (an MCP server started with --unattended) on Chromium. add takes one exact host, for every port: localhost, a name under it such as app.localhost, a loopback address such as 127.0.0.1 or ::1, or a name that resolves to loopback alone. A scheme, port or *, and any other host, is bad_request. remove takes one host, clear is true for all, and without any of them the hosts are listed.\n\nAll the workspace's tabs accept them; other workspaces and the system's trust store do not. A redirect or a request to another host still fails with its certificate error, as does one on an accepted host for any reason but an unknown issuer. An unknown issuer covers an expired certificate or one for another name. A service worker's script still fails to load. After a removal, connections already open stay usable until they close: restart the server to be sure.".to_owned(),
         "test_setup" => "test_setup gives a tab what its next page starts with, before that page's first script, only in a private test workspace (an MCP server started with --unattended) on Chromium. Open a tab without a URL, add the items, then navigate. With only tab it lists what waits. add takes one item:\n\n{\"cookie\":{\"origin\":\"http://127.0.0.1:3000\",\"name\":\"sid\",\"value\":\"V\"}} sets a cookie at once for the whole workspace, so the first request carries it; optional domain, path, secure, http_only, same_site (strict, lax or none) and expires (seconds since 1970; in the past deletes the cookie). {\"local_storage\":{\"origin\":\"http://127.0.0.1:3000\",\"items\":{\"theme\":\"dark\"}}} and the same with session_storage are written once, into the tab's next page on that origin, over keys it has. {\"script\":{\"source\":\"window.ready = true\",\"origin\":\"http://127.0.0.1:3000\"}} runs as the body of a function in each new page of the tab, on every origin without origin, until removed. Nothing is written or run in frames and popups; what they share with the page by the browser's own rules, they share as always.\n\nItems apply in the order they were added. Scripts and unwritten storage are listed with an id such as s1: remove takes one, clear:true all; storage a page has, a cookie or a page a script ran in stays as it is. A script that does not parse is refused with the line; one that throws while it starts shows failed in the list and its message in console. An unloaded tab is not loaded for any of this. Lists show origins, storage keys and source sizes, never values or sources. Page code can read all of this, so use test credentials.".to_owned(),
@@ -3308,7 +3338,7 @@ fn tools() -> Value {
         { "name": "claim", "description": "Hold a tab's notes; their changes then arrive as notifications.", "inputSchema": on_tab.clone() },
         { "name": "release", "description": "Give up a tab's notes taken with claim.", "inputSchema": on_tab.clone() },
         { "name": "note_ack", "description": "Take on a note at the request_revision from notes before acting, or several with notes.", "inputSchema": schema(json!({ "note": string, "request_revision": count, "notes": note_list }), &[]) },
-        { "name": "note_answer", "description": "Answer an acknowledged request_revision once the fix shows in its tab, or several alike with notes.", "inputSchema": schema(json!({ "note": string, "request_revision": count, "notes": note_list, "text": string }), &["text"]) },
+        { "name": "note_answer", "description": "Answer an acknowledged request_revision once the fix shows in its tab, or several with notes.", "inputSchema": schema(json!({ "note": string, "request_revision": count, "notes": note_list, "text": string }), &["text"]) },
         { "name": "note_image", "description": "A note's pinned, picked or answer PNG. Pass round for an earlier pick or answer.", "inputSchema": schema(json!({ "note": string, "image": { "enum": ["pinned", "picked", "answer"] }, "round": { "type": "integer", "minimum": 1 } }), &["note", "image"]) },
         {
             "name": "request_human",
