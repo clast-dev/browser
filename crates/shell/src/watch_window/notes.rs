@@ -2312,6 +2312,13 @@ mod tests {
         cx.simulate_input("Darker");
         press_keys(cx, "escape");
         shows(cx, "note-kept");
+        let list = view.read_with(cx, |view, _| view.notes.scroll.bounds());
+        let field = cx.debug_bounds("note-field").unwrap();
+        let below = list.bottom() - field.top();
+        assert!(
+            field.top() >= list.top() && below >= theme::ui(20.),
+            "{field:?} in {list:?}"
+        );
         cx.simulate_input("!");
         shows(cx, "note-field");
         // Leaving is refused from afar.

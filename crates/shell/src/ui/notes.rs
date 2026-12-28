@@ -576,7 +576,8 @@ impl NotesView {
     }
 
     /// What Escape says of words that are not saved. A reply to a note that
-    /// changed meanwhile has no Send.
+    /// changed meanwhile has no Send. It is above the field, where the
+    /// smallest window has room for it and the first line of the words.
     fn kept_words(
         &self,
         edit: &NoteEdit,
@@ -1074,6 +1075,7 @@ impl NotesView {
             .flex()
             .flex_col()
             .gap_2()
+            .children(self.kept_words(edit, stale, cx))
             .child(
                 self.revealed(
                     Textarea::new(&edit.input.editor)
@@ -1085,7 +1087,6 @@ impl NotesView {
                     edit.input.editor.focus_handle(cx),
                 ),
             )
-            .children(self.kept_words(edit, stale, cx))
             .child(self.reply_pick(note, edit.pending, cx))
             .when(elsewhere, |editor| {
                 editor.child(
@@ -1299,6 +1300,7 @@ impl NotesView {
                         .child(explanation),
                 )
             })
+            .children(self.kept_words(edit, follow_up, cx))
             .child(
                 self.revealed(
                     Textarea::new(&edit.input.editor)
@@ -1310,7 +1312,6 @@ impl NotesView {
                     edit.input.editor.focus_handle(cx),
                 ),
             )
-            .children(self.kept_words(edit, follow_up, cx))
             .when_some(edit.error.clone(), |editor, error| {
                 editor.child(
                     div()
