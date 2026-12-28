@@ -2179,12 +2179,17 @@ impl Clients {
     }
 
     async fn assert_shared_tab(&mut self, revision: u64) {
-        for client in [&mut self.app, &mut self.agent] {
+        self.assert_listed([(SECOND, "Second"); 2], revision).await;
+    }
+
+    /// The address and title the app and the agent have of the tab.
+    async fn assert_listed(&mut self, shown: [(&str, &str); 2], revision: u64) {
+        for (client, (url, title)) in [&mut self.app, &mut self.agent].into_iter().zip(shown) {
             let visible = client.list_tabs().await.unwrap();
             assert_eq!(visible.len(), 1);
             assert_eq!(visible[0].tab, self.tab);
-            assert_eq!(visible[0].url, SECOND);
-            assert_eq!(visible[0].title.text, "Second");
+            assert_eq!(visible[0].url, url);
+            assert_eq!(visible[0].title.text, title);
             assert_eq!(visible[0].revision, revision);
         }
     }
@@ -2198,7 +2203,10 @@ impl Clients {
 
     async fn wait_for_host_loss(&mut self, revision: u64) {
         wait_for_host_loss(&mut self.agent, &self.tab).await;
-        self.assert_shared_tab(revision).await;
+        // Nobody can say what of them is a password now, so the agent gets
+        // only the site (#1022), and a `data:` address has none.
+        let shown = [(SECOND, "Second"), ("[secret]", "[secret]")];
+        self.assert_listed(shown, revision).await;
     }
 }
 
