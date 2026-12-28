@@ -458,6 +458,10 @@ pub struct LaunchOptions {
     /// temporary profile that goes with it, and a fresh context for each
     /// [`Engine::create_context`].
     pub profile: Option<PathBuf>,
+    /// A file the browser process has open until it is gone, also when this
+    /// process dies first. With a lock on it, nobody else uses the profile
+    /// meanwhile.
+    pub holds: Option<Arc<std::fs::File>>,
     /// Each [`Engine::create_context`] context makes a tab of every popup
     /// its pages open (#534), naming its opener ([`TabInfo::opener`]).
     /// Off, only tabs opened through the context are its tabs.
@@ -473,6 +477,7 @@ impl Default for LaunchOptions {
             scale: None,
             isolate_sites: false,
             profile: None,
+            holds: None,
             adopt_popups: false,
         }
     }

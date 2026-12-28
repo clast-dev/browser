@@ -97,7 +97,7 @@ use std::sync::Arc;
 
 use crate::activation::{self, Inherited};
 use crate::screen::{Viewport, headless_viewport};
-use crate::{Config, Installer, Service, SessionBrowsers, SessionLimits};
+use crate::{Config, Installer, Profile, Service, SessionBrowsers, SessionLimits};
 use clast_browser_engine::{DynEngine, EngineError};
 use clast_browser_engine_chromium::{
     CALL_TIMEOUT, CAPABILITIES, Chromium, HeldChrome, LaunchOptions, NAME, UpdateOutcome,
@@ -566,6 +566,7 @@ async fn run(args: Args, inherited: Option<Inherited>) -> Result<(), String> {
         scale: args.window_size.map(|viewport| viewport.scale),
         isolate_sites: false,
         profile: None,
+        holds: None,
         adopt_popups: true,
     };
     // Each session's Chromium keeps its site data in a profile of its own
@@ -581,13 +582,22 @@ async fn run(args: Args, inherited: Option<Inherited>) -> Result<(), String> {
     }
     let profiles = all_profiles.join(&crate::random_hex()[..8]);
     let launch_profiles = profiles.clone();
-    let launch = move |session: &str| {
+    // Not among those: it stays when its session and this daemon end.
+    let person_profile = args.state_dir.join("your-tabs");
+    let launch = move |profile: Profile<'_>| {
         let (installer, mut opts) = (installer.clone(), opts.clone());
-        let profile = launch_profiles.join(session);
+        let profile = match profile {
+            Profile::Session(session) => launch_profiles.join(session),
+            Profile::Person => person_profile.clone(),
+        };
+        let persons = profile == person_profile;
         Box::pin(async move {
             let held = installer.get().await?;
-            files::create_private_dir(&profile)
-                .map_err(|e| EngineError::Engine(format!("{}: {e}", profile.display())))?;
+            if persons {
+                let lock = profile_lock(&profile.with_extension("lock")).await?;
+                opts.holds = Some(Arc::new(lock));
+            }
+            private_dir(&profile).map_err(|e| at(&profile, &e))?;
             opts.profile = Some(profile);
             let engine = Chromium::launch(&held.exe, &opts).await?;
             eprintln!("clast-browserd: started chromium (pid {})", engine.pid());
@@ -751,6 +761,40 @@ pub(crate) fn terminated() -> std::io::Result<impl Future<Output = ()>> {
 #[cfg(windows)]
 pub(crate) fn terminated() -> std::io::Result<impl Future<Output = ()>> {
     Ok(std::future::pending())
+}
+
+/// How long a browser may still use the profile of the person's tabs: longer
+/// than one gets to close its tabs and itself. One whose service was killed
+/// ends by itself, usually at once.
+const PROFILE_FREE_WITHIN: Duration = Duration::from_secs(20);
+
+/// The lock file `path`, once no browser that [holds](LaunchOptions::holds)
+/// it is left.
+async fn profile_lock(path: &std::path::Path) -> Result<std::fs::File, EngineError> {
+    let deadline = tokio::time::Instant::now() + PROFILE_FREE_WITHIN;
+    loop {
+        if let Some(file) = files::open_alone(path).map_err(|e| at(path, &e))? {
+            return Ok(file);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            let why = "the browser of your last tabs is still closing; try again";
+            return Err(EngineError::Engine(why.into()));
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+fn at(path: &std::path::Path, e: &std::io::Error) -> EngineError {
+    EngineError::Engine(format!("{}: {e}", path.display()))
+}
+
+/// Makes `dir`, or checks that only this user can open the one there is.
+fn private_dir(dir: &std::path::Path) -> std::io::Result<()> {
+    files::create_private_dir(dir)?;
+    match files::is_private_dir(dir)? {
+        true => Ok(()),
+        false => Err(std::io::Error::other("another account can open it")),
+    }
 }
 
 /// How long the helper processes of a browser that is gone get to stop

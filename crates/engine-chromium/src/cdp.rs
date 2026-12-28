@@ -1115,21 +1115,28 @@ const MAX_STDERR: u64 = 8 << 10;
 const STDERR_WITHIN: Duration = Duration::from_secs(1);
 
 /// Starts the browser reading commands from `commands` and writing to
-/// `replies`. This process keeps neither end.
+/// `replies`. This process keeps neither end. The browser keeps `holds` open.
 #[cfg(unix)]
 fn spawn_with_pipes(
     mut cmd: Command,
     commands: io::PipeReader,
     replies: io::PipeWriter,
+    holds: Option<&std::fs::File>,
 ) -> io::Result<Child> {
     use std::os::fd::AsRawFd as _;
     use std::os::unix::process::CommandExt as _;
     let (r, w) = (commands.as_raw_fd(), replies.as_raw_fd());
+    let held = holds.map(|file| file.as_raw_fd());
     // SAFETY: only async-signal-safe calls (fcntl, dup2, the system calls of
     // `skip_core_dumps`) between fork and exec. Duplicating above 10 first keeps dup2 correct even when a
     // source fd is already 3 or 4; dup2 clears close-on-exec on 3 and 4.
     unsafe {
         cmd.pre_exec(move || {
+            if let Some(held) = held
+                && libc::fcntl(held, libc::F_DUPFD, 10) < 0
+            {
+                return Err(io::Error::last_os_error());
+            }
             let r2 = libc::fcntl(r, libc::F_DUPFD_CLOEXEC, 10);
             let w2 = libc::fcntl(w, libc::F_DUPFD_CLOEXEC, 10);
             if r2 < 0 || w2 < 0 || libc::dup2(r2, 3) < 0 || libc::dup2(w2, 4) < 0 {
@@ -1170,6 +1177,7 @@ fn spawn_with_pipes(
     mut cmd: Command,
     commands: io::PipeReader,
     replies: io::PipeWriter,
+    holds: Option<&std::fs::File>,
 ) -> io::Result<Child> {
     use std::os::windows::io::{AsHandle as _, AsRawHandle as _};
     let (r, w) = (commands.as_raw_handle(), replies.as_raw_handle());
@@ -1178,7 +1186,14 @@ fn spawn_with_pipes(
         r as usize, w as usize
     ));
     let handles = [commands.as_handle(), replies.as_handle()];
-    clast_browser_os::process::spawn_with(&mut cmd, &handles)
+    let mut child = clast_browser_os::process::spawn_with(&mut cmd, &handles)?;
+    if let Some(file) = holds
+        && let Err(e) = clast_browser_os::process::give(&child, file)
+    {
+        let _ = child.kill();
+        return Err(e);
+    }
+    Ok(child)
 }
 
 /// The browser process and the one CDP connection to it. Dropping it kills
@@ -1245,7 +1260,7 @@ impl Browser {
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
 
-        let mut child = spawn_with_pipes(cmd, to_chrome_r, from_chrome_w)?;
+        let mut child = spawn_with_pipes(cmd, to_chrome_r, from_chrome_w, opts.holds.as_deref())?;
 
         let pending: Pending = Arc::new(Mutex::new(Some(Calls::default())));
         let (events, _) = broadcast::channel(1024);

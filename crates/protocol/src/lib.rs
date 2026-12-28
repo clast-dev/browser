@@ -1947,6 +1947,15 @@ pub enum Op {
     /// operation, so a service from before it refuses it instead of making a
     /// workspace that closes its tabs.
     CreateLentWorkspace {},
+    /// Owner only: a `chromium` workspace for tabs of the person's own,
+    /// answered like [`Op::CreateWorkspace`] with an empty `token` (#1049):
+    /// no agent has one, may join it or gets a tab of it shared. Its cookies
+    /// and site storage stay on disk when it ends, for the next one. There
+    /// is one at a time: a new one ends the last at once, or answers
+    /// [`ErrorCode::Busy`] while a client is connected with that one's host
+    /// token. A separate operation, so a service from before it refuses it
+    /// instead of making a workspace that forgets.
+    CreatePersonWorkspace {},
     /// Owner only: a private test workspace for an unattended client
     /// (#610), answered like [`Op::CreateWorkspace`] (`mcp_auto`, so it ends
     /// once settled for a while). Never hosted; its agents can never ask for
@@ -7311,6 +7320,10 @@ mod tests {
         let lent = Op::CreateLentWorkspace {};
         assert_eq!(serde_json::to_string(&lent).unwrap(), line);
         assert_eq!(serde_json::from_str::<Op>(line).unwrap(), lent);
+        let line = r#"{"op":"create_person_workspace"}"#;
+        let person = Op::CreatePersonWorkspace {};
+        assert_eq!(serde_json::to_string(&person).unwrap(), line);
+        assert_eq!(serde_json::from_str::<Op>(line).unwrap(), person);
         let hello = ClientMessage::PrivateHello {
             protocol: PROTOCOL_VERSION,
             token: "t".into(),
