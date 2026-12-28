@@ -397,6 +397,9 @@ async fn a_failed_ssh_is_told_with_what_it_said() {
     let (reason, message) = refused(&denied).await;
     assert_eq!(reason, RemoteFailure::SignIn);
     assert_eq!(message, "ssh to me@server failed: denied");
+    // Without it `ssh` says nothing of the kind.
+    let started = ssh.starts().pop().unwrap();
+    assert!(started.contains(" -v "), "{started}");
 
     let missing = RemoteEndpoint::new("server").unwrap();
     let missing = missing.with_ssh(ssh.dir.path().join("none"), [""; 0]);

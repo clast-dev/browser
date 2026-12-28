@@ -14,7 +14,7 @@ use std::{
 
 use clast_browser_sdk::{
     AnyEndpoint, Client, DRIVE_KEYS, DialogKind, DriveInput, Endpoint, Error, ErrorCode,
-    FrameFormat, Press, RemoteEndpoint, Tab,
+    FrameFormat, Press, RemoteEndpoint, RemoteFailure, Tab,
 };
 use gpui::{
     AnyView, App, Bounds, ClipboardItem, Context, CursorStyle, DispatchPhase, Edges,
@@ -530,6 +530,11 @@ async fn poll_tabs(
                 updates.send_if_modified(|current| current.take().is_some());
                 return;
             }
+            // Each further look would ask the person to sign in again.
+            Ok(Err(Error::Remote {
+                reason: RemoteFailure::SignIn,
+                ..
+            })) => return,
             _ => client = None,
         }
     }
@@ -3654,6 +3659,19 @@ mod tests {
         assert!(!press.lost(None));
         press.other_button_released = false;
         assert!(press.lost(None));
+    }
+
+    /// The tabs stay listed after the watch ended, so nobody asked for it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_tabs_are_not_read_again_after_a_refused_sign_in() {
+        let refuses = "echo 'debug1: SSH2_MSG_SERVICE_ACCEPT received' >&2; exit 255";
+        let server = RemoteEndpoint::new("devbox").unwrap();
+        let server = server.with_ssh("/bin/sh", ["-c", refuses]);
+        let (updates, _listed) = watch::channel(None);
+        let polling = poll_tabs(server.into(), "w1".into(), updates);
+        let ended = timeout(Duration::from_secs(10), polling).await;
+        ended.expect("it asks once");
     }
 
     #[test]

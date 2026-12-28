@@ -91,6 +91,15 @@ pub(crate) fn app_servers(dir: Option<PathBuf>, tasks: Handle, cx: &mut App) -> 
     servers
 }
 
+/// Asks each of the app's servers that failed now: the person opens the
+/// window with their list.
+#[cfg(target_os = "macos")]
+pub(crate) fn try_failed_servers(cx: &App) {
+    if let Some(servers) = cx.try_global::<AppServers>() {
+        servers.0.read(cx).try_failed();
+    }
+}
+
 /// Takes these for the app's, for the windows' tests.
 #[cfg(test)]
 pub(crate) fn set_app_servers(servers: Entity<Servers>, cx: &mut App) {
@@ -369,7 +378,6 @@ impl Servers {
         })
     }
 
-    /// Asks each server that failed now: the person opened the list.
     fn try_failed(&self) {
         for entry in &self.entries {
             if matches!(entry.answer, Some(Answer::Failed(_))) {
@@ -515,12 +523,15 @@ struct Form {
 impl EventEmitter<ServersEvent> for ServersView {}
 
 impl ServersView {
+    /// For a window that an agent can open too, out of the person's sight, so
+    /// it asks no server that failed.
     pub fn new(servers: Entity<Servers>, hint: Hint, cx: &mut Context<Self>) -> Self {
         let scroll = ScrollHandle::new();
         Self::laid_out(Layout::Section, servers, hint, scroll, None, cx)
     }
 
-    /// For a page that `scroll` scrolls, with `chosen` marked.
+    /// For a page that `scroll` scrolls, with `chosen` marked. The person
+    /// opened it: servers that failed are asked at once.
     pub fn for_page(
         servers: Entity<Servers>,
         hint: Hint,
@@ -528,6 +539,7 @@ impl ServersView {
         chosen: Option<Chosen>,
         cx: &mut Context<Self>,
     ) -> Self {
+        servers.read(cx).try_failed();
         Self::laid_out(Layout::Page, servers, hint, scroll, chosen, cx)
     }
 
@@ -539,7 +551,6 @@ impl ServersView {
         chosen: Option<Chosen>,
         cx: &mut Context<Self>,
     ) -> Self {
-        servers.read(cx).try_failed();
         let changed = cx.observe(&servers, |view, _, cx| view.sync(cx));
         let mut view = Self {
             layout,
@@ -1822,11 +1833,26 @@ mod tests {
         };
         assert_eq!(asked(window), [false, false]);
         let hint: Hint = Rc::new(|_, _, _, _| unreachable!("nothing is pointed at"));
-        let again = window.new(|cx| ServersView::new(servers.clone(), hint, cx));
+        let new =
+            |cx: &mut Context<ServersView>| ServersView::new(servers.clone(), hint.clone(), cx);
+        window.new(new);
+        assert_eq!(asked(window), [false, false], "an agent can open that");
+        let scroll = ScrollHandle::new();
+        let page = |cx: &mut Context<ServersView>| {
+            ServersView::for_page(servers.clone(), hint.clone(), scroll, None, cx)
+        };
+        window.new(page);
+        assert_eq!(asked(window), [true, false]);
+        #[cfg(target_os = "macos")]
+        window.update(|_, cx| {
+            set_app_servers(servers.clone(), cx);
+            try_failed_servers(cx);
+        });
+        #[cfg(target_os = "macos")]
         assert_eq!(asked(window), [true, false]);
         // What it said last shows until it answers.
-        again.read_with(window, |view, cx| {
-            assert_eq!(view.servers.read(cx).entries[0].answer, Some(failed));
+        servers.read_with(window, |servers, _| {
+            assert_eq!(servers.entries[0].answer, Some(failed));
         });
     }
 

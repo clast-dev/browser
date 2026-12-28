@@ -64,6 +64,12 @@ const SSH_OPTIONS: &[&str] = &[
 /// once it let them in. A jump host comes first with both.
 const SIGNING_IN: &str = "debug1: SSH2_MSG_SERVICE_ACCEPT received";
 const SIGNED_IN: &str = "Authenticated to ";
+/// The same, from before OpenSSH 8.7.
+const SUCCEEDED: &str = "debug1: Authentication succeeded ";
+
+/// The end of a sign-in that was refused. It also comes from the `ssh` of a
+/// `ProxyCommand`, which does not say the rest.
+const REFUSED: &str = ": Permission denied (";
 
 /// How the lines begin that `ssh` says only because of `-v`. What a server
 /// says before the sign-in stays: it can name a page to sign in on.
@@ -496,14 +502,25 @@ impl Said {
     }
 
     /// Whether `ssh` reached a server that did not let it in, yet or at all.
+    /// A network that failed on the way says nothing about the sign-in.
     fn signing_in(&self) -> bool {
         let said = self.0.lock().unwrap();
         let text = String::from_utf8_lossy(&said);
-        let mut steps = text.lines().rev().filter_map(|line| {
-            let signing_in = line.starts_with(SIGNING_IN);
-            (signing_in || line.starts_with(SIGNED_IN)).then_some(signing_in)
-        });
-        steps.next().unwrap_or(false)
+        let mut signing_in = false;
+        for line in text.lines() {
+            if line.contains(REFUSED) {
+                return true;
+            }
+            let lost = line.contains("Connection reset by ")
+                || line.contains("Connection to ") && line.contains(" port ");
+            let signed_in = line.starts_with(SIGNED_IN) || line.starts_with(SUCCEEDED);
+            if line.starts_with(SIGNING_IN) {
+                signing_in = true;
+            } else if lost || signed_in {
+                signing_in = false;
+            }
+        }
+        signing_in
     }
 
     /// In one line, for a message.
@@ -645,7 +662,18 @@ mod tests {
         let denied = "me@devbox: Permission denied (publickey).";
         let refused = said(&[connects, signs_in, banner, offers, denied]).await;
         assert_eq!(refused, (true, format!("{banner} {denied}")));
-        assert_eq!(said(&[connects, signs_in, offers]).await.0, true);
+        assert!(said(&[connects, signs_in, offers]).await.0);
+        for lost in [
+            "Connection reset by 100.64.0.1 port 22",
+            "Connection to 100.64.0.1 port 22 timed out",
+            "ssh_dispatch_run_fatal: Connection to 100.64.0.1 port 22: Broken pipe",
+        ] {
+            let dropped = said(&[connects, signs_in, offers, lost]).await;
+            assert_eq!(dropped, (false, lost.into()));
+        }
+        // A `ProxyCommand` with an `ssh` of its own.
+        let closed = "Connection closed by UNKNOWN port 65535";
+        assert!(said(&[denied, closed]).await.0);
 
         let missing = "sh: clast-browser: not found";
         let sent = "Transferred: sent 3724, received 4184 bytes, in 0.1 seconds";
@@ -655,6 +683,8 @@ mod tests {
         // Through a jump host, which let the person in.
         let jumped = [signs_in, signed_in, connects];
         assert!(!said(&jumped).await.0);
+        let succeeded = "debug1: Authentication succeeded (publickey).";
+        assert!(!said(&[signs_in, succeeded, connects]).await.0);
         assert!(said(&[&jumped[..], &[signs_in, offers]].concat()).await.0);
 
         let remote = RemoteEndpoint::new("devbox").unwrap();
