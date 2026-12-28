@@ -529,7 +529,7 @@ impl ServersView {
         };
         let (about, add) = match form.of {
             Some(_) => ("Where clast-browser is on the server.", "Look there"),
-            None => ("Connects over SSH, as ssh does in a terminal.", "Add"),
+            None => ("Connects with your SSH setup.", "Add"),
         };
         let devices = form.devices.iter().map(|device| {
             let picked = SharedString::from(device.name.clone());
@@ -707,7 +707,8 @@ impl ServersView {
                             Button::new("remove-server")
                                 .ghost()
                                 .xsmall()
-                                .icon(IconName::Close)
+                                // An × ends a session.
+                                .icon(IconName::Minus)
                                 .accessibility_label(format!("Remove {name}"))
                                 .on_click(cx.listener(move |view, _, _, cx| {
                                     // Not the header's click too.

@@ -20,6 +20,10 @@ pub fn connection_message(error: &Error) -> Option<&'static str> {
         {
             Some("Could not connect to the browser service.")
         }
+        // What the SDK says of an open connection that ended.
+        Error::Io(error) if error.kind() == ErrorKind::ConnectionAborted => {
+            Some("The connection to the browser service was lost.")
+        }
         _ => None,
     }
 }
@@ -920,6 +924,10 @@ mod tests {
             (
                 Error::Io(ErrorKind::ConnectionRefused.into()),
                 "Could not connect to the browser service.",
+            ),
+            (
+                Error::Io(ErrorKind::ConnectionAborted.into()),
+                "The connection to the browser service was lost.",
             ),
         ] {
             assert_eq!(connection_message(&error), Some(message));

@@ -307,6 +307,7 @@ for session in server.list_sessions().await? {
 - `clast-browser` has to be on the `PATH` of a command run over SSH, which is
   often shorter than that of a terminal. `with_browser` names another path. On
   a Windows server that runs PowerShell for SSH, it must have no spaces.
+- `login` says which login `ssh` would use there, from the configuration alone.
 - Calls and watches share one connection. Each `driver` has its own, and the
   tab goes back to its agent when that closes.
 - Both ends give up after 30 seconds without a word from the other. The next
@@ -315,6 +316,11 @@ for session in server.list_sessions().await? {
   `clast-browser`, one from before `bridge` or `--newest-picture`, or a
   service that shares no protocol with this SDK. The SDK never starts, stops
   or replaces a service there. The bridge does what every command there does.
+
+The Mac app keeps the servers you add in `<state-dir>/shell-servers.json`. It
+asks each for its sessions every 5 seconds, and one that fails less often, up
+to once a minute. It has one connection per server for all windows, and one
+more while you control a tab. It never hosts a workspace or your profile there.
 
 ### Settings
 

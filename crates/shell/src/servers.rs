@@ -131,7 +131,7 @@ impl Failure {
         let mut message = format!("{}.", error.to_string().trim_end_matches('.'));
         if reason == Some(RemoteFailure::Ssh) {
             message.push_str(&format!(
-                " “ssh {server}” has to work in a terminal without a question."
+                " Make sure that “ssh {server}” works in a terminal and asks nothing."
             ));
         }
         Self {
@@ -202,7 +202,15 @@ pub struct Device {
 }
 
 /// What `tailscale status` lists here; none without Tailscale.
+///
+/// On a Mac the command is Tailscale's app itself. While it is off, asking it
+/// can start it, with its network extension and its updater. So it is asked
+/// only where the network is up; its devices cannot be reached otherwise.
 pub async fn devices() -> Vec<Device> {
+    // A test must not depend on this computer's network, or touch it.
+    if cfg!(test) || !on_tailnet() {
+        return Vec::new();
+    }
     for program in [
         "tailscale",
         // An app that the Dock started has only the system's `PATH`.
@@ -226,6 +234,48 @@ pub async fn devices() -> Vec<Device> {
         }
     }
     Vec::new()
+}
+
+/// Whether this Mac has an address in a Tailscale network now.
+#[cfg(target_os = "macos")]
+fn on_tailnet() -> bool {
+    let mut first = std::ptr::null_mut();
+    // SAFETY: on success `first` is a list that `freeifaddrs` frees below.
+    if unsafe { libc::getifaddrs(&mut first) } != 0 {
+        return false;
+    }
+    let (mut next, mut found) = (first, false);
+    // SAFETY: each entry, its name and its address live until the list is
+    // freed. An address of the family `AF_INET` is a `sockaddr_in`.
+    unsafe {
+        while let Some(entry) = next.as_ref() {
+            let name = std::ffi::CStr::from_ptr(entry.ifa_name);
+            if let Some(address) = entry.ifa_addr.as_ref()
+                && i32::from(address.sa_family) == libc::AF_INET
+            {
+                let address = &*entry.ifa_addr.cast::<libc::sockaddr_in>();
+                let bits = u32::from_be(address.sin_addr.s_addr);
+                found |= is_tailnet(&name.to_string_lossy(), bits.into());
+            }
+            next = entry.ifa_next;
+        }
+        libc::freeifaddrs(first);
+    }
+    found
+}
+
+/// Elsewhere the command is a program of its own, which starts nothing.
+#[cfg(not(target_os = "macos"))]
+fn on_tailnet() -> bool {
+    true
+}
+
+/// Tailscale gives out addresses of 100.64.0.0/10, on a tunnel. So can a
+/// provider, but not on one.
+#[cfg(target_os = "macos")]
+fn is_tailnet(interface: &str, address: std::net::Ipv4Addr) -> bool {
+    let [first, second, ..] = address.octets();
+    interface.starts_with("utun") && first == 100 && second & 0xc0 == 64
 }
 
 /// The devices of `tailscale status --json` that can be a server, those
@@ -295,13 +345,22 @@ mod tests {
         assert_eq!(ssh.short, "can't connect");
         assert_eq!(
             ssh.message,
-            "ssh to devbox failed: no route. “ssh devbox” has to work in a terminal without a question."
+            "ssh to devbox failed: no route. Make sure that “ssh devbox” works in a terminal and asks nothing."
         );
         assert!(failure(RemoteFailure::NoBrowser).needs_path);
         for old in [RemoteFailure::NoBridge, RemoteFailure::Protocol] {
             assert_eq!(failure(old).short, "needs an update");
         }
         assert_eq!(failure(RemoteFailure::Service).short, "no answer");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn only_a_tunnel_with_a_tailscale_address_is_a_tailnet() {
+        let on = |interface, address: [u8; 4]| is_tailnet(interface, address.into());
+        assert!(on("utun4", [100, 64, 0, 1]) && on("utun4", [100, 127, 9, 9]));
+        assert!(!on("utun4", [100, 128, 0, 1]) && !on("utun4", [10, 64, 0, 1]));
+        assert!(!on("en0", [100, 64, 0, 1]));
     }
 
     #[test]

@@ -87,8 +87,8 @@ impl Shell {
             let server = watch.server.as_ref()?;
             Some((server.id, watch.session.clone(), watch.tab.clone()))
         });
-        // The list leaves room for tabs in a low window.
-        let height = theme::ui(SECTION_HEIGHT);
+        // Room for two servers, which leaves some for tabs in a low window.
+        let height = theme::ui(1.5 * SECTION_HEIGHT);
         let max_height = self
             .viewport
             .map_or(height, |viewport| height.min(viewport.height * 0.35));
