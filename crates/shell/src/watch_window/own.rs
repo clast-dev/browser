@@ -675,8 +675,7 @@ async fn close_empty(session: &mut Session, tab: Tab) -> Result<(), ActionError>
     if active || !is_empty(session, &tab) {
         return Ok(());
     }
-    refusal(session.act(Action::Tab(TabCommand::Close(tab))).await)?;
-    Ok(())
+    refusal(act(session, &TabCommand::Close(tab)).await).map(drop)
 }
 
 /// Whether `tab` is open, without a page and without one on its way.
@@ -1456,6 +1455,37 @@ pub(super) mod tests {
             let (tab, mut driver) = at_page(&mut worker, page).await;
             assert_eq!(worker.asks(&mut driver).await.1, tab);
             until(&worker, |tabs| tabs.len() > 1).await;
+            until(&worker, |tabs| tabs.len() == 1).await;
+        }
+
+        /// The window has a tab on show, and lets go of it a moment after.
+        #[tokio::test]
+        async fn an_empty_tab_closes_once_the_window_lets_go_of_it() {
+            let (_daemon, endpoint) = daemon::start().await;
+            let mut worker = Worker::start(&endpoint).await;
+            let page = "<body style=height:90vh onclick=\"
+                const tab = window.open('');
+                setTimeout(() => tab.location = '/report', 1500)\">";
+            let (_, mut driver) = at_page(&mut worker, page).await;
+            let (person, id) = {
+                let own = &worker.workspace;
+                (own.endpoint.clone(), own.id.clone())
+            };
+            let hold = async {
+                let opened = loop {
+                    let session = Session::connect(&person).await.unwrap();
+                    if let Some(row) = session.tabs().tabs().get(1) {
+                        break row.tab.clone();
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                };
+                let mut window = OwnDriver::new(person.clone(), id, opened);
+                window.take().await.unwrap();
+                window
+            };
+            let (window, _) = tokio::join!(hold, worker.asks(&mut driver));
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            drop(window);
             until(&worker, |tabs| tabs.len() == 1).await;
         }
 
