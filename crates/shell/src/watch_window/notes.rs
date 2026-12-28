@@ -21,15 +21,16 @@ use tokio::sync::{mpsc, watch};
 
 use super::{WatchWindow, content_size, hint};
 use crate::drive::view_rect;
-use crate::notes::TargetBox;
+use crate::notes::{TargetBox, composer_header};
 use crate::ui::notes::{HandoverWay, NotesEvent, NotesFacts, NotesView, OpenCapture};
 use crate::ui::theme;
 use crate::ui::viewer::{CaptureViewer, Captures, ViewerClosed};
 use crate::watched_notes::{self, Command, Done};
 use crate::{Frame, NotesAction, PickerState};
 
+const HEADER_LINE: f32 = 18.;
 /// The editor's size at an interface size of 100%.
-const EDITOR: [f32; 2] = [280., 114.];
+const EDITOR: [f32; 2] = [280., 114. + HEADER_LINE + 6.];
 /// What the editor keeps free around itself, and beside its element.
 const MARGIN: f32 = 8.;
 const GAP: f32 = 10.;
@@ -625,9 +626,7 @@ impl WatchWindow {
             return;
         }
         let editor = self.notes.editor.get_or_insert_with(|| Editor {
-            input: cx.new(|cx| {
-                TextareaState::new(window, cx).placeholder("Write a note… Shift-click to add")
-            }),
+            input: cx.new(|cx| TextareaState::new(window, cx).placeholder("Write a note…")),
             target: None,
             picks: 0,
             boundaries: Vec::new(),
@@ -856,6 +855,7 @@ impl WatchWindow {
             element.map(|side| side as f32),
             editor,
             room.map(|side| side as f32),
+            target.in_row,
         )
     }
 
@@ -944,15 +944,27 @@ impl WatchWindow {
                     view.cancel_pick(window, cx);
                 }
             }))
-            .children((selected > 1).then(|| div().text_sm().child(format!("{selected} elements"))))
             .child(
-                div().flex_1().min_h(theme::ui(20.)).child(
-                    Textarea::new(&editor.input)
-                        .aria_label("Note text")
-                        .readonly(editor.settled || editor.partly_added)
-                        .h(relative(1.))
-                        .w_full(),
-                ),
+                div()
+                    .debug_selector(|| "note-editor-header".into())
+                    .flex_none()
+                    .h(theme::ui(HEADER_LINE))
+                    .line_height(theme::ui(HEADER_LINE))
+                    .text_sm()
+                    .child(composer_header(selected)),
+            )
+            .child(
+                div()
+                    .debug_selector(|| "note-editor-field".into())
+                    .flex_1()
+                    .min_h(theme::ui(20.))
+                    .child(
+                        Textarea::new(&editor.input)
+                            .aria_label("Note text")
+                            .readonly(editor.settled || editor.partly_added)
+                            .h(relative(1.))
+                            .w_full(),
+                    ),
             )
             .child(
                 div()
@@ -1079,21 +1091,30 @@ impl WatchWindow {
 }
 
 /// Where an editor of `size` has room beside the element at `[x, y, width,
-/// height]` of an area: to its right, its left, below it, or above it.
-fn beside([x, y, width, height]: [f32; 4], size: [f32; 2], area: [f32; 2]) -> Option<[f32; 2]> {
+/// height]` of an area. Prefer above or below a row to leave its neighbours clear.
+fn beside(
+    [x, y, width, height]: [f32; 4],
+    size: [f32; 2],
+    area: [f32; 2],
+    in_row: bool,
+) -> Option<[f32; 2]> {
     let [right, bottom] = [0, 1].map(|axis| area[axis] - size[axis] - MARGIN);
     if right < MARGIN || bottom < MARGIN {
         return None;
     }
     let along = [x.clamp(MARGIN, right), y.clamp(MARGIN, bottom)];
-    [
+    let mut positions = [
         [x + width + GAP, along[1]],
         [x - size[0] - GAP, along[1]],
         [along[0], y + height + GAP],
         [along[0], y - size[1] - GAP],
-    ]
-    .into_iter()
-    .find(|[x, y]| (MARGIN..=right).contains(x) && (MARGIN..=bottom).contains(y))
+    ];
+    if in_row {
+        positions.rotate_left(2);
+    }
+    positions
+        .into_iter()
+        .find(|[x, y]| (MARGIN..=right).contains(x) && (MARGIN..=bottom).contains(y))
 }
 
 #[cfg(test)]
@@ -1167,7 +1188,7 @@ mod tests {
             width: 80.,
             height: 30.,
         };
-        frame.notes.pick_for_test(&Tab("t1".into()), bounds);
+        frame.notes.pick_for_test(&Tab("t1".into()), bounds, false);
     }
 
     fn update(
@@ -1259,13 +1280,56 @@ mod tests {
     #[test]
     fn the_editor_takes_the_first_side_of_its_element_with_room() {
         let area = [800., 600.];
-        let at = |element| beside(element, EDITOR, area).unwrap();
+        let at = |element| beside(element, EDITOR, area, false).unwrap();
         assert_eq!(at([10., 20., 80., 30.]), [100., 20.]);
-        assert_eq!(at([700., 590., 80., 30.]), [410., 478.]);
+        assert_eq!(at([700., 590., 80., 30.]), [410., 454.]);
         assert_eq!(at([0., 20., 800., 30.]), [8., 60.]);
-        assert_eq!(at([0., 500., 800., 30.]), [8., 376.]);
-        assert_eq!(beside([0., 0., 800., 600.], EDITOR, area), None);
-        assert_eq!(beside([10., 20., 80., 30.], EDITOR, [270., 600.]), None);
+        assert_eq!(at([0., 500., 800., 30.]), [8., 352.]);
+        assert_eq!(beside([0., 0., 800., 600.], EDITOR, area, false), None);
+        assert_eq!(
+            beside([10., 20., 80., 30.], EDITOR, [270., 600.], false),
+            None
+        );
+    }
+
+    #[test]
+    fn the_editor_leaves_the_row_free_when_it_can() {
+        let row = [100., 200., 80., 30.];
+        assert_eq!(beside(row, EDITOR, [800., 600.], true), Some([100., 240.]));
+        assert_eq!(beside(row, EDITOR, [800., 300.], true), Some([100., 52.]));
+        assert_eq!(beside(row, EDITOR, [800., 600.], false), Some([190., 200.]));
+    }
+
+    #[gpui::test]
+    fn selection_header_leaves_room_for_the_note_field(cx: &mut TestAppContext) {
+        let (view, _, cx) = noted(960., 650., 100, cx);
+        let mut frame = blank();
+        pick(&mut frame, 100.);
+        update(&view, &frame, None, Done::Annotate, cx);
+        assert_eq!(composer_header(1), "Shift-click adds more");
+        let header = cx.debug_bounds("note-editor-header").unwrap();
+        let field = cx.debug_bounds("note-editor-field").unwrap();
+        assert!(!header.is_empty());
+        assert!(!header.intersects(&field));
+        assert!(field.size.height >= px(40.));
+        for x in [220., 340.] {
+            frame.notes.pick_for_test(
+                &Tab("t1".into()),
+                Bounds {
+                    x,
+                    y: 20.,
+                    width: 80.,
+                    height: 30.,
+                },
+                true,
+            );
+        }
+        update(&view, &frame, None, Done::Other, cx);
+        assert_eq!(composer_header(3), "3 elements");
+        let header = cx.debug_bounds("note-editor-header").unwrap();
+        let grouped = cx.debug_bounds("note-editor-field").unwrap();
+        assert!(!header.intersects(&grouped));
+        assert_eq!(grouped.size.height, field.size.height);
     }
 
     #[gpui::test]
@@ -1938,6 +2002,11 @@ mod tests {
         ] {
             update(&view, &frame, error, Done::Add, cx);
             let editor = inside(cx, "note-editor");
+            let header = inside(cx, "note-editor-header");
+            assert!(
+                !header.is_empty() && header.intersect(&editor) == header,
+                "{case}"
+            );
             for button in ["cancel-note", "add-note", "annotate"] {
                 let button = inside(cx, button);
                 assert!(!button.is_empty(), "{case}");

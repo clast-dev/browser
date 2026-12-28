@@ -68,6 +68,8 @@ enum Outcome {
         height: f64,
         #[serde(default)]
         extend: bool,
+        #[serde(default)]
+        in_row: bool,
     },
     Cancel,
 }
@@ -394,6 +396,7 @@ impl Picker {
                     width,
                     height,
                     extend,
+                    in_row,
                 },
                 Some(reference),
             ) => {
@@ -426,6 +429,7 @@ impl Picker {
                     revision: active.revision,
                     anchor,
                     extend,
+                    in_row,
                 }
             }
             _ => TabEventKind::PickCancelled,

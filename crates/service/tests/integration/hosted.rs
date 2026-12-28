@@ -821,6 +821,7 @@ async fn relay(
                 bounds: b,
                 revision,
                 extend,
+                in_row,
                 ..
             } => HostEvent::Picked {
                 r#ref,
@@ -833,6 +834,7 @@ async fn relay(
                 revision,
                 anchor: Some(FAKE_ANCHOR.into()),
                 extend,
+                in_row,
             },
             TabEventKind::PickCancelled => HostEvent::PickCancelled,
             _ => continue,
@@ -1813,6 +1815,7 @@ async fn note_markers_outline_and_number_the_picked_group_in_order() {
                     revision: local_revision,
                     anchor: None,
                     extend: index != 0,
+                    in_row: index != 0,
                 },
             )
             .await
@@ -1821,12 +1824,14 @@ async fn note_markers_outline_and_number_the_picked_group_in_order() {
             r#ref,
             revision: picked_revision,
             extend,
+            in_row,
             ..
         } = next_event(&mut events, |e| matches!(e, Event::Picked { .. })).await
         else {
             unreachable!()
         };
         assert_eq!(extend, index != 0);
+        assert_eq!(in_row, index != 0);
         revision = picked_revision;
         selected.push(r#ref);
     }
@@ -2277,6 +2282,7 @@ async fn what_an_app_holds_is_hidden_in_replies_about_the_tab() {
                     revision: 1,
                     anchor: Some(FAKE_ANCHOR.replace("Project settings", "Key Hunter22")),
                     extend: false,
+                    in_row: false,
                 }],
                 _ => vec![],
             };

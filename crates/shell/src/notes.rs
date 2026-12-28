@@ -286,8 +286,17 @@ pub(crate) struct TargetBox {
     reference: String,
     revision: u64,
     pub(crate) bounds: clast_browser_sdk::Bounds,
+    pub(crate) in_row: bool,
     /// [`Annotation::scrolls`] at the click that picked it.
     scrolls: u64,
+}
+
+pub(super) fn composer_header(selected: usize) -> String {
+    if selected > 1 {
+        format!("{selected} elements")
+    } else {
+        "Shift-click adds more".into()
+    }
 }
 
 /// The element the person picks again for the reply they are writing. Only
@@ -596,7 +605,12 @@ impl NotesFrame {
 
     /// Adds a pick of the element at `bounds` on `tab`.
     #[cfg(all(test, any(target_os = "macos", target_os = "linux", windows)))]
-    pub(crate) fn pick_for_test(&mut self, tab: &Tab, bounds: clast_browser_sdk::Bounds) {
+    pub(crate) fn pick_for_test(
+        &mut self,
+        tab: &Tab,
+        bounds: clast_browser_sdk::Bounds,
+        extend: bool,
+    ) {
         let annotation = self.annotations.entry(tab.0.clone()).or_default();
         let reference = format!("e{}", annotation.picks + 1);
         annotation.picked(
@@ -604,9 +618,10 @@ impl NotesFrame {
                 reference: reference.clone(),
                 revision: 1,
                 bounds,
+                in_row: false,
                 scrolls: annotation.scrolls,
             },
-            false,
+            extend,
         );
         let state = PickerState::Picked {
             reference,
@@ -1019,7 +1034,7 @@ impl NotesFrame {
                     if self.picker.get(tab) == Some(&PickerState::Picking)
                         || self.annotations.get(tab).is_some_and(Annotation::armed) =>
                 {
-                    let state = if let Event::Picked { bounds, .. } = event
+                    let state = if let Event::Picked { bounds, in_row, .. } = event
                         && let Some(annotation) = self.annotations.get_mut(tab)
                     {
                         annotation.picked(
@@ -1027,6 +1042,7 @@ impl NotesFrame {
                                 reference: reference.into(),
                                 revision,
                                 bounds: *bounds,
+                                in_row: *in_row,
                                 scrolls: annotation.clicked,
                             },
                             extend,
@@ -2190,6 +2206,7 @@ mod tests {
             },
             revision: 1,
             extend: false,
+            in_row: false,
         };
         let ended = Event::PickCancelled { tab: "t1".into() };
         // It can be of the page before this one, whose pick goes on.
@@ -2424,6 +2441,7 @@ mod tests {
             r#ref: name.into(),
             revision: 7,
             extend: false,
+            in_row: false,
             bounds: Bounds {
                 x,
                 y: 10.,
@@ -2477,6 +2495,7 @@ mod tests {
                 },
                 revision: 1,
                 extend,
+                in_row: false,
             });
         };
         let selected = |frame: &NotesFrame| {
@@ -2532,6 +2551,7 @@ mod tests {
                 width: 40.,
                 height: 20.,
             },
+            in_row: false,
             scrolls: 0,
         };
         for reference in ["e1", "e2", "e3"] {
@@ -2603,6 +2623,7 @@ mod tests {
                             width: 40.,
                             height: 20.,
                         },
+                        in_row: false,
                         scrolls: 0,
                     },
                     true,
@@ -2650,6 +2671,7 @@ mod tests {
             r#ref: name.into(),
             revision: 7,
             extend: false,
+            in_row: false,
             bounds: Bounds {
                 x: 10.,
                 y: 10.,
@@ -2692,6 +2714,7 @@ mod tests {
             r#ref: name.into(),
             revision: 7,
             extend: false,
+            in_row: false,
             bounds: Bounds {
                 x: 10.,
                 y: 10.,
@@ -2738,6 +2761,7 @@ mod tests {
             r#ref: "e42".into(),
             revision: 7,
             extend: false,
+            in_row: false,
             bounds: Bounds {
                 x: 0.,
                 y: 0.,
@@ -2774,6 +2798,7 @@ mod tests {
             r#ref: "e43".into(),
             revision: 7,
             extend: false,
+            in_row: false,
             bounds: Bounds {
                 x: 0.,
                 y: 0.,

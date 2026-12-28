@@ -11363,6 +11363,7 @@ fn client_event(e: clast_browser_engine::TabEvent, epoch: u32, nonce: &str) -> E
             bounds: b,
             revision,
             extend,
+            in_row,
             ..
         } => Event::Picked {
             tab,
@@ -11375,6 +11376,7 @@ fn client_event(e: clast_browser_engine::TabEvent, epoch: u32, nonce: &str) -> E
             },
             revision,
             extend,
+            in_row,
         },
         K::PickCancelled => Event::PickCancelled { tab },
         K::NoteAnchorLost => Event::NoteAnchorLost { tab },

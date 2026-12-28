@@ -19,10 +19,13 @@ use super::{
     watch::InputMonitor,
 };
 use crate::drive::view_rect;
-use crate::{NotesAction, notes::TargetBox};
+use crate::{
+    NotesAction,
+    notes::{TargetBox, composer_header},
+};
 
 const WIDTH: f64 = 280.;
-const HEIGHT: f64 = 114.;
+const HEIGHT: f64 = 133.;
 
 /// The card's size on screen; its contents are laid out in `WIDTH` by `HEIGHT`.
 fn card_size() -> (f64, f64) {
@@ -30,7 +33,7 @@ fn card_size() -> (f64, f64) {
     (WIDTH * scale, HEIGHT * scale)
 }
 
-fn beside(b: Bounds, w: f64, h: f64) -> Option<(f64, f64)> {
+fn beside(b: Bounds, w: f64, h: f64, in_row: bool) -> Option<(f64, f64)> {
     let (width, height) = card_size();
     let (right, bottom) = (w - width - 8., h - height - 8.);
     if right < 8. || bottom < 8. {
@@ -38,14 +41,18 @@ fn beside(b: Bounds, w: f64, h: f64) -> Option<(f64, f64)> {
     }
     let x = b.x.clamp(8., right);
     let y = b.y.clamp(8., bottom);
-    [
+    let mut positions = [
         (b.x + b.width + 10., y),
         (b.x - width - 10., y),
         (x, b.y + b.height + 10.),
         (x, b.y - height - 10.),
-    ]
-    .into_iter()
-    .find(|(x, y)| (8. ..=right).contains(x) && (8. ..=bottom).contains(y))
+    ];
+    if in_row {
+        positions.rotate_left(2);
+    }
+    positions
+        .into_iter()
+        .find(|(x, y)| (8. ..=right).contains(x) && (8. ..=bottom).contains(y))
 }
 
 struct Editor {
@@ -117,7 +124,7 @@ define_class!(
 
 pub(super) struct Composer {
     card: Retained<Card>,
-    count: Retained<NSTextField>,
+    header: Retained<NSTextField>,
     undo: Retained<NSButton>,
     add: Retained<NSButton>,
     target: Option<TargetBox>,
@@ -160,15 +167,13 @@ impl Composer {
             NSSize::new(WIDTH - 20., 60.),
         ));
         field.setUsesSingleLineMode(false);
-        field.setPlaceholderString(Some(&NSString::from_str(
-            "Write a note… Shift-click to add",
-        )));
+        field.setPlaceholderString(Some(&NSString::from_str("Write a note…")));
         field.setToolTip(Some(&NSString::from_str(
             "Shift-click to add or remove elements. ⌥⌘P picks with the keyboard.",
         )));
-        let count = NSTextField::labelWithString(&NSString::from_str(""), mtm);
-        count.setFrame(NSRect::new(
-            NSPoint::new(10., 88.),
+        let header = NSTextField::labelWithString(&NSString::from_str(""), mtm);
+        header.setFrame(NSRect::new(
+            NSPoint::new(10., 107.),
             NSSize::new(WIDTH - 20., 19.),
         ));
         let card = Card::alloc(mtm).set_ivars(Editor {
@@ -183,7 +188,7 @@ impl Composer {
         theme::set_layer_color(&card, theme::SURFACE_2, false);
         theme::set_layer_color(&card, theme::LINE_STRONG, true);
         card.addSubview(&card.ivars().field);
-        card.addSubview(&count);
+        card.addSubview(&header);
         let button = |label: &str, action, x| {
             // SAFETY: Each selector is a one-button action on Card above.
             let button = unsafe {
@@ -330,7 +335,7 @@ impl Composer {
             outline,
             observer,
             card,
-            count,
+            header,
             undo,
             add,
             target: None,
@@ -423,16 +428,9 @@ impl Shell {
         if controls.field.isEditable() == partly_added {
             controls.field.setEditable(!partly_added);
         }
-        controls.field.setFrameSize(NSSize::new(
-            WIDTH - 20.,
-            if selected > 1 { 41. } else { 60. },
-        ));
-        editor.count.setHidden(selected < 2);
-        if selected > 1 {
-            editor
-                .count
-                .setStringValue(&NSString::from_str(&format!("{selected} elements")));
-        }
+        editor
+            .header
+            .setStringValue(&NSString::from_str(&composer_header(selected)));
         editor.undo.setEnabled(moves > 0);
         editor.add.setEnabled(target.is_some());
         editor
@@ -449,7 +447,7 @@ impl Shell {
         }
         let placement = target.and_then(|t| {
             if !watched {
-                return beside(editor.outline.get().unwrap_or(t.bounds), w, h);
+                return beside(editor.outline.get().unwrap_or(t.bounds), w, h, t.in_row);
             }
             // A watched page does not report where a scroll moved the target.
             if moved {
@@ -471,6 +469,7 @@ impl Shell {
                 },
                 w,
                 h,
+                t.in_row,
             )
         });
         let docked = placement.is_none() || (editor.docked && !changed);
@@ -518,14 +517,27 @@ mod tests {
             width: 40.,
             height: 30.,
         };
-        let (x, y) = beside(b, 800., 600.).unwrap();
+        let (x, y) = beside(b, 800., 600., false).unwrap();
         assert!(x + WIDTH < b.x && y + HEIGHT <= 600.);
         let wide = Bounds {
             x: 0.,
             width: 800.,
             ..b
         };
-        assert!(beside(wide, 800., 600.).unwrap().1 + HEIGHT < wide.y);
-        assert!(beside(wide, 200., 100.).is_none());
+        assert!(beside(wide, 800., 600., false).unwrap().1 + HEIGHT < wide.y);
+        assert!(beside(wide, 200., 100., false).is_none());
+    }
+
+    #[test]
+    fn editor_leaves_the_row_free_when_it_can() {
+        let row = Bounds {
+            x: 100.,
+            y: 200.,
+            width: 80.,
+            height: 30.,
+        };
+        assert_eq!(beside(row, 800., 600., true), Some((100., 240.)));
+        assert_eq!(beside(row, 800., 300., true), Some((100., 57.)));
+        assert_eq!(beside(row, 800., 600., false), Some((190., 200.)));
     }
 }

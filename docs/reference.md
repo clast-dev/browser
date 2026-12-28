@@ -3278,7 +3278,9 @@ the selection in order and the editor sits by the last element. A plain click
 moves that last target and keeps the others. **Undo** restores the previous
 selection, as does ⌘Z (Ctrl+Z on Linux and Windows) after undoing the text.
 
-When the page has the keyboard, Up goes to the parent, Down to the first child,
+When the page has the keyboard, walking starts at the hovered element, the
+last pick still in the page, the focused element, or the first element in
+the page, in that order. Up goes to the parent, Down to the first child,
 and Left and Right to the adjacent siblings. Enter picks, and Shift+Enter
 adds or removes the element. Press ⌥⌘P (Ctrl+Alt+P on Linux and Windows) to
 switch between the editor and the page. A pick returns the keys to the editor.

@@ -1749,6 +1749,7 @@ fn sdk_picker_delivers_native_input(
         bounds,
         revision,
         extend: false,
+        ..
     } = picked
     else {
         panic!("native click did not pick: {picked:?}");

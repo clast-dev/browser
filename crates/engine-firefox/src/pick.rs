@@ -114,6 +114,8 @@ enum Outcome {
         height: f64,
         #[serde(default)]
         extend: bool,
+        #[serde(default)]
+        in_row: bool,
     },
     Cancel,
 }
@@ -158,6 +160,7 @@ impl Page {
                     width,
                     height,
                     extend,
+                    in_row,
                 },
                 Some(number),
             ) => {
@@ -175,6 +178,7 @@ impl Page {
                     revision,
                     anchor: report.anchor.filter(|a| a.len() <= MAX_ANCHOR),
                     extend,
+                    in_row,
                 }
             }
             _ => TabEventKind::PickCancelled,

@@ -1370,6 +1370,8 @@ pub enum HostEvent {
         anchor: Option<String>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         extend: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        in_row: bool,
     },
     PickCancelled,
     /// An element the note markers point at left the document.
@@ -1534,6 +1536,8 @@ pub enum Event {
         revision: u64,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         extend: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        in_row: bool,
     },
     /// The pick ended without an element: cancelled ([`Op::PickCancel`] or
     /// Escape), the page navigated, or the element could not be named.
@@ -6540,6 +6544,31 @@ pub enum ErrorCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pick_events_send_in_row_only_when_true_and_allow_unknown_fields() {
+        let pick = serde_json::json!({
+            "kind": "picked", "ref": "e1", "revision": 1,
+            "bounds": { "x": 1, "y": 2, "width": 10, "height": 20 },
+            "future_field": true,
+        });
+        for in_row in [false, true] {
+            let mut wire = pick.clone();
+            if in_row {
+                wire["in_row"] = true.into();
+            }
+            let host: HostEvent = serde_json::from_value(wire.clone()).unwrap();
+            wire["tab"] = "t1".into();
+            let event: Event = serde_json::from_value(wire).unwrap();
+            for encoded in [serde_json::to_value(host), serde_json::to_value(event)] {
+                let encoded = encoded.unwrap();
+                assert_eq!(
+                    encoded.get("in_row").and_then(serde_json::Value::as_bool),
+                    in_row.then_some(true)
+                );
+            }
+        }
+    }
 
     #[test]
     fn drive_keys_are_named_keys_or_mod_shortcuts_but_never_the_clipboard() {

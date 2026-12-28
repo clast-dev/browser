@@ -80,6 +80,7 @@ pub(super) fn exercise_picks(mtm: MainThreadMarker, runtime: &Runtime, run_loop:
     fixture.a_removed_host_cancels_the_pick();
     fixture.a_stale_cancel_does_not_end_a_newer_pick(mtm);
     fixture.enter_on_a_focused_button_picks_that_button();
+    fixture.a_pick_reports_a_button_row_but_not_a_column_or_an_only_child();
     fixture.shift_picks_and_arrow_navigation_leave_the_page_untouched();
     fixture.pagehide_removes_the_overlay_and_ends_the_pick();
     fixture.no_page_sees_the_click_that_picks();
@@ -671,6 +672,35 @@ impl PickerFixture<'_> {
         println!("enter_on_a_focused_button_picks_that_button passed");
     }
 
+    fn a_pick_reports_a_button_row_but_not_a_column_or_an_only_child(&mut self) {
+        self.navigate("note-group.html");
+        for (setup, expected) in [
+            ("", true),
+            (
+                "Object.assign(document.querySelector('main').style, \
+              { flexDirection: 'column', alignItems: 'start' });",
+                false,
+            ),
+            (
+                "document.querySelectorAll('main button:not(:first-child), body > p')\
+              .forEach(el => el.remove());",
+                false,
+            ),
+        ] {
+            self.eval(&format!("{setup} 'ok'"));
+            let snapshot = self.snapshot();
+            self.start();
+            self.click("Save");
+            let event = wait(self.run_loop, || self.events.try_recv().ok());
+            assert!(
+                matches!(&event.kind, TabEventKind::Picked { r#ref, in_row, .. }
+                    if *r#ref == button_ref(&snapshot.text, "Save") && *in_row == expected),
+                "{setup:?}: {event:?}"
+            );
+        }
+        println!("a_pick_reports_a_button_row_but_not_a_column_or_an_only_child passed");
+    }
+
     fn shift_picks_and_arrow_navigation_leave_the_page_untouched(&mut self) {
         self.navigate("note-group.html");
         assert!(self.window.makeFirstResponder(Some(self.view)));
@@ -709,9 +739,9 @@ impl PickerFixture<'_> {
         );
 
         self.start();
+        // The new pick starts at One even though the page still focuses Three.
         for (code, characters, flags) in [
             (126, "\u{f700}", NSEventModifierFlags::empty()),
-            (123, "\u{f702}", NSEventModifierFlags::empty()),
             (125, "\u{f701}", NSEventModifierFlags::empty()),
             (124, "\u{f703}", NSEventModifierFlags::empty()),
             (36, "\r", NSEventModifierFlags::Shift),

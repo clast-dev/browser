@@ -554,6 +554,7 @@ impl Shared {
                 revision,
                 anchor,
                 extend,
+                in_row,
             } => {
                 self.tell(&page).await?;
                 self.with(&page, |known| known.picking = Pick::None);
@@ -568,6 +569,7 @@ impl Shared {
                     revision,
                     anchor,
                     extend,
+                    in_row,
                 };
                 self.sender.event(&tab, picked).await
             }

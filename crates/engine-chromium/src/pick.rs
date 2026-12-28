@@ -482,6 +482,7 @@ async fn picked(
         mut bounds,
         point,
         extend,
+        in_row,
     } = report;
     // Bound to the document the pick started on, not to whatever the tab
     // shows when this runs: a commit can come first.
@@ -586,6 +587,7 @@ async fn picked(
         revision,
         anchor,
         extend,
+        in_row,
     })
 }
 
@@ -663,6 +665,7 @@ struct PickReport {
     bounds: Bounds,
     point: Option<(f64, f64)>,
     extend: bool,
+    in_row: bool,
 }
 
 fn parse(payload: &str) -> Option<PickReport> {
@@ -687,6 +690,7 @@ fn parse(payload: &str) -> Option<PickReport> {
         bounds,
         point: at("cx").zip(at("cy")),
         extend: v.get("extend").and_then(Value::as_bool).unwrap_or_default(),
+        in_row: v.get("in_row").and_then(Value::as_bool).unwrap_or_default(),
     })
 }
 
@@ -820,6 +824,10 @@ mod tests {
         };
         assert!(bounds.width > 0.0 && bounds.height > 0.0);
         assert_eq!(eval(&context, &tab, "document.title").await, "t");
+        assert_eq!(
+            eval(&context, &tab, "typeof globalThis.__clastLastPicked").await,
+            "undefined"
+        );
         assert_eq!(
             eval(&context, &tab, "document.documentElement.outerHTML").await,
             before
@@ -1253,6 +1261,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_pick_reports_a_button_row_but_not_a_column_or_an_only_child() {
+        let (_chromium, context, tab) = setup_at("data:text/html,<main></main>").await;
+        let mut events = context.events().unwrap();
+        for (neighbour, direction, expected) in [
+            ("<button>Archive</button>", "row", true),
+            ("<button>Archive</button>", "column", false),
+            ("", "row", false),
+        ] {
+            eval(
+                &context,
+                &tab,
+                &format!(
+                    "document.body.innerHTML = '<main style=\"display:flex;flex-direction:{direction};align-items:start;gap:12px\">\
+                     <span><button>Save</button></span>{neighbour}</main>'"
+                ),
+            )
+            .await;
+            let save = context.locate(&tab, "span button").await.unwrap().unwrap();
+            let at = eval(
+                &context,
+                &tab,
+                "(() => { const r = document.querySelector('button').getBoundingClientRect(); \
+                 return [r.x + r.width / 2, r.y + r.height / 2] })()",
+            )
+            .await;
+            context.pick_start(&tab).await.unwrap();
+            context
+                .drive(
+                    &tab,
+                    &DriveInput::Click {
+                        at: serde_json::from_value(at).unwrap(),
+                        count: 1,
+                        extend: false,
+                    },
+                )
+                .await
+                .unwrap();
+            let event = next(&mut events).await;
+            assert!(
+                matches!(&event, TabEventKind::Picked { r#ref, in_row, .. }
+                    if *r#ref == save.r#ref && *in_row == expected),
+                "{direction}, neighbour {neighbour:?}: {event:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn shift_picks_and_arrow_navigation_leave_the_page_untouched() {
         let (_chromium, context, tab) = setup_at(
             "data:text/html,<main><section><button id=a>One</button><button id=b>Two</button></section><section><button id=c>Three</button></section></main>",
@@ -1288,13 +1343,8 @@ mod tests {
             TabEventKind::Picked { r#ref, extend: true, .. } if r#ref == one.r#ref));
 
         context.pick_start(&tab).await.unwrap();
-        for key in [
-            "ArrowUp",
-            "ArrowLeft",
-            "ArrowDown",
-            "ArrowRight",
-            "Shift+Enter",
-        ] {
+        // The new pick starts at One even though the page still focuses Three.
+        for key in ["ArrowUp", "ArrowDown", "ArrowRight", "Shift+Enter"] {
             context
                 .drive(&tab, &DriveInput::Key(key.parse().unwrap()))
                 .await
@@ -1302,6 +1352,22 @@ mod tests {
         }
         assert!(matches!(next(&mut events).await,
             TabEventKind::Picked { r#ref, extend: true, .. } if r#ref == two.r#ref));
+
+        eval(&context, &tab, "document.querySelector('#b').remove(); 0").await;
+        let focused_parent = context
+            .locate(&tab, "section + section")
+            .await
+            .unwrap()
+            .unwrap();
+        context.pick_start(&tab).await.unwrap();
+        for key in ["ArrowUp", "Enter"] {
+            context
+                .drive(&tab, &DriveInput::Key(key.parse().unwrap()))
+                .await
+                .unwrap();
+        }
+        assert!(matches!(next(&mut events).await,
+            TabEventKind::Picked { r#ref, .. } if r#ref == focused_parent.r#ref));
         assert_eq!(eval(&context, &tab, "heard").await, json!([]));
     }
 

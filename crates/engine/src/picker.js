@@ -4,7 +4,8 @@
 // engine is `report`, which the engine passes in: it takes one JSON string,
 // `{"kind":"pick","x":..,"y":..,"width":..,"height":..,"cx":..,"cy":..}`
 // (the picked element's border box, and where a pointer click was, in
-// viewport CSS pixels; no `cx`/`cy` for a keyboard click) or `{"kind":"cancel"}`, and
+// viewport CSS pixels; no `cx`/`cy` for a keyboard click; `in_row` is present
+// if the nearest sibling sits alongside it) or `{"kind":"cancel"}`, and
 // is called at most once. The controller has `pick(x, y, extend)`, which picks
 // what is at that viewport point, `cancel()`, which ends it like Escape does,
 // `key(name, extend)`, which navigates or picks, `show(visible)`, which hides
@@ -22,7 +23,8 @@
 // Only real input counts: events a page script dispatches are ignored. The
 // host element is part of the page's DOM, which an isolated world shares:
 // page code can see and remove it (the pick then cancels at the next event).
-// What it cannot reach is the controller and `report`.
+// The controller, `report` and a weak reference to the last pick live in
+// the engine's isolated world, beyond the reach of page scripts.
 /* eslint-disable-next-line @typescript-eslint/no-unused-expressions -- evaluated by the engine as an expression */
 (report) => {
 	const doc = document;
@@ -180,14 +182,44 @@
 		}
 	};
 
+	const inRow = (el, rect) => {
+		if (!rect.width || !rect.height || el === doc.body || !inBody(el)) return false;
+		for (let parent = arrows.ArrowUp.call(el); parent; parent = arrows.ArrowUp.call(el)) {
+			let nearest = null;
+			let distance = Infinity;
+			for (let sibling = arrows.ArrowDown.call(parent); sibling; sibling = arrows.ArrowRight.call(sibling)) {
+				if (sibling === el || sibling === host) continue;
+				const box = rectOf(sibling);
+				if (!box.width || !box.height) continue;
+				const dx = Math.max(rect.left - box.right, box.left - rect.right, 0);
+				const dy = Math.max(rect.top - box.bottom, box.top - rect.bottom, 0);
+				const gap = dx * dx + dy * dy;
+				if (gap < distance) {
+					distance = gap;
+					nearest = box;
+				}
+			}
+			if (nearest) {
+				return nearest.top < rect.bottom && nearest.bottom > rect.top &&
+					(nearest.right <= rect.left || nearest.left >= rect.right);
+			}
+			if (parent === doc.body) break;
+			el = parent;
+		}
+		return false;
+	};
+
 	// `point` is where a pointer click was, so an engine can name what is
 	// there when this script cannot see it (closed shadow roots show only
 	// their host). A keyboard click has none.
 	const choose = (el, point, extend) => {
 		picked = el;
-		const { x, y, width, height } = rectOf(el);
+		globalThis.__clastLastPicked = new WeakRef(el);
+		const rect = rectOf(el);
+		const { x, y, width, height } = rect;
 		const message = { kind: 'pick', x, y, width, height };
 		if (extend) message.extend = true;
+		if (inRow(el, rect)) message.in_row = true;
 		if (point) [message.cx, message.cy] = point;
 		finish(message);
 	};
@@ -200,8 +232,12 @@
 		return el !== host && Node.prototype.contains.call(doc.body, el);
 	};
 
-	const keyTarget = () => {
+	const keyTarget = (walking) => {
 		if (inBody(hovered)) return hovered;
+		if (walking) {
+			const last = globalThis.__clastLastPicked?.deref();
+			if (last !== doc.body && inBody(last)) return last;
+		}
 		let el = doc.activeElement;
 		while (el && shadowOf.call(el)?.activeElement) el = shadowOf.call(el).activeElement;
 		if (el !== doc.body && inBody(el)) return el;
@@ -215,11 +251,12 @@
 			finish({ kind: 'cancel' });
 			return;
 		}
-		const el = keyTarget();
+		const step = arrows[name];
+		const el = keyTarget(step);
 		if (name === 'Enter') choose(el || doc.documentElement, null, extend);
-		else if (el && arrows[name]) {
+		else if (el && step) {
 			keyboard = true;
-			const next = arrows[name].call(el);
+			const next = step.call(el);
 			hovered = inBody(next) ? next : el;
 			Element.prototype.scrollIntoView.call(hovered, {
 				block: 'nearest', inline: 'nearest', behavior: 'instant'

@@ -601,6 +601,8 @@ pub enum TabEventKind {
         revision: u64,
         anchor: Option<String>,
         extend: bool,
+        /// The nearest sibling with a box is alongside the picked element.
+        in_row: bool,
     },
     /// The pick ended without an element: cancelled, the page navigated, or
     /// the element could not be named.

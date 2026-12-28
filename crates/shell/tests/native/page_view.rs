@@ -327,28 +327,20 @@ fn inspectable(page: &WKWebView) -> bool {
 }
 
 fn click(view: &NSView, x: f64, y: f64) {
+    click_with_flags(view, x, y, NSEventModifierFlags::empty());
+}
+
+fn click_with_flags(view: &NSView, x: f64, y: f64, flags: NSEventModifierFlags) {
     let app = NSApplication::sharedApplication(MainThreadMarker::new().unwrap());
     let window = view.window().unwrap();
-    let y = if view.isFlipped() {
-        y
-    } else {
-        view.bounds().size.height - y
-    };
-    let point = view.convertPoint_toView(NSPoint::new(x, y), None);
+    let point = window_point(view, x, y);
     // AppKit can consume the first click on WebKit in a non-key window.
     // Preserve the window's hit testing for overlays before sending the click.
     let background_target = (view.downcast_ref::<WKWebView>().is_some() && !window.isKeyWindow())
-        .then(|| {
-            let content = window.contentView().unwrap();
-            // SAFETY: AppKit owns the live view hierarchy on this thread.
-            let parent = unsafe { content.superview() }.unwrap();
-            content
-                .hitTest(parent.convertPoint_fromView(point, None))
-                .unwrap()
-        });
+        .then(|| hit_view(&window, point).unwrap());
     for kind in [NSEventType::LeftMouseDown, NSEventType::LeftMouseUp] {
         let event = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
-            kind, point, NSEventModifierFlags::empty(), 0., window.windowNumber(), None, 1, 1, 1.,
+            kind, point, flags, 0., window.windowNumber(), None, 1, 1, 1.,
         )
         .unwrap();
         match (&background_target, kind) {
@@ -357,6 +349,22 @@ fn click(view: &NSView, x: f64, y: f64) {
             (None, _) => app.sendEvent(&event),
         }
     }
+}
+
+fn window_point(view: &NSView, x: f64, y: f64) -> NSPoint {
+    let y = if view.isFlipped() {
+        y
+    } else {
+        view.bounds().size.height - y
+    };
+    view.convertPoint_toView(NSPoint::new(x, y), None)
+}
+
+fn hit_view(window: &NSWindow, point: NSPoint) -> Option<Retained<NSView>> {
+    let content = window.contentView()?;
+    // SAFETY: AppKit owns the live view hierarchy on this thread.
+    let parent = unsafe { content.superview() }?;
+    content.hitTest(parent.convertPoint_fromView(point, None))
 }
 
 struct Clipboard {
@@ -589,6 +597,9 @@ async fn serve_fixtures() -> Fixtures {
                     }
                     Some("/b") => "<!doctype html><title>Page B</title><h1>Page B</h1>",
                     Some("/recording") => recording_clip::PAGE,
+                    Some("/note-group.html") => {
+                        include_str!("../../../../fixtures/note-group.html")
+                    }
                     Some("/sign-in") => include_str!("../../../../fixtures/sign-in.html"),
                     // A single-page sign-in that keeps its address. The test
                     // lets each response through after the form has gone.
@@ -1021,6 +1032,89 @@ async fn hosted_toolbar_controls_the_mounted_page(
         .await;
 }
 
+async fn note_editor_leaves_the_row_clickable(
+    cx: &mut AsyncApp,
+    window: ShellWindow,
+    shell: &Entity<Shell>,
+    fixtures: &Fixtures,
+    chrome: &NSView,
+) {
+    let native = chrome.window().unwrap();
+    let url = fixtures.url("note-group.html");
+    enter_address(&native, &url);
+    wait_for(cx, "button row for picking", |cx| {
+        cx.read_entity(shell, |shell, _| {
+            let tab = shell.frame().active()?;
+            (tab.url == url && !tab.loading && tab.title == "Note group").then_some(())
+        })
+    })
+    .await;
+    let page = mounted(cx, window).unwrap();
+    let picking = |cx: &mut AsyncApp| {
+        cx.read_entity(shell, |shell, _| {
+            let frame = shell.frame();
+            frame.notes().picker(&frame.active()?.tab).cloned()
+        })
+    };
+    click(
+        chrome,
+        chrome.bounds().size.width - PICK_FROM_RIGHT,
+        TOOLBAR_Y,
+    );
+    wait_for(cx, "picker starts on the row", |cx| {
+        (picking(cx) == Some(PickerState::Picking)).then_some(())
+    })
+    .await;
+
+    let mut previous = None;
+    for (index, label) in ["Save", "Archive", "Delete"].into_iter().enumerate() {
+        let script = format!(
+            "(() => {{ const r = document.querySelectorAll('main button')[{index}].getBoundingClientRect(); \
+             return [r.x + r.width / 2, r.y + r.height / 2].join(','); }})()"
+        );
+        let center = javascript(&page, &script).await;
+        let (x, y) = center.split_once(',').unwrap();
+        let (x, y) = (x.parse().unwrap(), y.parse().unwrap());
+        // A click intercepted by the text field can start AppKit's own
+        // mouse tracking loop. Fail at the hit test before dispatching it.
+        assert!(
+            hit_view(&native, window_point(&page, x, y))
+                .is_some_and(|view| view.isDescendantOf(&page)),
+            "the note editor covers {label}"
+        );
+        let flags = if index == 0 {
+            NSEventModifierFlags::empty()
+        } else {
+            NSEventModifierFlags::Shift
+        };
+        click_with_flags(&page, x, y, flags);
+        previous = Some(
+            wait_for(cx, &format!("note editor leaves {label} clickable"), |cx| {
+                picking(cx).filter(|pick| {
+                    matches!(pick, PickerState::Picked { .. }) && Some(pick) != previous.as_ref()
+                })
+            })
+            .await,
+        );
+        wait_for_next_frame(cx, window).await;
+        if index == 0 {
+            capture_note_state(cx, &native, "note-row-first").await;
+        }
+    }
+    capture_note_state(cx, &native, "note-row-group").await;
+    NSApplication::sharedApplication(MainThreadMarker::new().unwrap()).sendEvent(&key_event(
+        &native,
+        "\u{1b}",
+        53,
+        NSEventModifierFlags::empty(),
+    ));
+    wait_for(cx, "row draft cancelled", |cx| {
+        picking(cx).is_none().then_some(())
+    })
+    .await;
+    println!("ok note_editor_leaves_the_row_clickable");
+}
+
 async fn native_picker_queues_a_note_and_draws_its_marker(
     cx: &mut AsyncApp,
     window: ShellWindow,
@@ -1031,6 +1125,7 @@ async fn native_picker_queues_a_note_and_draws_its_marker(
         .update(cx, |_, window, _| Retained::<NSView>::from(chrome(window)))
         .unwrap();
     let native = chrome.window().unwrap();
+    note_editor_leaves_the_row_clickable(cx, window, shell, fixtures, &chrome).await;
     let url = fixtures.url("counter");
     enter_address(&native, &url);
     wait_for(cx, "counter page for picking", |cx| {

@@ -1267,6 +1267,7 @@ impl Context for FakeContext {
                 revision,
                 anchor: None,
                 extend: false,
+                in_row: false,
             };
             self.emit(tab, picked);
         }
