@@ -113,13 +113,16 @@ const PLACE: &str = "async (el, points, border, frac, scroll) => {
             }
             const [dx, dy] = page();
             if (dx || dy) scrollBy({ left: dx, top: dy, behavior: 'instant' });
-            // The wheel uses WebKit's rendered hit regions. Let them update
-            // after scrolling, with a timer for views that miss a frame.
+            // WebKit takes a wheel by the last frame it has. Before the frame
+            // with this scroll, the wheel is lost: it goes by what was under
+            // the point, or the scroll undoes it. A page under load can wait
+            // long for a frame; a hidden one gets none.
             if (at() !== start) await new Promise((resolve) => {
                 let frame = requestAnimationFrame(() => {
                     frame = requestAnimationFrame(() => { clearTimeout(timer); resolve(); });
                 });
-                const timer = setTimeout(() => { cancelAnimationFrame(frame); resolve(); }, 150);
+                const timer = setTimeout(() => { cancelAnimationFrame(frame); resolve(); },
+                    document.hidden ? 150 : 1000);
             });
         }
     }
