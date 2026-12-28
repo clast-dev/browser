@@ -271,12 +271,18 @@ const NEXTEST_RUN: &str = "cargo nextest run --locked --no-fail-fast";
 const EXTRA_TESTS: &str = "cargo test --locked --test site_cookies --test context_fixtures";
 const NEXTEST: [&str; 3] = [NEXTEST_RUN, "cargo test --locked --doc", EXTRA_TESTS];
 
+/// Only full suites need a workspace prebuild. Targeted tests and window
+/// programs can build the daemon themselves if they need it.
+pub fn workspace_suite(command: &[String]) -> bool {
+    [TEST, NEXTEST_RUN]
+        .iter()
+        .any(|suite| command.iter().eq(suite.split_whitespace()))
+}
+
 /// Window programs already use the desktop lock. Only the headless suites
 /// need admission, not doctests or the checker's own tests.
 pub fn browser_suite(command: &[String]) -> bool {
-    [TEST, NEXTEST_RUN, EXTRA_TESTS]
-        .iter()
-        .any(|suite| command.iter().eq(suite.split_whitespace()))
+    workspace_suite(command) || command.iter().eq(EXTRA_TESTS.split_whitespace())
 }
 
 /// The test commands for `host`.
@@ -731,6 +737,19 @@ mod tests {
         assert_eq!(lint.commands, vec![words(CLIPPY)]);
         let macos = without_programs.iter().find(|c| c.id == "macos").unwrap();
         assert_eq!(macos.commands, vec![words(CLIPPY), words(TEST)]);
+    }
+
+    #[test]
+    fn only_full_suites_prebuild_the_workspace() {
+        assert!(workspace_suite(&words(TEST)));
+        assert!(workspace_suite(&words(NEXTEST_RUN)));
+        for targeted in [
+            EXTRA_TESTS,
+            "cargo test --locked --doc",
+            "cargo test --locked --test page_view",
+        ] {
+            assert!(!workspace_suite(&words(targeted)));
+        }
     }
 
     /// Nextest replaces `cargo test` only where it runs; a check for another
