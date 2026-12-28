@@ -14,8 +14,9 @@ use super::{Installed, Shell};
 use crate::ui::servers::{AskedOn, ServersEvent, ServersView, app_servers};
 use crate::ui::sessions::SECTION_HEIGHT;
 
-/// The tab on screen, and whether the person drives an agent's there.
-type Seen = Option<(OnScreen, bool)>;
+/// The tab on screen, and whether the person drives an agent's there. `None`
+/// while the window starts, before its own tabs are there.
+type Seen = Option<(Option<OnScreen>, bool)>;
 
 pub(super) struct ServersUi {
     pub(super) view: Entity<ServersView>,
@@ -116,7 +117,9 @@ impl Shell {
     }
 
     fn seen(&self) -> Seen {
-        Some((self.on_screen()?, self.driving()))
+        let tab = self.on_screen();
+        let starts = tab.is_none() && !self.connected;
+        (!starts).then(|| (tab, self.driving()))
     }
 
     fn try_reveal_on_server(&mut self, cx: &mut Context<Self>) {
@@ -127,8 +130,7 @@ impl Shell {
         let Some((alert, then)) = ui.reveal.take() else {
             return;
         };
-        // The person chose another tab since, or took control of this one. A
-        // window that just opened gets its own tab only now.
+        // The person chose another tab since, or took control of this one.
         if then.is_some() && then != now {
             return;
         }
@@ -603,6 +605,24 @@ mod tests {
             heard.iter().all(|(_, said)| said.is_some())
         });
         assert_eq!(watched(cx), None);
+        // From the start page, which has no tab, to an agent's.
+        let home = |shell: &mut Shell, _: &mut Window, _: &mut Context<Shell>| {
+            shell.frame = crate::Frame::default();
+            assert!(shell.on_screen().is_none());
+        };
+        window.update(cx, home).unwrap();
+        servers.update(cx, |servers, cx| servers.ask_again(second, cx));
+        open(cx, &ids[1]);
+        let watch = |shell: &mut Shell, _: &mut Window, cx: &mut Context<Shell>| {
+            shell.watch_tab("w9".into(), Tab("t9".into()), "Watching".into(), cx);
+        };
+        window.update(cx, watch).unwrap();
+        until(&runtime, cx, "the second server answers again", |cx| {
+            let heard = servers.read_with(cx, |servers, _| servers.heard());
+            heard.iter().all(|(_, said)| said.is_some())
+        });
+        let still = window.update(cx, |shell, _, _| shell.watched().unwrap().0 == "w9");
+        assert!(still.unwrap());
         open(cx, &ids[0]);
         let local = window.update(cx, |shell, _, _| shell.reveal.is_some());
         assert!(!local.unwrap(), "the last alert counts");
