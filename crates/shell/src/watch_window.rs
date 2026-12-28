@@ -2514,7 +2514,7 @@ impl Render for WatchWindow {
                 }
                 // The input method's while it composes, and a focused
                 // button's of the window.
-                if event.keystroke.key == "space"
+                if is_space(&event.keystroke)
                     && !(view.composer.marked().is_empty() && view.focus.is_focused(window))
                 {
                     return;
@@ -2656,6 +2656,12 @@ enum KeyInput {
     Paste,
 }
 
+/// GPUI names the key by its text when an input method or a keyboard on the
+/// screen sends it under Wayland.
+fn is_space(stroke: &Keystroke) -> bool {
+    matches!(stroke.key.as_str(), "space" | " ")
+}
+
 fn key_input(stroke: &Keystroke) -> Option<KeyInput> {
     let modifiers = stroke.modifiers;
     if modifiers.platform {
@@ -2667,6 +2673,7 @@ fn key_input(stroke: &Keystroke) -> Option<KeyInput> {
             "ArrowRight" => "right",
             "ArrowUp" => "up",
             "ArrowDown" => "down",
+            "Space" => return is_space(stroke),
             name => name,
         };
         name.eq_ignore_ascii_case(&stroke.key)
@@ -3175,8 +3182,13 @@ mod tests {
             ..Keystroke::parse(stroke).unwrap()
         };
         inputs(cx);
+        let on_screen = Keystroke {
+            key: " ".into(),
+            ..stroke("space", " ")
+        };
         for (pressed, input) in [
             (stroke("space", " "), key("Space")),
+            (on_screen, key("Space")),
             (stroke("shift-space", " "), key("Shift+Space")),
             // A dead key came before it.
             (stroke("space", "´"), text("´")),
