@@ -224,12 +224,15 @@ async fn a_lost_connection_is_opened_again_by_the_next_call() {
     let server = server().await;
     let ssh = Ssh::new();
     let remote = ssh.to(&server.state);
+    assert!(!remote.is_connected());
     let mut watch = remote.watch(&server.session, &server.tab).await.unwrap();
+    assert!(remote.is_connected());
     let pid = ssh.starts()[0].split(' ').next().unwrap().to_owned();
     // SAFETY: only signals the process this test started.
     unsafe { libc::kill(pid.parse().unwrap(), libc::SIGKILL) };
     let lost = async { while let Ok(Some(_)) = watch.next().await {} };
     timeout(SOON, lost).await.unwrap();
+    assert!(!remote.is_connected());
     remote.list_sessions().await.unwrap();
     assert_eq!(ssh.starts().len(), 2);
 }
@@ -385,6 +388,21 @@ async fn a_failed_ssh_is_told_with_what_it_said() {
     let (reason, message) = refused(&says(&ssh, said, 255)).await;
     assert_eq!(reason, RemoteFailure::Ssh);
     assert_eq!(message, format!("ssh to me@server failed: {said}"));
+
+    let reached = "debug1: SSH2_MSG_SERVICE_ACCEPT received";
+    let denied = if cfg!(windows) {
+        ssh.script(&format!(
+            "echo {reached} 1>&2\r\necho denied 1>&2\r\nexit 255\r\n"
+        ))
+    } else {
+        ssh.script(&format!("echo '{reached}\ndenied' >&2\nexit 255\n"))
+    };
+    let (reason, message) = refused(&denied).await;
+    assert_eq!(reason, RemoteFailure::SignIn);
+    assert_eq!(message, "ssh to me@server failed: denied");
+    // Without it `ssh` says nothing of the kind.
+    let started = ssh.starts().pop().unwrap();
+    assert!(started.contains(" -v "), "{started}");
 
     let missing = RemoteEndpoint::new("server").unwrap();
     let missing = missing.with_ssh(ssh.dir.path().join("none"), [""; 0]);

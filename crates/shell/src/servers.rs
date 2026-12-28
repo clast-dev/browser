@@ -20,6 +20,12 @@ const FILE: &str = "shell-servers.json";
 /// after ever longer, up to this.
 const ASK_AGAIN_WITHIN: Duration = Duration::from_secs(60);
 
+/// How many minutes until a server that did not let the person in is asked
+/// again. Each attempt can ask them for a key's touch or an agent's yes, and a
+/// server can block an address that it refuses often. It is asked at all for
+/// a key that they unlock later.
+const SIGN_IN_AGAIN_MINUTES: u64 = 30;
+
 /// How long another app may take to save the list. The window waits for it.
 const LOCKED_WITHIN: Duration = Duration::from_millis(100);
 
@@ -145,6 +151,8 @@ pub struct Failure {
     /// The server has no `clast-browser` that works where a command looks for
     /// one. Another can be elsewhere.
     pub needs_path: bool,
+    /// It was reached, and did not let the person in.
+    pub sign_in: bool,
 }
 
 impl Failure {
@@ -155,6 +163,7 @@ impl Failure {
         };
         let (short, needs_path) = match reason {
             Some(RemoteFailure::Ssh) => ("can't connect", false),
+            Some(RemoteFailure::SignIn) => ("can't sign in", false),
             Some(RemoteFailure::NoBrowser) => ("not installed", true),
             Some(RemoteFailure::NoBridge | RemoteFailure::Protocol) => ("needs an update", true),
             _ => ("no answer", false),
@@ -163,15 +172,22 @@ impl Failure {
         if !message.ends_with(['.', '?', '!']) {
             message.push('.');
         }
-        if reason == Some(RemoteFailure::Ssh) {
+        let sign_in = reason == Some(RemoteFailure::SignIn);
+        if sign_in || reason == Some(RemoteFailure::Ssh) {
             message.push_str(&format!(
                 " Make sure that “ssh {server}” works in a terminal and asks nothing."
+            ));
+        }
+        if sign_in {
+            message.push_str(&format!(
+                " The app tries again by itself after {SIGN_IN_AGAIN_MINUTES} minutes."
             ));
         }
         Self {
             short,
             message,
             needs_path,
+            sign_in,
         }
     }
 }
@@ -190,20 +206,21 @@ pub async fn follow(
     loop {
         let asking = async {
             let answer = ask(&endpoint, &mut connected).await;
-            let failed = matches!(answer, Answer::Failed(_));
-            if !failed {
-                wait = POLL_EVERY;
-            }
+            let refused = matches!(&answer, Answer::Failed(failure) if failure.sign_in);
+            let pause = pause(&answer, &mut wait);
             answers.send_if_modified(|last| {
                 let changed = last.as_ref() != Some(&answer);
                 *last = Some(answer);
                 changed || tell
             });
             tell = false;
-            tokio::time::sleep(wait).await;
-            if failed {
-                wait = (wait * 2).min(ASK_AGAIN_WITHIN);
-            }
+            // The person can sign in with a tab they watch there.
+            let signed_in = async {
+                while !refused || !endpoint.is_connected() {
+                    tokio::time::sleep(POLL_EVERY).await;
+                }
+            };
+            tokio::time::timeout(pause, signed_in).await.ok();
         };
         tokio::select! {
             () = answers.closed() => return,
@@ -213,6 +230,24 @@ pub async fn follow(
                 tell = true;
             }
             () = asking => {}
+        }
+    }
+}
+
+/// How long until the server is asked again after this answer. `wait` is that
+/// for one that cannot be reached, and grows with each such answer.
+fn pause(answer: &Answer, wait: &mut Duration) -> Duration {
+    match answer {
+        Answer::Failed(failure) if failure.sign_in => {
+            Duration::from_secs(SIGN_IN_AGAIN_MINUTES * 60)
+        }
+        Answer::Failed(_) => {
+            let longer = (*wait * 2).min(ASK_AGAIN_WITHIN);
+            std::mem::replace(wait, longer)
+        }
+        Answer::Sessions { .. } => {
+            *wait = POLL_EVERY;
+            POLL_EVERY
         }
     }
 }
@@ -480,6 +515,58 @@ mod tests {
         assert_eq!(*answered.borrow(), first);
     }
 
+    /// Each sign-in can ask the person for something, or bring the server
+    /// closer to blocking them. A network that is back costs neither.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_refused_sign_in_waits_for_the_person_and_a_lost_network_does_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let start = |name: &str, says: &str| {
+            let log = dir.path().join(name);
+            let script = format!("echo >> '{}'; echo '{says}' >&2; exit 255", log.display());
+            let endpoint = Server::new(name).endpoint().unwrap();
+            let endpoint = endpoint.with_ssh("/bin/sh", ["-c", &script]);
+            let (again, (answers, answered)) = (Arc::new(Notify::new()), watch::channel(None));
+            tokio::spawn(follow(endpoint, again.clone(), answers));
+            let starts = move || std::fs::read_to_string(&log).map_or(0, |log| log.lines().count());
+            (starts, again, answered)
+        };
+        let until = async |done: &dyn Fn() -> bool| {
+            let waiting = async {
+                while !done() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            };
+            let waited = tokio::time::timeout(POLL_EVERY * 4, waiting).await;
+            waited.expect("another attempt");
+        };
+        let reached = "debug1: SSH2_MSG_SERVICE_ACCEPT received";
+        let (refused, again, _refused) = start("refused", reached);
+        let (off, _, _off) = start("off", "No route to host");
+        until(&|| off() == 2).await;
+        assert_eq!(refused(), 1);
+        again.notify_one();
+        until(&|| refused() == 2).await;
+    }
+
+    #[test]
+    fn only_a_refused_sign_in_waits_longer_than_a_minute() {
+        let failed = |reason| {
+            let message = String::new();
+            Answer::Failed(Failure::new("devbox", &Error::Remote { reason, message }))
+        };
+        let (off, refused) = (failed(RemoteFailure::Ssh), failed(RemoteFailure::SignIn));
+        let mut wait = POLL_EVERY;
+        let pauses = [(); 6].map(|()| pause(&off, &mut wait).as_secs());
+        assert_eq!(pauses, [5, 10, 20, 40, 60, 60]);
+        assert_eq!(pause(&refused, &mut wait).as_secs(), 30 * 60);
+        assert_eq!(pause(&off, &mut wait).as_secs(), 60);
+        let (list, login) = (Vec::new(), None);
+        let answered = Answer::Sessions { list, login };
+        assert_eq!(pause(&answered, &mut wait), POLL_EVERY);
+        assert_eq!(pause(&off, &mut wait), POLL_EVERY);
+    }
+
     #[test]
     fn servers_are_kept_and_a_broken_list_is_not_taken_for_none() {
         let dir = tempfile::tempdir().unwrap();
@@ -506,6 +593,15 @@ mod tests {
         assert_eq!(
             ssh.message,
             "ssh to devbox failed: no route. Make sure that “ssh devbox” works in a terminal and asks nothing."
+        );
+        let refused = failure(RemoteFailure::SignIn);
+        assert_eq!(refused.short, "can't sign in");
+        assert_eq!(
+            refused.message,
+            format!(
+                "{} The app tries again by itself after 30 minutes.",
+                ssh.message
+            )
         );
         assert!(failure(RemoteFailure::NoBrowser).needs_path);
         for old in [RemoteFailure::NoBridge, RemoteFailure::Protocol] {

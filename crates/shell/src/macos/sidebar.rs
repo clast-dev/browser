@@ -139,6 +139,7 @@ impl Shell {
         {
             self.error = Some(format!("Could not save the sidebar setting: {error}"));
         }
+        self.try_failed_servers(cx);
         cx.notify();
     }
 

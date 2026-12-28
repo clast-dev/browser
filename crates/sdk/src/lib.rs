@@ -290,8 +290,12 @@ pub enum Error {
 /// What is missing for a connection to a service on another machine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RemoteFailure {
-    /// `ssh` could not run, reach the server or sign in.
+    /// `ssh` could not run or reach the server.
     Ssh,
+    /// The server, or a jump host, refused the sign-in, or it did not finish
+    /// in time: a key can wait for the person. Trying again soon asks them
+    /// again, and a server can block an address that is refused often.
+    SignIn,
     /// The server has no `clast-browser` that a command over SSH can run.
     NoBrowser,
     /// The server's `clast-browser` is from before its `bridge` command.

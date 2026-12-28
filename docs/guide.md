@@ -87,6 +87,10 @@ and hand it back as you do here.
   logins do not work in it.
 - A server that does not answer says why. If `clast-browser` is not on the
   server's `PATH`, or the one there is too old, choose **Name its path…**.
+- After a sign-in that is refused or that nobody answers, the app waits 30
+  minutes before it tries again, so that a key's question does not come every
+  minute. **Try again** or opening the list asks at once. If you sign in again
+  with a tab you watch there, the list comes back by itself.
 - **−** takes the server off the list. Its sessions go on.
 - On Linux and Windows, Tab and the arrows go through the servers and their
   sessions too. On a server, Enter folds its sessions, Delete takes it off the
