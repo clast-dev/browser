@@ -165,6 +165,8 @@ impl Browser {
         let options = LaunchOptions {
             no_sandbox: std::env::var_os("CLAST_BROWSER_NO_SANDBOX").is_some_and(|v| v == "1"),
             isolate_sites: true,
+            // As the service launches it.
+            adopt_popups: true,
             ..Default::default()
         };
         let chrome = chrome.await.unwrap().unwrap();
@@ -338,6 +340,20 @@ async fn a_service_worker_is_offline_with_its_page() {
     assert_eq!(browser.through(&tab).await, KEPT);
     browser.put(&tab, ONLINE).await;
     assert_eq!(browser.through(&tab).await, DATA);
+}
+
+/// #1146: what a page asks for as it hears of the change is under it already.
+#[tokio::test]
+async fn a_page_that_hears_of_a_change_has_its_service_worker_under_it() {
+    let browser = Browser::start().await;
+    let tab = browser.open().await;
+    browser.install(&tab).await;
+    let hear = "onoffline = ononline = () => globalThis.heard = ask('/through'); 1";
+    assert_eq!(browser.run(&tab, hear).await, 1);
+    for (conditions, came) in [(OFFLINE, KEPT), (ONLINE, DATA)].repeat(10) {
+        browser.put(&tab, conditions).await;
+        assert_eq!(browser.run(&tab, "(await heard)[1]").await, came);
+    }
 }
 
 /// #1146: Chromium follows the tab that changed first.

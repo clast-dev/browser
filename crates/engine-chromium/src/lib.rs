@@ -3648,7 +3648,15 @@ impl Shared {
         let before = tab.revision.network();
         // From here on a dialog that opens ends the wait, not the change.
         let told = self.cdp.change_network(&tab.session, conditions);
-        let told = told.map_err(engine)?;
+        let mut told = told.map_err(engine)?;
+        if let Some(follows) = told.follows {
+            let answer = cdp::answer(follows, self.cdp.timeout()).await;
+            answer.map_err(engine)?;
+        }
+        if !told.own.is_empty() {
+            let page = self.cdp.tell_navigator(&tab.session, conditions);
+            told.own.push(page);
+        }
         let own = told.own.into_iter().map(|asked| async {
             let method = asked.0;
             let answer = async {

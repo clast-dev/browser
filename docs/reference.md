@@ -1362,7 +1362,7 @@ back.
 - **Service workers:** the tabs of a site in one workspace share its service
   worker, so its own requests fail or slow down for all of them. It is offline
   while any tab that shows its site, or is on its way there, is offline, and back
-  once none is. When several of them are slow, it has the longest `latency_ms` and
+  once none is. That goes for each worker of the site, whatever its scope. When several of them are slow, it has the longest `latency_ms` and
   the lowest speeds of all.
 - **Other tabs** keep their network otherwise, but Chromium keeps
   `navigator.onLine` for each process. A page's popup of the same site shares the
