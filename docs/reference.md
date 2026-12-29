@@ -1298,7 +1298,7 @@ With touch on, the page reports 5 touch points, has touch events and matches
 | --- | --- |
 | `click`, `pointer` click | A tap: touch and pointer events, then `click`. |
 | `pointer` drag | A swipe. It scrolls what a finger would, by about its length, and the page comes to rest before the call returns. It goes on when the element moves, as scrolling moves it. |
-| `pointer` down, move, up (MCP and the SDK) | One finger held across calls. Points count from the element's box, which moves when the finger scrolls it. Nothing scrolls into view for them: a point out of view is refused and the finger stays down. After a quick lift the page can scroll on. |
+| `pointer` down, move, up (MCP and the SDK) | One finger held across calls. Points count from the element's box, which moves when the finger scrolls it. Only `down` scrolls its point into view. For `move` and `up`, a point out of view is refused and the finger stays down. After a quick lift the page can scroll on. |
 | `pointer` hover, or move with no finger down | Nothing: the call answers `unsupported`. |
 | `pointer` wheel | A mouse wheel, as without touch. |
 
@@ -2483,7 +2483,8 @@ redacted as the reply was for a workflow with secrets.
 `console` returns what a tab logged since it opened, oldest first: `console`
 calls with their level, uncaught exceptions and unhandled promise rejections.
 An error the page handles with `preventDefault` is left out, and in Chromium a
-rejection that is handled later goes again. A tab keeps its
+rejection that is handled later goes again. In Firefox a link to another app,
+such as `mailto:`, adds a warning that it was not opened. A tab keeps its
 newest 1000 messages, each cut to 8 KiB, across navigations and while it is
 unloaded. A browser or app that restarts begins a new log. `min_level` leaves out the levels below it.
 

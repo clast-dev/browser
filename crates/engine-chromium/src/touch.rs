@@ -128,14 +128,23 @@ impl Shared {
                 }
                 lifted.map(drop)
             }
-            Pointer::Drag(_) => self.swipe(tab, points, held).await,
+            Pointer::Drag(_) => {
+                let rest = || tokio::time::sleep(REST);
+                self.swipe(tab, points, held, rest).await
+            }
             Pointer::Hover(_) | Pointer::Wheel(..) | Pointer::ScrollIntoView => Ok(()),
         }
     }
 
     /// Unlike a mouse drag it goes on when the element moves: a swipe that
-    /// scrolls moves it by design.
-    async fn swipe(&self, tab: &Tab, points: &[[f64; 2]], held: u8) -> Result<()> {
+    /// scrolls moves it by design. `rest` is awaited for each rest at its end.
+    pub(crate) async fn swipe<R: Future<Output = ()>>(
+        &self,
+        tab: &Tab,
+        points: &[[f64; 2]],
+        held: u8,
+        rest: impl Fn() -> R,
+    ) -> Result<()> {
         let revision = tab.revision.get();
         let mut events = self.cdp.subscribe();
         // A call dropped midway cancels the touch, so nothing is tapped.
@@ -145,11 +154,11 @@ impl Shared {
             send("touchStart", Some(points[0])).await?;
             let strides = strides(points);
             let last = points.last().copied();
-            let rests = [(REST, last), (REST, None)];
-            let steps = strides.into_iter().map(|at| (Duration::ZERO, Some(at)));
-            for (rest, at) in steps.chain(rests) {
-                if !rest.is_zero() {
-                    tokio::time::sleep(rest).await;
+            let rests = [(true, last), (true, None)];
+            let steps = strides.into_iter().map(|at| (false, Some(at)));
+            for (rests, at) in steps.chain(rests) {
+                if rests {
+                    rest().await;
                 }
                 let moved = match at {
                     Some(at) => send("touchMove", Some(at)).await.map(drop),
