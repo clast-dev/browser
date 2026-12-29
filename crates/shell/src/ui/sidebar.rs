@@ -801,7 +801,16 @@ impl Render for SidebarView {
             .map(|sidebar| match sections {
                 Some(sections) => {
                     let nav = sections.and_then(|view| view.upgrade()).map(|view| {
-                        view.update(cx, |view, cx| view.nav(narrow, cx).into_any_element())
+                        view.update(cx, |view, cx| {
+                            div()
+                                .relative()
+                                .flex_1()
+                                .min_h_0()
+                                .flex()
+                                .flex_col()
+                                .child(view.nav(narrow, cx))
+                                .child(scrollbar(view.nav_scroll.clone()))
+                        })
                     });
                     sidebar.child(
                         div()
@@ -809,7 +818,7 @@ impl Render for SidebarView {
                             .min_h_0()
                             .flex()
                             .flex_col()
-                            .child(section_header("SETTINGS", narrow))
+                            .children((!narrow).then(|| section_header("SETTINGS", false)))
                             .children(nav),
                     )
                 }

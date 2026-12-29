@@ -18,6 +18,8 @@ use gpui_kit_assets::IconName;
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 
+use super::browser_window::NARROW_BELOW;
+use super::content_size;
 use super::screens::Closed;
 use super::session_list::{NO_ANSWER, NOT_RUNNING, OTHER_STATE_DIR, failure};
 use crate::sessions::POLL_EVERY;
@@ -288,10 +290,15 @@ impl Render for SettingsScreen {
         let parts = self.view.clone().map(|view| {
             view.update(cx, |view, cx| {
                 let height = window.viewport_size().height;
-                (view.search_field(), view.page(Own::default(), height, cx))
+                let page = view.page(Own::default(), height, cx);
+                ((view.section().label(), view.search_field()), page)
             })
         });
-        let (search, page) = parts.unzip();
+        let (header, page) = parts.unzip();
+        let (section, search) = header.unzip();
+        // With the room for one of the two, it is the section's name.
+        let narrow = content_size(window).width < theme::ui(NARROW_BELOW);
+        let title = |text: &'static str| div().flex_none().text_color(theme::FG_3).child(text);
         div()
             .size_full()
             .flex()
@@ -307,7 +314,13 @@ impl Render for SettingsScreen {
                     .gap(theme::ui(8.))
                     .border_b_1()
                     .border_color(theme::LINE)
-                    .child(div().flex_1().text_color(theme::FG_3).child("Settings"))
+                    .when(!narrow || section.is_none(), |header| {
+                        header.child(title("Settings"))
+                    })
+                    .when(!narrow && section.is_some(), |header| {
+                        header.child(title("/"))
+                    })
+                    .child(div().flex_1().flex_shrink_0().children(section))
                     .children(search)
                     .child(
                         Button::new("close-settings")
@@ -627,6 +640,26 @@ esac
         cx.update(|window, cx| window.focus_prev(cx));
         press(cx, "up", false);
         assert_eq!(section(cx), Section::Journal, "back from the search");
+    }
+
+    #[gpui::test]
+    fn the_arrows_keep_the_section_in_view_in_the_smallest_window(cx: &mut TestAppContext) {
+        let state = tempfile::tempdir().unwrap();
+        let window = start_page(cx, state.path());
+        let cx = &mut VisualTestContext::from_window(window, cx);
+        cx.simulate_resize(gpui::size(px(420.), px(260.)));
+        open_without_a_service(cx);
+        let foot = cx.debug_bounds("settings").unwrap();
+        for (key, last) in [("down", "settings-Service"), ("up", "settings-Tabs")] {
+            for _ in OFFER.sections {
+                press(cx, key, false);
+            }
+            let row = cx.debug_bounds(last).unwrap();
+            assert!(
+                row.top() >= px(44.) && row.bottom() <= foot.top(),
+                "{row:?}"
+            );
+        }
     }
 
     #[gpui::test]

@@ -119,6 +119,8 @@ pub(crate) struct SettingsView {
     search: Entity<InputState>,
     mark: Option<Mark>,
     scroll: ScrollHandle,
+    /// Of the list of sections.
+    pub nav_scroll: ScrollHandle,
     /// Gets the focus once a search is over.
     focus: FocusHandle,
     /// The running service's settings, once it answered.
@@ -281,6 +283,7 @@ impl SettingsView {
             search,
             mark: None,
             scroll: ScrollHandle::new(),
+            nav_scroll: ScrollHandle::new(),
             focus,
             running: None,
             rows: Ok(Vec::new()),
@@ -384,6 +387,9 @@ impl SettingsView {
         self.section = section;
         self.mark = None;
         self.scroll_to_top();
+        if let Some(at) = self.offer.sections.iter().position(|s| *s == section) {
+            self.nav_scroll.scroll_to_item(at);
+        }
         if section == Section::Agents && self.has_agent_apps() {
             self.read_agents(cx);
         }
@@ -616,6 +622,7 @@ impl SettingsView {
             .gap(theme::ui(2.))
             .px(theme::ui(6.))
             .overflow_y_scroll()
+            .track_scroll(&self.nav_scroll)
             .children(self.offer.sections.iter().map(|&section| {
                 let active = self.section == section;
                 let label = section.label();

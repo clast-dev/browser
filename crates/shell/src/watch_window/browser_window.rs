@@ -42,7 +42,8 @@ use crate::ui::theme;
 use crate::watched_input::visible_char;
 use crate::{TabCommand, TabRow};
 
-const NARROW_BELOW: f32 = 640.;
+/// A narrower window has a rail for a sidebar.
+pub(super) const NARROW_BELOW: f32 = 640.;
 /// Longer page titles are cut in the window's title.
 const MAX_TITLE: usize = 80;
 /// An address of an agent's tab that is longer shows cut off, and an edit of
