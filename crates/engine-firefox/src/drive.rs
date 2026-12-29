@@ -222,25 +222,18 @@ pub(crate) const SWALLOW: &str = "((on) => {
 })";
 
 /// Run in each document from its start: opens the link of a click with Ctrl or
-/// Shift or the middle button as a `_blank` link, which the popup blocker counts
-/// like any other. Firefox would open it as a second tab of the window, and one
-/// with Shift without naming its opener. The handler comes last at every node on
-/// the event's way, so the page can prevent the click or stop it. Firefox still
-/// opens the link in a closed shadow root or a sandboxed frame, and of a click
-/// that the page stops with `stopImmediatePropagation` or on its way down at the
-/// window. The page hears nothing of [`Held::keys`].
+/// Shift or the middle button as a script of the page would, which the popup
+/// blocker counts like any other. Firefox would open it as a second tab of the
+/// window, and one with Shift without naming its opener. The handler comes last
+/// at every node on the event's way, so the page can prevent the click or stop
+/// it. Firefox still opens the link in a closed shadow root or a sandbox that
+/// lets scripts open nothing, and of a click that the page stops with
+/// `stopImmediatePropagation` or on its way down at the window. The page hears
+/// nothing of [`Held::keys`].
 pub(crate) const LINKS: &str = "(() => {
     globalThis.clastHideKey ??= (event) => {
         if (!event.isTrusted || !['ControlRight', 'ShiftRight'].includes(event.code)) return;
         event.stopImmediatePropagation();
-    };
-    const sandboxed = () => {
-        if (window === top) return false;
-        if (window.origin === 'null') return true;
-        for (let frame = frameElement; frame; frame = frame.ownerDocument.defaultView.frameElement) {
-            if (frame.hasAttribute('sandbox') && !frame.sandbox.contains('allow-popups')) return true;
-        }
-        return false;
     };
     globalThis.clastOpenLink ??= (event) => {
         if (event.button > 1 || !(event.button || event.ctrlKey || event.shiftKey)) return;
@@ -267,18 +260,26 @@ pub(crate) const LINKS: &str = "(() => {
             const url = URL.parse(href(link), link.baseURI);
             if (now.defaultPrevented || href(link) === null) return;
             if (!url || url.protocol === 'javascript:') return;
-            // The frame may open no page itself. One it did open is the click's.
-            if (sandboxed()) {
-                if (!navigator.userActivation.isActive) now.preventDefault();
+            // The click opened a page already.
+            if (!navigator.userActivation.isActive) return void now.preventDefault();
+            const rel = link.relList?.contains('noreferrer') ? 'noreferrer' : 'noopener';
+            const policy = link.referrerPolicy;
+            if (policy && window === top && window.origin !== 'null') {
+                now.preventDefault();
+                const open = document.createElementNS('http://www.w3.org/1999/xhtml', 'a');
+                Object.assign(open, { href: url.href, target: '_blank', rel, referrerPolicy: policy });
+                open.click();
                 return;
             }
-            now.preventDefault();
-            const open = document.createElementNS('http://www.w3.org/1999/xhtml', 'a');
-            open.href = url.href;
-            open.target = '_blank';
-            open.rel = link.relList?.contains('noreferrer') ? 'noreferrer' : 'noopener';
-            open.referrerPolicy = link.referrerPolicy ?? '';
-            open.click();
+            // Unlike a `_blank` link, this tells when a sandbox forbids it, and no
+            // script sees the sandbox of a frame of another site. It takes no
+            // referrer policy, so a frame's link with one of its own sends none.
+            try {
+                window.open(url.href, '_blank', policy ? 'noreferrer' : rel);
+                now.preventDefault();
+            } catch {
+                // Left to Firefox.
+            }
         };
         for (const node of path) {
             for (const capture of [true, false]) {

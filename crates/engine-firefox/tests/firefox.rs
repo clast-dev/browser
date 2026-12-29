@@ -1738,32 +1738,46 @@ async fn a_link_in_a_frame_opens_one_tab_for_a_click_with_keys() {
     let frame = "<title>none</title><body style='margin:0'>\
         <a style='display:block;height:40px' href=/frame>link</a>\
         <a style='display:block;height:40px' href=/frame onclick=\"window.open('/frame')\">both</a>\
+        <a style='display:block;height:40px' href=/frame referrerpolicy=origin>origin</a>\
         <script>if (top === window) document.title = 'link ' + document.visibilityState</script>";
     let tab = context
         .open_tab(Some(&serve_framed(page, frame).await))
         .await
         .unwrap();
-    // A frame that may open no page: Firefox opens it, in the same window.
-    let sandboxed = page.replace("<iframe", "<iframe sandbox='allow-scripts'");
-    let sandboxed = serve_framed(&sandboxed, frame).await;
-    let sandboxed = context.open_tab(Some(&sandboxed)).await.unwrap();
-    for press in [CTRL, MIDDLE] {
-        click_with(&context, &tab, [20.0, 20.0], press).await;
-        assert_eq!(opened_by(&context, &tab, 1).await, ["link visible"]);
-        click_with(&context, &sandboxed, [20.0, 20.0], press).await;
-        let opened = opened_by(&context, &sandboxed, 1).await;
-        assert!(
-            opened.len() == 1 && opened[0].starts_with("link "),
-            "{opened:?}"
-        );
+    // A frame that may open no page: Firefox opens it, in the same window. With
+    // an origin of its own, the frame does not see what it may do (#1116).
+    let mut sandboxed = Vec::new();
+    for may in ["allow-scripts", "allow-scripts allow-same-origin"] {
+        let page = page.replace("<iframe", &format!("<iframe sandbox='{may}'"));
+        let page = serve_framed(&page, frame).await;
+        sandboxed.push(context.open_tab(Some(&page)).await.unwrap());
     }
-    // Firefox names no opener for this one.
-    let before = context.list_tabs().await.unwrap().len();
-    click_with(&context, &sandboxed, [20.0, 20.0], SHIFT).await;
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while context.list_tabs().await.unwrap().len() != before + 1 {
-        assert!(std::time::Instant::now() < deadline, "no tab for Shift");
-        tokio::time::sleep(Duration::from_millis(50)).await;
+    for press in [CTRL, MIDDLE] {
+        for y in [20.0, 100.0] {
+            click_with(&context, &tab, [20.0, y], press).await;
+            assert_eq!(opened_by(&context, &tab, 1).await, ["link visible"]);
+            for sandboxed in &sandboxed {
+                click_with(&context, sandboxed, [20.0, y], press).await;
+                let opened = opened_by(&context, sandboxed, 1).await;
+                assert!(
+                    opened.len() == 1 && opened[0].starts_with("link "),
+                    "{opened:?}"
+                );
+            }
+        }
+    }
+    // Firefox names no opener for this one, nor for the tab an agent opens
+    // meanwhile.
+    for sandboxed in &sandboxed {
+        let before = context.list_tabs().await.unwrap().len();
+        let click = click_with(&context, sandboxed, [20.0, 20.0], SHIFT);
+        let (opened, ()) = tokio::join!(context.open_tab(None), click);
+        opened.unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while context.list_tabs().await.unwrap().len() != before + 2 {
+            assert!(std::time::Instant::now() < deadline, "no tab for Shift");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     }
     // A frame that may open pages gets one, too, when it opens its own.
     let opens = page.replace("<iframe", "<iframe sandbox='allow-scripts allow-popups'");
@@ -1774,6 +1788,35 @@ async fn a_link_in_a_frame_opens_one_tab_for_a_click_with_keys() {
     for tab in [&tab, &opens] {
         click_with(&context, tab, [20.0, 60.0], CTRL).await;
         assert_eq!(opened_by(&context, tab, 1).await.len(), 1);
+    }
+}
+
+/// A link's own `referrerpolicy` holds for a click with keys. A frame's link that
+/// has one sends no address.
+#[tokio::test]
+async fn a_click_with_keys_tells_the_new_page_no_more_than_the_link_does() {
+    let firefox = firefox().await;
+    let context = firefox.create_context().await.unwrap();
+    let links = "<title>none</title><style>body{margin:0}iframe{border:0}\
+        a{display:block;height:40px}</style>\
+        <a href='/frame'>all</a><a href='/frame' referrerpolicy=origin>origin</a>\
+        <a href='/frame' rel=noreferrer>none</a>\
+        <script>if (opener || !parent.length) document.title = `from [${document.referrer}] visible`</script>";
+    let page = format!("{links}<iframe></iframe>");
+    let page = serve_framed(&page, links).await;
+    let framed = page.replace("127.0.0.1", "localhost");
+    let tab = context.open_tab(Some(&page)).await.unwrap();
+    for (y, from) in [
+        (20.0, &*page),
+        (60.0, &page),
+        (100.0, ""),
+        (140.0, &format!("{framed}frame")),
+        (180.0, ""),
+        (220.0, ""),
+    ] {
+        click_with(&context, &tab, [20.0, y], CTRL).await;
+        let opened = opened_by(&context, &tab, 1).await;
+        assert_eq!(opened, [format!("from [{from}] visible")], "at {y}");
     }
 }
 
@@ -2723,6 +2766,35 @@ async fn a_link_to_another_app_leaves_the_tab_its_input() {
 }
 
 /// The bar Firefox tells of a refused popup in would resize the page.
+/// #1148: Firefox does not follow a page's link to most `data:` addresses, and
+/// does not say so.
+#[tokio::test]
+async fn a_link_to_a_data_address_leaves_the_tab_its_input() {
+    let firefox = firefox().await;
+    let context = firefox.create_context().await.unwrap();
+    let links = [
+        "<a href='data:text/html,Blocked'>Page</a>",
+        "<a href='data:image/gif,x'>Picture</a>",
+    ];
+    let origin = page_with_links(&links).await;
+    let tab = context.open_tab(Some(&origin)).await.unwrap();
+    press(&context, &tab, [10.0, 20.0], 1).await;
+    loads(&context, &tab, true, true).await;
+    loads(&context, &tab, false, false).await;
+    press(&context, &tab, [10.0, 100.0], 1).await;
+    title(&context, &tab, "1").await;
+    press(&context, &tab, [10.0, 60.0], 1).await;
+    title(&context, &tab, "(GIF Image)").await;
+
+    context
+        .navigate(&tab, "data:text/html,<title>Asked for</title>")
+        .await
+        .unwrap();
+    let info = context.tab_info(&tab).await.unwrap();
+    assert_eq!(info.title, "Asked for");
+    loads(&context, &tab, false, false).await;
+}
+
 #[tokio::test]
 async fn a_refused_popup_leaves_the_page_its_size() {
     let firefox = firefox().await;

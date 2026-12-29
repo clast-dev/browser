@@ -148,6 +148,10 @@ finds again after a load. Every other operation answers `unsupported`.
   When the `sandbox` of a frame forbids the link, Firefox logs an error of its
   own, with the address. A link that opens in a new tab leaves that tab empty,
   with the warning. A person who watches the tab gets no message.
+- Firefox does not follow a page's link to a `data:` address with HTML, SVG or
+  plain text. The page stays, and about a second later the tab takes a person's
+  input again and no longer says that it loads. The address opens when an agent
+  or a person asks for it.
 - A page whose process ends, as in a crash, leaves its tab: calls that need the
   page answer `page_crashed` and the tab says `crashed`, as for Chromium, until
   it loads a page. In the moment before Firefox reports the crash, a screenshot

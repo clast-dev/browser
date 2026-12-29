@@ -107,14 +107,25 @@ pub const CAPABILITIES: &[Capability] = &[
 /// The third lists popups a page opened that no [`FirefoxContext`] has
 /// taken yet: (user context, top-level context). The fourth lists new popups,
 /// whose windows are about to come to the front: (window, context, opener). The
-/// last counts the tabs the engine asked Firefox for and has no answer about.
+/// fifth counts the tabs the engine asked Firefox for and has no answer about.
+/// The last holds the pages without an opener that appeared meanwhile: each is
+/// such a tab or a popup.
 struct Tabs(
     HashMap<String, Page>,
     HashMap<String, Frame>,
     Vec<(String, String)>,
     Vec<(String, String, Option<String>)>,
     usize,
+    Vec<Popup>,
 );
+
+/// A top-level context that a page may have opened.
+struct Popup {
+    user_context: String,
+    context: String,
+    window: Option<String>,
+    opener: Option<String>,
+}
 
 impl Tabs {
     /// The tab a browsing context belongs to: itself, or the tab its frame
@@ -125,6 +136,35 @@ impl Tabs {
         } else {
             self.1.get(context).map(|frame| frame.top.clone())
         }
+    }
+
+    fn list(&mut self, popup: Popup) {
+        if let Some(window) = popup.window {
+            self.3.push((window, popup.context.clone(), popup.opener));
+        }
+        self.2.push((popup.user_context, popup.context));
+    }
+
+    /// Notes Firefox's answer to an open: the new tab's `context`, unless it
+    /// failed. Whether another page turned out to be a popup.
+    fn answered(&mut self, context: Option<&str>) -> bool {
+        self.4 -= 1;
+        if let Some(context) = context {
+            self.5.retain(|popup| popup.context != context);
+            let page = Page {
+                url: "about:blank".into(),
+                revision: 1,
+                ..Page::default()
+            };
+            self.0.insert(context.to_owned(), page);
+        }
+        if self.4 > 0 || self.5.is_empty() {
+            return false;
+        }
+        for popup in std::mem::take(&mut self.5) {
+            self.list(popup);
+        }
+        true
     }
 }
 
@@ -416,6 +456,18 @@ impl Firefox {
                 }
                 if record(&mut tabs, method, params) {
                     changed.notify_one();
+                }
+                if let Some(ended) = data_load(method, params) {
+                    let (tabs, changed) = (events.clone(), changed.clone());
+                    tokio::spawn(async move {
+                        tokio::time::sleep(DATA_SHOWN_WITHIN).await;
+                        let mut tabs = lock(&tabs);
+                        let context = ended["context"].as_str().unwrap_or_default();
+                        let page = tabs.0.get_mut(context);
+                        if page.is_some_and(|page| page.keeps(&ended)) {
+                            changed.notify_one();
+                        }
+                    });
                 }
             }),
         )
@@ -714,6 +766,21 @@ fn redirect_to_other_app(response: &Value) -> Option<String> {
     other_app(value)
 }
 
+/// How long after its response a page at a `data:` address gets to show. It
+/// takes less than 0.1 seconds. A later one still shows, but until then the tab
+/// does not say that it loads.
+const DATA_SHOWN_WITHIN: Duration = Duration::from_secs(1);
+
+/// The context and navigation of a load of a `data:` address that has its
+/// response. When a page's link asked for it, Firefox may show nothing, and
+/// reports no end then.
+fn data_load(method: &str, p: &Value) -> Option<Value> {
+    let url = p["request"]["url"].as_str()?;
+    let loaded = method == "network.responseCompleted" && url.starts_with("data:");
+    (loaded && p["navigation"].is_string())
+        .then(|| json!({ "context": p["context"], "navigation": p["navigation"] }))
+}
+
 /// Applies one BiDi event to the tab it names; whether that changed its
 /// document, its dialog or what it loads, ended its pick, or opened a popup.
 /// Only top-level browsing contexts are tabs; a frame's console and network
@@ -732,17 +799,20 @@ fn record(tabs: &mut Tabs, method: &str, p: &Value) -> bool {
             } else if p["parent"].is_null()
                 && let Some(user_context) = p["userContext"].as_str()
                 && !tabs.0.contains_key(context)
-                && (p["originalOpener"].is_string() || tabs.4 == 0 && user_context != "default")
+                && (p["originalOpener"].is_string() || user_context != "default")
             {
                 // A top-level context a page opened (`window.open`, a
                 // `_blank` link). One the engine opens has no opener, and
                 // neither has a link that Firefox itself opens for a click
-                // with Shift. A frame's popup is opened by the frame's tab.
+                // with Shift: the answers to the engine's opens tell them
+                // apart. A frame's popup is opened by the frame's tab.
                 let opener = p["originalOpener"].as_str().and_then(|o| tabs.top(o));
-                if let Some(window) = p["clientWindow"].as_str() {
-                    let popup = (window.to_owned(), context.to_owned(), opener.clone());
-                    tabs.3.push(popup);
-                }
+                let popup = Popup {
+                    user_context: user_context.to_owned(),
+                    context: context.to_owned(),
+                    window: p["clientWindow"].as_str().map(str::to_owned),
+                    opener: opener.clone(),
+                };
                 tabs.0.insert(
                     context.to_owned(),
                     Page {
@@ -752,7 +822,11 @@ fn record(tabs: &mut Tabs, method: &str, p: &Value) -> bool {
                         ..Page::default()
                     },
                 );
-                tabs.2.push((user_context.to_owned(), context.to_owned()));
+                if tabs.4 > 0 && !p["originalOpener"].is_string() {
+                    tabs.5.push(popup);
+                    return false;
+                }
+                tabs.list(popup);
                 return true;
             }
             return false;
@@ -760,6 +834,7 @@ fn record(tabs: &mut Tabs, method: &str, p: &Value) -> bool {
         "browsingContext.contextDestroyed" => {
             tabs.0.remove(context);
             tabs.2.retain(|(_, c)| c != context);
+            tabs.5.retain(|popup| popup.context != context);
             // A dialog goes with the frame that opened it.
             if let Some(frame) = tabs.1.remove(context)
                 && let Some(page) = tabs.0.get(&frame.top)
@@ -1106,6 +1181,7 @@ impl NewTab {
         bidi: Arc<Bidi>,
         tabs: Arc<Mutex<Tabs>>,
         opened: Arc<Mutex<Opened>>,
+        changes: Arc<Notify>,
         params: Value,
     ) -> Result<Self> {
         lock(&tabs).4 += 1;
@@ -1113,20 +1189,13 @@ impl NewTab {
         let created = bidi
             .call("browsingContext.create", params, Duration::MAX)
             .await;
-        lock(&tabs).4 -= 1;
-        let created = created?;
-        let context = created["context"]
-            .as_str()
-            .ok_or_else(|| engine("browsingContext.create gave no context"))?
-            .to_owned();
-        lock(&tabs).0.insert(
-            context.clone(),
-            Page {
-                url: "about:blank".into(),
-                revision: 1,
-                ..Page::default()
-            },
-        );
+        let context = created.as_ref().ok().and_then(|c| c["context"].as_str());
+        if lock(&tabs).answered(context) {
+            changes.notify_one();
+        }
+        let context = context.map(str::to_owned);
+        created?;
+        let context = context.ok_or_else(|| engine("browsingContext.create gave no context"))?;
         Ok(Self {
             bidi,
             tabs,
@@ -1703,6 +1772,7 @@ impl Context for FirefoxContext {
             self.bidi.clone(),
             self.tabs.clone(),
             self.opened.clone(),
+            self.changes.clone(),
             params,
         ));
         let mut new = tokio::time::timeout(CALL, creating)
@@ -2384,16 +2454,39 @@ mod tests {
             json!({ "context": "c", "parent": null, "originalOpener": null, "userContext": "u" });
         tabs.4 = 1;
         record(&mut tabs, "browsingContext.contextCreated", &engine);
-        assert!(
-            !tabs.0.contains_key("c"),
+        let listed = |tabs: &Tabs| tabs.2.iter().map(|(_, c)| c.as_str()).collect::<String>();
+        assert!(!tabs.answered(Some("c")));
+        assert_eq!(
+            listed(&tabs),
+            "ab",
             "a tab the engine opened is not a popup"
         );
-        tabs.4 = 0;
         let preloaded = json!({ "context": "d", "parent": null, "userContext": "default" });
         record(&mut tabs, "browsingContext.contextCreated", &preloaded);
         assert!(!tabs.0.contains_key("d"), "a page of no session");
-        record(&mut tabs, "browsingContext.contextCreated", &engine);
-        assert!(tabs.0["c"].opener.is_none(), "Firefox opened it for a link");
+
+        // Firefox opens "f" and "h" for links, "e" and "g" for the engine.
+        let opens = |tabs: &mut Tabs, context: &str| {
+            let mut created = engine.clone();
+            created["context"] = context.into();
+            record(tabs, "browsingContext.contextCreated", &created)
+        };
+        tabs.4 = 2;
+        for context in ["e", "f", "g", "h"] {
+            assert!(!opens(&mut tabs, context), "{context}: nobody knows yet");
+        }
+        let gone = json!({ "context": "h" });
+        record(&mut tabs, "browsingContext.contextDestroyed", &gone);
+        let commit = json!({ "context": "f", "url": "https://a.test/" });
+        record(&mut tabs, "browsingContext.navigationCommitted", &commit);
+        assert!(!tabs.answered(Some("e")));
+        assert_eq!(listed(&tabs), "ab");
+        assert!(tabs.answered(Some("g")));
+        assert_eq!(listed(&tabs), "abf");
+        assert_eq!(tabs.0["f"].url, "https://a.test/");
+        assert!(tabs.0["f"].opener.is_none());
+        assert!(opens(&mut tabs, "i"), "no open is under way");
+        assert_eq!(listed(&tabs), "abfi");
     }
 
     #[test]
