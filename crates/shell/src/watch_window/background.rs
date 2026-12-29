@@ -16,7 +16,7 @@ use tokio::time::timeout;
 
 use super::browser_window::BrowserWindow;
 use super::leave::Target;
-use super::{Link, replace_view, rooted, shown, window_options};
+use super::{Link, rooted, shown, window_options};
 use crate::alerts::{
     self, About, Alert, Alerts, Permission, Step, open_requests, server_of, server_requests,
 };
@@ -239,16 +239,13 @@ impl Background {
         let mut target = request.and_then(|request| self.target(request, cx));
         let build = |target, window: &mut Window, cx: &mut Context<BrowserWindow>| {
             let (endpoint, tasks) = (self.endpoint.clone(), self.tasks.clone());
-            BrowserWindow::new(endpoint, tasks, self.svg.clone(), target, None, window, cx)
+            BrowserWindow::new(endpoint, tasks, self.svg.clone(), target, window, cx)
         };
         let shown = self.window.update(cx, |root, window, cx| {
-            let view = shown::<BrowserWindow>(root, cx);
-            if let Some(target) = target.take() {
-                match view {
-                    Some(view) => view.update(cx, |view, cx| view.go_to(target, window, cx)),
-                    // Settings, History or Usage.
-                    None => replace_view(window, cx, |window, cx| build(Some(target), window, cx)),
-                }
+            if let Some(view) = shown(root, cx)
+                && let Some(target) = target.take()
+            {
+                view.update(cx, |view, cx| view.go_to(target, window, cx));
             }
             window.activate_window();
         });
@@ -277,7 +274,7 @@ impl Background {
             Some(AskedOn::Unknown(_)) => self.waiting = Some((id, server)),
             Some(AskedOn::Tab(_)) => {
                 let rests = self.window.update(cx, |root, _, cx| {
-                    let view = shown::<BrowserWindow>(root, cx);
+                    let view = shown(root, cx);
                     view.is_some_and(|view| view.read(cx).rests_on(&server, cx))
                 });
                 if rests.unwrap_or(false) {

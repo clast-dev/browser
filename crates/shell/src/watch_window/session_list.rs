@@ -349,8 +349,10 @@ mod tests {
                 id: "w1".into(),
                 created_ms: 0,
             }));
-            let view =
-                cx.new(|cx| BrowserWindow::new(endpoint, tasks, svg, None, left, window, cx));
+            let view = cx.new(|cx| BrowserWindow::new(endpoint, tasks, svg, None, window, cx));
+            view.update(cx, |view, cx| {
+                view.sidebar.update(cx, |view, cx| view.choose(left, cx));
+            });
             home = Some(view.clone());
             Root::new(view, window, cx)
         });
@@ -503,8 +505,7 @@ mod tests {
                 let list = cx.new(|cx| Servers::new(dir, tasks.clone(), Server::endpoint, cx));
                 set_app_servers(list.clone(), cx);
                 servers = Some(list);
-                let home =
-                    cx.new(|cx| BrowserWindow::new(endpoint, tasks, svg, None, None, window, cx));
+                let home = cx.new(|cx| BrowserWindow::new(endpoint, tasks, svg, None, window, cx));
                 Root::new(home, window, cx)
             });
         });
@@ -553,7 +554,7 @@ mod tests {
             cx.run_until_parked();
             servers.read_with(cx, |servers, _| servers.asked_at_once())
         };
-        // `open_with` makes the window as one after Settings.
+        // `open_with` makes a window that nobody opened.
         assert_eq!(asked(cx), [false, false]);
         cx.simulate_resize(size(px(420.), px(260.)));
         cx.run_until_parked();
@@ -566,7 +567,6 @@ mod tests {
         }
         press(cx, "ctrl-,");
         press(cx, "escape");
-        assert_ne!(frame(cx), home);
         assert_eq!(asked(cx), [false, false], "the same window goes on");
 
         // One that opens with the list in it, and one that is too narrow.
@@ -580,7 +580,7 @@ mod tests {
                 };
                 window.replace_root(cx, |window, cx| {
                     let home = cx.new(|cx| {
-                        BrowserWindow::new(endpoint, tasks, svg, None, None, window, cx).opened(cx)
+                        BrowserWindow::new(endpoint, tasks, svg, None, window, cx).opened(cx)
                     });
                     Root::new(home, window, cx)
                 });

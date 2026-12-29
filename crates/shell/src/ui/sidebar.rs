@@ -10,7 +10,7 @@
 use clast_browser_sdk::Tab;
 use gpui::{
     Context, Entity, EventEmitter, FocusHandle, KeyDownEvent, Modifiers, MouseDownEvent, Pixels,
-    ScrollHandle, SharedString, Subscription, Window, deferred, div, prelude::*,
+    ScrollHandle, SharedString, Subscription, WeakEntity, Window, deferred, div, prelude::*,
 };
 use gpui_component::{
     Icon, Selectable as _, Sizable as _,
@@ -20,6 +20,7 @@ use gpui_kit_assets::IconName;
 
 use super::servers::{Chosen, ServerId, ServerTab, Servers, ServersEvent, ServersView};
 use super::sessions::{GIVES_WAY, Hint, Layout, NamedTab, SessionsEvent, SessionsView, neighbor};
+use super::settings::SettingsView;
 use super::tabs::{
     ROW_HEIGHT, SECTION_HEIGHT, TabItem, TabsEvent, TabsFacts, TabsView, section_header,
 };
@@ -78,7 +79,23 @@ pub(crate) struct Watched {
     pub tabs: Vec<NamedTab>,
 }
 
-#[derive(Clone, Copy, Default)]
+/// The screen in the place of every page.
+#[derive(Clone, Default)]
+pub(crate) enum OpenScreen {
+    #[default]
+    None,
+    /// The sidebar lists its sections in place of the tabs and sessions, once
+    /// it has them.
+    Settings {
+        sections: Option<WeakEntity<SettingsView>>,
+        /// Where closing it leads, for the person.
+        back: &'static str,
+    },
+    History,
+    Usage,
+}
+
+#[derive(Clone, Default)]
 pub(crate) struct SidebarFacts {
     /// A tab that the person asked for is on its way, one at a time.
     pub opening: bool,
@@ -89,6 +106,7 @@ pub(crate) struct SidebarFacts {
     pub narrow: bool,
     /// The width of the window.
     pub window: Pixels,
+    pub screen: OpenScreen,
 }
 
 pub(crate) struct SidebarView {
@@ -121,27 +139,23 @@ pub(crate) struct SidebarView {
 impl EventEmitter<SidebarEvent> for SidebarView {}
 
 impl SidebarView {
-    /// `selected` is marked in the list, and the keys go on from it.
     pub fn new(
         tabs: TabsView,
         servers: Entity<Servers>,
-        selected: Option<Selected>,
         hint: Hint,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let (here, there) = split(selected);
         let scroll = ScrollHandle::new();
         let tabs = cx.new(|_| tabs);
         let sessions = cx.new(|_| {
             let mut view = SessionsView::new(Layout::Page);
-            view.selected = here;
             view.scroll = scroll.clone();
             view.hint = hint.clone();
             view
         });
         let servers =
-            cx.new(|cx| ServersView::for_page(servers, hint.clone(), scroll.clone(), there, cx));
+            cx.new(|cx| ServersView::for_page(servers, hint.clone(), scroll.clone(), None, cx));
         let panel_focus = cx.focus_handle();
         let events = [
             cx.on_focus_out(&panel_focus, window, |_, _, window, cx| {
@@ -216,7 +230,6 @@ impl SidebarView {
         facts: SidebarFacts,
         cx: &mut Context<Self>,
     ) {
-        self.facts = facts;
         if std::mem::take(&mut self.is_news) && !facts.narrow {
             self.look_at_servers(cx);
         }
@@ -229,6 +242,7 @@ impl SidebarView {
             can_act: !facts.opening,
             starting_chromium: facts.opening,
         };
+        self.facts = facts;
         self.tabs.update(cx, |view, _| view.set_facts(tabs));
         let (mut here, mut there, mut made, mut named) = (None, None, None, Vec::new());
         if let Some(on) = watched {
@@ -562,6 +576,45 @@ impl SidebarView {
             }))
     }
 
+    fn tabs_and_sessions(
+        &self,
+        sidebar: gpui::Div,
+        narrow: bool,
+        has_keys: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        // In a low window the sessions give way first, and up to three tabs
+        // only once those have.
+        let kept = self.rows.min(3) as f32 * (ROW_HEIGHT + 2.);
+        let sidebar = sidebar.child(
+            div()
+                .flex_grow_1()
+                .flex_basis(theme::ui(SECTION_HEIGHT + kept))
+                .min_h(theme::ui(SECTION_HEIGHT))
+                .flex()
+                .flex_col()
+                .child(self.tabs.clone()),
+        );
+        match narrow {
+            true => sidebar
+                .child(
+                    div()
+                        .flex_none()
+                        .px(theme::ui(6.))
+                        .pt(theme::ui(4.))
+                        .child(self.list_entry(cx)),
+                )
+                .when(self.panel, |sidebar| {
+                    sidebar.child(self.over_page(has_keys, cx))
+                }),
+            false => sidebar.child(
+                self.list(has_keys, cx)
+                    .flex_shrink(GIVES_WAY)
+                    .min_h(theme::ui(SECTION_HEIGHT + 60.)),
+            ),
+        }
+    }
+
     fn screens(&self, cx: &mut Context<Self>) -> [gpui::AnyElement; 2] {
         let hint = |id: &'static str, text: &'static str, button: Button| {
             let hint = self.hint.clone();
@@ -581,14 +634,17 @@ impl SidebarView {
             hint(
                 "history",
                 "History",
-                button("history", "History", IconName::ScrollText).on_click(
-                    cx.listener(|_, _, _, cx| cx.emit(SidebarEvent::History { by_keys: false })),
-                ),
+                button("history", "History", IconName::ScrollText)
+                    .selected(matches!(self.facts.screen, OpenScreen::History))
+                    .on_click(cx.listener(|_, _, _, cx| {
+                        cx.emit(SidebarEvent::History { by_keys: false });
+                    })),
             ),
             hint(
                 "usage",
                 "Usage",
                 button("usage", "Usage", IconName::Activity)
+                    .selected(matches!(self.facts.screen, OpenScreen::Usage))
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(SidebarEvent::Usage))),
             ),
         ]
@@ -701,18 +757,26 @@ impl Render for SidebarView {
         let narrow = self.facts.narrow;
         let has_keys = self.focus.is_focused(window);
         self.panel &= narrow;
-        // In a low window the sessions give way first, and up to three tabs
-        // only once those have.
-        let kept = self.rows.min(3) as f32 * (ROW_HEIGHT + 2.);
         let home = self
             .entry("home-entry", "Home", IconName::House)
             .selected(self.facts.home)
             .tooltip("Home")
             .on_click(cx.listener(|_, _, _, cx| cx.emit(SidebarEvent::Home)));
+        let (sections, back) = match &self.facts.screen {
+            OpenScreen::Settings { sections, back } => (Some(sections.clone()), Some(*back)),
+            _ => (None, None),
+        };
         let settings = self.facts.settings.then(|| {
-            self.entry("settings", "Settings", IconName::Settings)
-                .tooltip("Settings (Ctrl+,)")
-                .on_click(cx.listener(|_, _, _, cx| cx.emit(SidebarEvent::Settings)))
+            let entry = match back {
+                Some(back) => self
+                    .entry("leave-settings", "Back", IconName::ArrowLeft)
+                    .accessibility_label(back)
+                    .tooltip(format!("{back} (Ctrl+,)")),
+                None => self
+                    .entry("settings", "Settings", IconName::Settings)
+                    .tooltip("Settings (Ctrl+,)"),
+            };
+            entry.on_click(cx.listener(|_, _, _, cx| cx.emit(SidebarEvent::Settings)))
         });
         div()
             .debug_selector(|| "sidebar".into())
@@ -734,32 +798,22 @@ impl Render for SidebarView {
                     .items_center()
                     .child(home),
             )
-            .child(
-                div()
-                    .flex_grow_1()
-                    .flex_basis(theme::ui(SECTION_HEIGHT + kept))
-                    .min_h(theme::ui(SECTION_HEIGHT))
-                    .flex()
-                    .flex_col()
-                    .child(self.tabs.clone()),
-            )
-            .map(|sidebar| match narrow {
-                true => sidebar
-                    .child(
+            .map(|sidebar| match sections {
+                Some(sections) => {
+                    let nav = sections.and_then(|view| view.upgrade()).map(|view| {
+                        view.update(cx, |view, cx| view.nav(narrow, cx).into_any_element())
+                    });
+                    sidebar.child(
                         div()
-                            .flex_none()
-                            .px(theme::ui(6.))
-                            .pt(theme::ui(4.))
-                            .child(self.list_entry(cx)),
+                            .flex_1()
+                            .min_h_0()
+                            .flex()
+                            .flex_col()
+                            .child(section_header("SETTINGS", narrow))
+                            .children(nav),
                     )
-                    .when(self.panel, |sidebar| {
-                        sidebar.child(self.over_page(has_keys, cx))
-                    }),
-                false => sidebar.child(
-                    self.list(has_keys, cx)
-                        .flex_shrink(GIVES_WAY)
-                        .min_h(theme::ui(SECTION_HEIGHT + 60.)),
-                ),
+                }
+                None => self.tabs_and_sessions(sidebar, narrow, has_keys, cx),
             })
             .child(
                 div()
@@ -771,7 +825,13 @@ impl Render for SidebarView {
                     .when(!narrow, |footer| {
                         footer.border_t_1().border_color(theme::LINE)
                     })
-                    .child(div().flex_1().min_w_0().children(settings))
+                    .child(
+                        div()
+                            .debug_selector(|| "settings".to_owned())
+                            .flex_1()
+                            .min_w_0()
+                            .children(settings),
+                    )
                     .when(!narrow, |footer| footer.children(self.screens(cx))),
             )
     }
