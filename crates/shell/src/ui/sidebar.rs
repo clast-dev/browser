@@ -534,13 +534,7 @@ impl SidebarView {
             .flex_col()
             .overflow_hidden()
             .border_t_1()
-            // Also with a session chosen: its card looks the same without the
-            // keys.
-            .border_color(if has_keys { theme::FG_2 } else { theme::LINE })
-            .when(has_keys, |list| {
-                let place = div().absolute().top_0().w_full();
-                list.child(place.debug_selector(|| "list-has-keys".to_owned()))
-            })
+            .border_color(theme::LINE)
             .child(section_header("AGENT SESSIONS", false).child(add))
             .when(waits, |list| {
                 list.child(
@@ -556,6 +550,16 @@ impl SidebarView {
                 )
             })
             .child(self.page(cx))
+            // Also with a session chosen: its card looks the same without the
+            // keys.
+            .children(has_keys.then(|| {
+                div()
+                    .debug_selector(|| "list-has-keys".to_owned())
+                    .absolute()
+                    .inset_0()
+                    .border_1()
+                    .border_color(theme::FG_2)
+            }))
     }
 
     fn screens(&self, cx: &mut Context<Self>) -> [gpui::AnyElement; 2] {
@@ -703,6 +707,7 @@ impl Render for SidebarView {
         let home = self
             .entry("home-entry", "Home", IconName::House)
             .selected(self.facts.home)
+            .tooltip("Home")
             .on_click(cx.listener(|_, _, _, cx| cx.emit(SidebarEvent::Home)));
         let settings = self.facts.settings.then(|| {
             self.entry("settings", "Settings", IconName::Settings)

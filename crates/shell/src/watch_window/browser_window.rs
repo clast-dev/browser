@@ -533,17 +533,16 @@ impl BrowserWindow {
             return;
         };
         cx.notify();
-        let now = {
-            let page = page.read(cx);
-            window.set_window_title(&match &page.link.server {
-                Some(on) => format!("Clast Browser — Watched tab on {}", on.name),
-                None => "Clast Browser — Watched tab".to_owned(),
-            });
-            (page.address().to_owned(), page.can_drive())
-        };
+        let page = page.read(cx);
+        let now = (page.address().to_owned(), page.can_drive());
+        // As for most of the frames of a page.
         if self.agent_address.as_ref() == Some(&now) {
             return;
         }
+        window.set_window_title(&match &page.link.server {
+            Some(on) => format!("Clast Browser — Watched tab on {}", on.name),
+            None => "Clast Browser — Watched tab".to_owned(),
+        });
         let edits = now.1;
         let typing = self.address.read(cx).has_focus(window, cx);
         self.address.update(cx, |view, cx| {
