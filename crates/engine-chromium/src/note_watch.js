@@ -162,6 +162,8 @@
 		const roots = [...state.roots].filter((root) => awaited && isConnected(root));
 		state.roots = new Set();
 		[document, ...roots].forEach(observe);
+		// Those of a call that only added them are followed already.
+		state.nodes.forEach(follow);
 		if (awaited) {
 			size(document.documentElement);
 			size(document.body);
