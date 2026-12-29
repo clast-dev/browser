@@ -4,10 +4,9 @@
 //! `uninstall-service` removes them.
 #![cfg(unix)]
 
-use std::os::fd::AsRawFd as _;
+use std::os::fd::OwnedFd;
 use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::net::UnixListener;
-use std::os::unix::process::CommandExt as _;
 use std::path::Path;
 use std::time::Duration;
 
@@ -57,26 +56,25 @@ fn connect(socket: &Path) -> std::os::unix::net::UnixStream {
 
 /// Starts `clast-browser serve` as systemd does: the socket as descriptor
 /// 3, `LISTEN_PID` its pid and `LISTEN_FDS=1`.
+///
+/// The shell moves the socket there, not a `pre_exec`: with one, `spawn` on
+/// macOS can wait until a process that another test started at the same moment
+/// ends. Meanwhile the service closes a connection that has sent nothing, which
+/// is the likely cause of #669.
 fn activate(listener: &UnixListener, socket: &Path, state: &Path) -> tokio::process::Child {
-    let fd = listener.as_raw_fd();
-    let mut cmd = std::process::Command::new("/bin/sh");
-    cmd.arg("-c")
-        .arg(r#"export LISTEN_PID=$$ LISTEN_FDS=1; exec "$0" serve --socket "$1" --state-dir "$2""#)
+    tokio::process::Command::new("/bin/sh")
+        .arg("-c")
+        .arg(
+            r#"exec 3<&0 </dev/null
+export LISTEN_PID=$$ LISTEN_FDS=1
+exec "$0" serve --socket "$1" --state-dir "$2""#,
+        )
         .arg(CLI)
         .arg(socket)
         .arg(state)
         .env_clear()
-        .stdout(std::process::Stdio::null());
-    // SAFETY: dup2 and fcntl are async-signal-safe.
-    unsafe {
-        cmd.pre_exec(move || {
-            if libc::dup2(fd, 3) == -1 || libc::fcntl(3, libc::F_SETFD, 0) == -1 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
-    tokio::process::Command::from(cmd)
+        .stdin(OwnedFd::from(listener.try_clone().unwrap()))
+        .stdout(std::process::Stdio::null())
         .kill_on_drop(true)
         .spawn()
         .unwrap()
