@@ -221,6 +221,19 @@ impl Page {
             .is_some()
     }
 
+    /// Tells whoever reads the console of a link that opened nothing. Only its
+    /// scheme: a sign-in can end at an app's address with a secret in it.
+    fn log_unopened(&mut self, scheme: &str) {
+        let message = ConsoleMessage {
+            level: Level::Warning,
+            text: bounded(&format!(
+                "Not opened: a {scheme}: link. Links to other apps are off."
+            )),
+            url: None,
+        };
+        push(&mut self.console, message);
+    }
+
     fn issue(&mut self, numbers: Range<u64>) {
         if self.issued.len() == ISSUED_HISTORY {
             self.issued.pop_front();
@@ -586,6 +599,11 @@ pub fn remove_profile(tag: &str) -> std::io::Result<()> {
 ///
 /// By default Firefox shows a downloaded file that it can, such as a PDF, in a
 /// window of its own.
+///
+/// A link to another app (`mailto:`, `tel:`) opens none. By default Firefox asks
+/// which app to use in a dialog of its window, which nobody sees and which takes
+/// every later input. The schemes it does not "expose" would start no
+/// navigation, and [`record`] could not tell of the link.
 const PREFS: &str = r#"user_pref("app.update.disabledForTesting", true);
 user_pref("browser.shell.checkDefaultBrowser", false);
 user_pref("browser.startup.homepage_override.mstone", "ignore");
@@ -600,6 +618,12 @@ user_pref("dom.disable_open_during_load", true);
 user_pref("privacy.popups.showBrowserMessage", false);
 user_pref("browser.link.open_newwindow", 2);
 user_pref("browser.download.force_save_internally_handled_attachments", true);
+user_pref("network.protocol-handler.external-default", false);
+user_pref("network.protocol-handler.external.mailto", false);
+user_pref("network.protocol-handler.expose.mailto", true);
+user_pref("network.protocol-handler.expose.news", true);
+user_pref("network.protocol-handler.expose.nntp", true);
+user_pref("network.protocol-handler.expose.snews", true);
 "#;
 
 /// The size of every window: that of the screen headless Firefox has.
@@ -646,6 +670,40 @@ const EVENTS: &[&str] = &[
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The scheme of a `url` for another app, one Firefox loads no page of itself.
+fn other_app(url: &Value) -> Option<String> {
+    let url = url::Url::parse(url.as_str()?).ok()?;
+    let own = matches!(
+        url.scheme(),
+        "about"
+            | "blob"
+            | "chrome"
+            | "data"
+            | "file"
+            | "http"
+            | "https"
+            | "jar"
+            | "javascript"
+            | "moz-extension"
+            | "resource"
+            | "view-source"
+    );
+    (!own).then(|| url.scheme().to_owned())
+}
+
+/// The scheme when `response` redirects to another app.
+fn redirect_to_other_app(response: &Value) -> Option<String> {
+    if !matches!(response["status"].as_u64(), Some(300..400)) {
+        return None;
+    }
+    let headers = response["headers"].as_array()?;
+    let location = headers.iter().find(|header| {
+        let name = header["name"].as_str();
+        name.is_some_and(|name| name.eq_ignore_ascii_case("location"))
+    })?;
+    other_app(&location["value"]["value"])
 }
 
 /// Applies one BiDi event to the tab it names; whether that changed its
@@ -746,7 +804,15 @@ fn record(tabs: &mut Tabs, method: &str, p: &Value) -> bool {
             page.leave_pick();
             return true;
         }
-        "browsingContext.navigationStarted" if top_level => {
+        "browsingContext.navigationStarted" => {
+            // No page comes and Firefox reports no end, so the tab does not wait.
+            if let Some(scheme) = other_app(&p["url"]) {
+                page.log_unopened(&scheme);
+                return false;
+            }
+            if !top_level {
+                return false;
+            }
             page.opening = Some(Opening {
                 navigation: text(&p["navigation"]),
                 url: text(&p["url"]),
@@ -845,7 +911,15 @@ fn record(tabs: &mut Tabs, method: &str, p: &Value) -> bool {
             // Firefox reports only as this response, or when its request
             // ended. (A request that failed brings an error page.)
             let none = matches!(entry.status, Some(204 | 205)) || entry.failure.is_some();
-            return none && page.keeps(p);
+            // Nor is there one when it redirects to another app. Whether the
+            // response then completes or fails depends on the app.
+            let elsewhere = (method == "network.responseStarted" && p["navigation"].is_string())
+                .then(|| redirect_to_other_app(&p["response"]))
+                .flatten();
+            if let Some(scheme) = &elsewhere {
+                page.log_unopened(scheme);
+            }
+            return (none || elsewhere.is_some()) && page.keeps(p);
         }
         _ => {}
     }
@@ -2344,6 +2418,50 @@ mod tests {
         let gone = json!({ "context": "top" });
         record(&mut tabs, "browsingContext.contextDestroyed", &gone);
         assert!(tabs.0.is_empty() && tabs.1.is_empty());
+    }
+
+    #[test]
+    fn a_tab_waits_for_no_page_of_another_app() {
+        let mut tabs = Tabs::default();
+        tabs.0.insert("top".into(), Page::default());
+        let mut navigate = |url: &str, status: u16, location: &str| {
+            let started = json!({ "context": "top", "navigation": "n1", "url": url });
+            record(&mut tabs, "browsingContext.navigationStarted", &started);
+            let request = json!({ "request": "r1", "method": "GET", "url": url });
+            let mut event = json!({ "context": "top", "navigation": "n1", "request": request });
+            record(&mut tabs, "network.beforeRequestSent", &event);
+            let to = json!({ "type": "string", "value": location });
+            event["response"] =
+                json!({ "status": status, "headers": [{ "name": "Location", "value": to }] });
+            record(&mut tabs, "network.responseStarted", &event);
+            record(&mut tabs, "network.responseCompleted", &event);
+            let page = tabs.0.get_mut("top").unwrap();
+            let logged = page.console.drain(..).map(|message| message.text);
+            (page.opening.take().is_some(), logged.collect::<String>())
+        };
+        let page = "https://a.test/";
+        let (waits, logged) = navigate(page, 302, "myapp://signed-in?code=1");
+        assert!(!waits);
+        assert_eq!(
+            logged,
+            "Not opened: a myapp: link. Links to other apps are off."
+        );
+        for location in ["https://b.test/", "/next", "next?to=myapp://x"] {
+            let (waits, logged) = navigate(page, 302, location);
+            assert!(waits && logged.is_empty(), "{location}: {logged}");
+        }
+        let (waits, logged) = navigate(page, 200, "myapp://x");
+        assert!(waits && logged.is_empty(), "no redirect: {logged}");
+
+        // An image of the page may redirect anywhere.
+        let to = json!({ "type": "string", "value": "myapp://x" });
+        let headers = json!([{ "name": "location", "value": to }]);
+        let image = json!({ "context": "top", "navigation": null,
+            "request": { "request": "r1", "method": "GET", "url": page },
+            "response": { "status": 302, "headers": headers } });
+        record(&mut tabs, "network.beforeRequestSent", &image);
+        record(&mut tabs, "network.responseStarted", &image);
+        assert!(tabs.0["top"].console.is_empty());
     }
 
     #[test]

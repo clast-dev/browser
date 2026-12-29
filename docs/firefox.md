@@ -141,6 +141,12 @@ finds again after a load. Every other operation answers `unsupported`.
   the tab that had it. Firefox refuses the others without telling the
   service, so it sends no `popup_refused` event. The profile hides the bar
   Firefox would show for a refused one, which would resize the page.
+- A link to another app (`mailto:`, `tel:`, `myapp:`) opens no app, and neither
+  does a redirect to one. The page stays and takes further input, and the tab's
+  `console` has a warning that names the link's scheme. The rest of the address
+  is left out, since a sign-in can end at one with a secret in it. A link that
+  opens in a new tab leaves that tab empty, with the warning. A person who
+  watches the tab gets no message.
 - A page whose process ends, as in a crash, leaves its tab: calls that need the
   page answer `page_crashed` and the tab says `crashed`, as for Chromium, until
   it loads a page. In the moment before Firefox reports the crash, a screenshot
