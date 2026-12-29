@@ -2915,10 +2915,11 @@ read `[redacted]`:
   name.
 
 Values the service knows read `[secret]`: workflow secrets, and on Chromium and
-hosted WebKit what the tab's password fields held (the last 256 values), also
-URL- or JSON-encoded. On WebKit, and in a personal Chromium tab that it shares, the
-Mac app hides the latter itself: they never reach the service. While one was being
-typed, it is hidden from its fourth character on. A password of 1 to 3 characters
+hosted WebKit what the tab's password fields held (the last 256 values, half of
+them kept for typed ones), also URL- or JSON-encoded. On WebKit, and in a personal
+Chromium tab that it shares, the Mac app hides the latter itself: they never reach
+the service. While one was being typed, it is hidden from its fourth character on.
+A password of 1 to 3 characters
 is hidden only where it is a whole string or parameter. In a session's own
 Chromium, a copy in the host of a URL is hidden too, in lowercase and with letters
 outside ASCII encoded (`xn--…`), as browsers write hosts. Such a password has to be
@@ -2942,8 +2943,8 @@ It cannot recognise:
 - one in a shadow root that is gone again while the page is still being read;
 - one that a script puts in a field and takes out again at once;
 - one that a script puts in a field that was already there, until the page adds or
-  removes a node, changes an input's `type` or `value` attribute, or gets input. In
-  a page with more than 64 password fields, a change counts after 50 ms.
+  removes a node, changes a text or an input's `type` or `value` attribute, or gets
+  input. In a page with more than 64 password fields it can take 50 ms longer.
 
 It also hides some harmless values, such as a paging token.
 

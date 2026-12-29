@@ -10,7 +10,8 @@ use std::sync::LazyLock;
 pub const WORLD: &str = "clast-passwords";
 pub const BINDING: &str = "clastPassword";
 
-/// Values kept per tab, and their bytes together; the oldest go first.
+/// Values kept per tab, and their bytes together; the oldest go first. A page
+/// can come with any number, so half of them are for those that were typed.
 const MAX_VALUES: usize = 256;
 const MAX_BYTES: usize = 1 << 20;
 
@@ -137,7 +138,8 @@ pub const WATCH: &str = "(() => {
         checkSoon();
     });
     const follow = (root) => changes.observe(root, {
-        subtree: true, childList: true, attributeFilter: ['type', 'value'], attributeOldValue: true,
+        subtree: true, childList: true, characterData: true,
+        attributeFilter: ['type', 'value'], attributeOldValue: true,
     });
     listen();
     follow(document);
@@ -161,6 +163,8 @@ struct Held {
     value: String,
     /// The page may have sent it: a later edit does not replace it.
     settled: bool,
+    /// An edit told of it, not only the page that came with it.
+    typed: bool,
 }
 
 impl Passwords {
@@ -173,8 +177,13 @@ impl Passwords {
         // Held already, of a field that nobody touched or of one that the page
         // made again: the entry becomes this field's, and the page may have used
         // it.
+        let mut typed = !settled;
         let held = self.0.len();
-        self.0.retain(|h| !h.settled || h.value != value);
+        self.0.retain(|h| {
+            let same = h.settled && h.value == value;
+            typed |= same && h.typed;
+            !same
+        });
         let settled = settled || self.0.len() < held;
         let last = self.0.iter().rposition(|h| h.field == field);
         // The service finds a value's starts by itself.
@@ -182,7 +191,7 @@ impl Passwords {
             && !self.0[at].settled
         {
             if value.starts_with(&self.0[at].value) {
-                self.0.remove(at);
+                typed |= self.0.remove(at).typed;
             } else {
                 // It was replaced, not typed on: it stays, whatever follows.
                 self.0[at].settled = true;
@@ -192,6 +201,7 @@ impl Passwords {
             field,
             value,
             settled,
+            typed,
         });
         self.trim();
     }
@@ -205,6 +215,7 @@ impl Passwords {
                     field: String::new(),
                     value,
                     settled: true,
+                    typed: false,
                 });
             }
         }
@@ -220,7 +231,10 @@ impl Passwords {
     fn trim(&mut self) {
         let mut bytes: usize = self.0.iter().map(|h| h.value.len()).sum();
         while self.0.len() > MAX_VALUES || (bytes > MAX_BYTES && self.0.len() > 1) {
-            bytes -= self.0.remove(0).value.len();
+            let came = self.0.iter().filter(|h| !h.typed).count();
+            let typed = came <= MAX_VALUES / 2;
+            let oldest = self.0.iter().position(|h| h.typed == typed);
+            bytes -= self.0.remove(oldest.unwrap_or(0)).value.len();
         }
     }
 
@@ -286,6 +300,18 @@ mod tests {
             back.record(&json!([field, value, settled]).to_string());
         }
         assert_eq!(back.values(), ["Other444", "Sample55", "Sample55x"]);
+        // A page that comes with many does not push out what was typed, nor the
+        // other way round.
+        for (settled, mine) in [(true, "typed-in"), (false, "came-filled")] {
+            let mut many = Passwords::default();
+            many.record(&json!(["mine", mine, !settled]).to_string());
+            many.record(&json!(["mine", mine, true]).to_string());
+            for i in 0..=MAX_VALUES {
+                many.record(&json!([format!("f{i}"), format!("{i}-value"), settled]).to_string());
+            }
+            assert_eq!(many.values().len(), MAX_VALUES);
+            assert!(many.values().contains(&mine.to_owned()), "{mine}");
+        }
         // Typing on in such a field keeps what it came with.
         seen.seen(vec!["came".into()]);
         seen.record(&json!(["f3", "came", false]).to_string());

@@ -39,7 +39,8 @@ const PASSWORD: &str = "Hunter22";
 ///
 /// Those under `/came` put the value of a field that nobody touched in their
 /// address and title: one that came with the page, one that a script adds
-/// later, also in a shadow root or emptied at once, and one that a script fills.
+/// later, also in a shadow root or emptied at once, and one that a script fills,
+/// also when the page then only changes a text.
 /// The field of `/focused` is filled after the page loaded. Its own `focus`
 /// handler shows it as text, puts the value in the address only and empties it.
 /// `/moved` takes its field from a frame, shows it as text, and has it out of the
@@ -134,6 +135,13 @@ async fn serve() -> u16 {
                             "/came/emptied" => format!(
                                 "<p id=o></p><script>setTimeout(() => {{\
                                  o.innerHTML = '{field}'; tell(c.value); c.value = '' }}, 300)</script>"
+                            ),
+                            "/came/restored" => format!(
+                                "<input id=c type=password><p id=o>Wait</p><script>\
+                                 onload = () => setTimeout(() => {{ c.value = '{PASSWORD}';\
+                                 const title = document.querySelector('title').firstChild;\
+                                 history.replaceState({{}}, '', '?p=' + c.value);\
+                                 title.data = 'T ' + c.value }}, 300)</script>"
                             ),
                             "/came/added" => format!(
                                 "<p id=o></p><script>setTimeout(() => {{\
@@ -1002,7 +1010,7 @@ async fn informs(agent: &mut Client, tab: &Tab, what: &str) -> String {
 async fn replies_about_a_tab_hide_a_password_that_nobody_typed() {
     let (service, port) = (Service::start().await, serve().await);
     let agent = &mut service.workspace().await;
-    for came in ["parsed", "emptied", "added", "shadow", "set"] {
+    for came in ["parsed", "emptied", "added", "shadow", "set", "restored"] {
         let page = format!("http://a.localhost:{port}/came/{came}");
         let tab = agent.open_tab(Some(&page)).await.unwrap();
         let info = informs(agent, &tab, " T ").await;
