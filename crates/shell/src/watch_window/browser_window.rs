@@ -474,13 +474,21 @@ impl BrowserWindow {
 
     /// Watches a tab of an agent.
     fn show_agent(&mut self, link: Link, tab: Tab, window: &mut Window, cx: &mut Context<Self>) {
-        let left = link.left();
-        if left.is_some() {
-            self.sidebar.update(cx, |view, cx| view.choose(left, cx));
-        }
+        // An alert does not know when its session was made. The page learns it.
+        let session = link.left();
+        let mut marked = session.is_some();
+        self.sidebar.update(cx, |view, cx| view.choose(session, cx));
         let page = cx.new(|cx| WatchWindow::new(link, tab, window, cx));
         self.agent_events = vec![
-            cx.observe_in(&page, window, |view, _, window, cx| {
+            cx.observe_in(&page, window, move |view, page, window, cx| {
+                let session = page.read(cx).link.left().filter(|_| !marked);
+                if session.is_some() {
+                    marked = true;
+                    // The person may have chosen one in the list meanwhile.
+                    if view.sidebar.read(cx).selected(cx).is_none() {
+                        view.sidebar.update(cx, |view, cx| view.choose(session, cx));
+                    }
+                }
                 view.follow_composition(window, cx);
                 view.agent_changed(window, cx);
             }),
@@ -1289,8 +1297,11 @@ impl BrowserWindow {
         if let Some(page) = self.agent() {
             return page.read(cx).can_drive();
         }
-        let row = self.own.read(cx).frame().active();
-        let Some(row) = row else { return false };
+        // The start page apart from any tab has nowhere to go.
+        let own = matches!(self.showing, Showing::Own).then(|| self.own.read(cx));
+        let Some(row) = own.and_then(|own| own.frame().active()) else {
+            return false;
+        };
         let dialog = self.page.as_ref().is_some_and(|page| {
             let page = page.read(cx);
             page.ended.is_none() && page.control.dialog.is_some()
@@ -3288,6 +3299,65 @@ mod tests {
         assert!(says.bottom() <= small.height, "{says:?}");
         assert_eq!(window.cx.debug_bounds("hand-back-and-watch"), offer);
         window.cx.update(|_, cx| theme::set_interface_size(100, cx));
+    }
+
+    #[gpui::test]
+    fn no_other_session_is_marked_beside_the_one_on_show(cx: &mut TestAppContext) {
+        let mut window = open(cx, &[ONE]);
+        let mut sessions = window.sessions("active");
+        sessions.extend(window.sessions("active"));
+        sessions[1].id = "w2".into();
+        window.list(sessions);
+        let marked = |window: &mut Opened| {
+            window.view.read_with(window.cx, |view, cx| {
+                match view.sidebar.read(cx).selected(cx) {
+                    Some(Selected::Here(session)) => Some(session.id),
+                    _ => None,
+                }
+            })
+        };
+        let first = window.watch("t1");
+        assert_eq!(marked(&mut window).as_deref(), Some("w1"));
+
+        // An alert names its session by the id alone.
+        let link = first.read_with(window.cx, |page, _| Link {
+            session: "w2".into(),
+            created_ms: None,
+            ..page.link.clone()
+        });
+        window.go_to(Target::Tab(link.into(), Tab("t1".into())));
+        assert_eq!(marked(&mut window), None);
+        let page = window.watched().expect("the tab of the alert");
+        page.update(window.cx, |page, cx| {
+            page.link.created_ms = Some(0);
+            cx.notify();
+        });
+        window.cx.run_until_parked();
+        assert_eq!(marked(&mut window).as_deref(), Some("w2"));
+        window.click("home-entry");
+        assert_eq!(marked(&mut window).as_deref(), Some("w2"), "and once left");
+    }
+
+    #[gpui::test]
+    fn the_start_page_goes_nowhere_for_a_tab_behind_it(cx: &mut TestAppContext) {
+        let mut window = open(cx, &[ONE]);
+        window.change(|frame| {
+            let row = frame.tabs.tab_mut("t0").unwrap();
+            (row.can_go_back, row.can_go_forward) = (true, true);
+        });
+        let goes = |window: &mut Opened| {
+            window.view.read_with(window.cx, |view, cx| {
+                [DriveInput::Back, DriveInput::Forward].map(|input| view.can_go(&input, cx))
+            })
+        };
+        assert_eq!(goes(&mut window), [true; 2]);
+        window.click("home-entry");
+        assert_eq!(goes(&mut window), [false; 2]);
+        // A blank tab of theirs shows the start page, too, and can go back.
+        window.go_to(Target::OwnTabs);
+        window.change(|frame| frame.tabs.tab_mut("t0").unwrap().url = "about:blank".into());
+        assert!(window.shows_home());
+        assert_eq!(goes(&mut window), [true; 2]);
     }
 
     #[gpui::test]
