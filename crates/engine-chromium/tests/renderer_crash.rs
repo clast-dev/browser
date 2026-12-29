@@ -703,6 +703,17 @@ async fn a_service_worker_that_stopped_starts_with_the_network_of_its_tabs() {
         kill_renderers(&chromium);
         crash_reported().await;
         assert_eq!(asked(&tab).await, "kept", "{round}");
+        // And for the first visit of another one, after it stopped with a
+        // page that was back.
+        on(&tab, NetworkState::Online).await;
+        kill_renderers(&chromium);
+        crash_reported().await;
+        let first = context.open_tab(None).await.unwrap();
+        on(&first, NetworkState::Offline).await;
+        assert_eq!(asked(&first).await, "kept", "{round}");
+        context.close_tab(&first).await.unwrap();
+        assert_eq!(asked(&tab).await, "from the server", "{round}");
+        on(&tab, NetworkState::Offline).await;
         // And for the one that is back, after it stopped offline.
         kill_renderers(&chromium);
         crash_reported().await;

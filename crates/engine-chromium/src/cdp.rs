@@ -1822,7 +1822,8 @@ fn read_loop(
                 && params["targetInfo"]["type"] == "service_worker"
             {
                 if let Some(commands) = commands.upgrade() {
-                    start_service_worker(&lock(&revisions), &pending, &commands, &params, None);
+                    let tracked = lock(&revisions);
+                    start_service_worker(&revisions, &tracked, &pending, &commands, &params, None);
                 }
                 continue;
             }
@@ -1928,7 +1929,7 @@ fn read_loop(
                 continue;
             }
             if let (Some(session), Some(commands)) = (&session, commands.upgrade())
-                && service_worker_event(&revisions, &commands, session, &method)
+                && service_worker_event(&revisions, &pending, &commands, session, &method)
             {
                 continue;
             }
@@ -2122,9 +2123,9 @@ fn stop_holding() -> (&'static str, Value) {
 pub(crate) fn attach_browser(pages: bool, service_workers: bool) -> (&'static str, Value) {
     let types = [(pages, "page"), (service_workers, "service_worker")];
     let types: Vec<_> = types.iter().filter(|of| of.0).map(|of| of.1).collect();
-    let (method, mut params) = attach_to(&types, !types.is_empty());
-    params["autoAttach"] = json!(!types.is_empty());
-    (method, params)
+    // To none, too: turned off, it would detach from a worker that has yet to
+    // hear the last ([`ServiceWorkers`]).
+    attach_to(&types, !types.is_empty())
 }
 
 fn attach_to(types: &[&str], held: bool) -> (&'static str, Value) {
@@ -2532,7 +2533,14 @@ fn frame_event(
             }
             if params["targetInfo"]["type"] == "service_worker" {
                 let owner = page.session.clone();
-                start_service_worker(&tracked, pending, &commands, params, Some(&owner));
+                start_service_worker(
+                    revisions,
+                    &tracked,
+                    pending,
+                    &commands,
+                    params,
+                    Some(&owner),
+                );
                 return true;
             }
             let conditions = page.conditions();
@@ -2681,8 +2689,10 @@ fn frame_event(
 }
 
 /// Has a service worker that a session just got attached to start, if it waits
-/// for that, with the network that the pages leave it. `page` as in [`ServiceWorkers::attached`].
+/// for that, with the network that the pages leave it. `page` as in
+/// [`ServiceWorkers::attached`].
 fn start_service_worker(
+    revisions: &Revisions,
     tracked: &HashMap<String, Tracked>,
     pending: &Pending,
     commands: &Arc<Commands>,
@@ -2692,17 +2702,19 @@ fn start_service_worker(
     let Some(session) = params["sessionId"].as_str() else {
         return;
     };
-    let told = lock(&commands.service_workers).attached(session, &params["targetInfo"], page);
+    let waits = params["waitingForDebugger"] == true;
+    let target = &params["targetInfo"];
+    let told = lock(&commands.service_workers).attached(session, target, page, waits);
     commands.send_all(told);
     commands.settle_service_workers(tracked);
     if page.is_some() {
         return;
     }
-    let (sender, starts) = (Arc::downgrade(commands), session.to_owned());
+    let (sender, pages) = (Arc::downgrade(commands), Arc::downgrade(revisions));
+    let (waiters, starts) = (pending.clone(), session.to_owned());
     let then = move || {
-        if let Some(commands) = sender.upgrade() {
-            let told = lock(&commands.service_workers).connected(&starts);
-            commands.send_all(told);
+        if let (Some(commands), Some(revisions)) = (sender.upgrade(), pages.upgrade()) {
+            connect_service_worker(&revisions, &waiters, &commands, &starts);
         }
     };
     // The worker itself answers this one, so it is connected then. Until it is,
@@ -2712,30 +2724,64 @@ fn start_service_worker(
     send_from_reader(pending, commands, session, method, params, then);
 }
 
+/// Tells a service worker that takes it what the pages leave it, and has those
+/// that left it attach again. No change of theirs comes between.
+fn connect_service_worker(
+    revisions: &Revisions,
+    pending: &Pending,
+    commands: &Arc<Commands>,
+    session: &str,
+) {
+    let tracked = lock(revisions);
+    let (told, left) = {
+        let mut workers = lock(&commands.service_workers);
+        (workers.connected(session), workers.left(session))
+    };
+    commands.send_all(told);
+    commands.settle_service_workers(&tracked);
+    for owner in left {
+        let Some((method, params)) = tracked.get(&owner).map(Tracked::follow) else {
+            continue;
+        };
+        let (sender, pages, page) = (
+            Arc::downgrade(commands),
+            Arc::downgrade(revisions),
+            owner.clone(),
+        );
+        // Its answer comes after the workers that the page uses.
+        let then = move || {
+            if let (Some(commands), Some(revisions)) = (sender.upgrade(), pages.upgrade()) {
+                let tracked = lock(&revisions);
+                lock(&commands.service_workers).back(&page);
+                commands.settle_service_workers(&tracked);
+            }
+        };
+        let then = Waiter::Answered(Box::new(then));
+        send_from_reader(pending, commands, &owner, method, params, then);
+    }
+}
+
 /// Takes what the browser says about a service worker by a session attached to
 /// it; whether that is one.
 fn service_worker_event(
     revisions: &Revisions,
-    commands: &Commands,
+    pending: &Pending,
+    commands: &Arc<Commands>,
     session: &str,
     method: &str,
 ) -> bool {
-    let told = {
+    {
         let mut workers = lock(&commands.service_workers);
         if !workers.has(session) {
             return false;
         }
-        match method {
-            "Inspector.targetCrashed" => {
-                workers.stopped(session);
-                return true;
-            }
-            "Inspector.targetReloadedAfterCrash" => workers.connected(session),
-            _ => return true,
+        if method == "Inspector.targetCrashed" {
+            workers.stopped(session);
         }
-    };
-    commands.send_all(told);
-    commands.settle_service_workers(&lock(revisions));
+    }
+    if method == "Inspector.targetReloadedAfterCrash" {
+        connect_service_worker(revisions, pending, commands, session);
+    }
     true
 }
 
@@ -3190,7 +3236,8 @@ pub(crate) mod tests {
                         told.push((session.unwrap().to_owned(), any));
                     }
                     "Target.setAutoAttach" if session.is_none() => {
-                        follows = params["autoAttach"].as_bool();
+                        let filter = params["filter"].as_array().unwrap();
+                        follows = Some(filter.iter().any(|of| of["type"] == "service_worker"));
                     }
                     _ => {}
                 }
@@ -3206,6 +3253,7 @@ pub(crate) mod tests {
             });
             let params = json!({ "sessionId": session, "targetInfo": target });
             start_service_worker(
+                &cdp.revisions,
                 &lock(&cdp.revisions),
                 &cdp.pending,
                 &cdp.commands,

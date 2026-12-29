@@ -342,6 +342,22 @@ async fn a_service_worker_is_offline_with_its_page() {
     assert_eq!(browser.through(&tab).await, DATA);
 }
 
+/// #1146: a new worker waits for each session before it has a process, too.
+#[tokio::test]
+async fn a_slow_tab_gets_its_first_service_worker() {
+    let browser = Browser::start().await;
+    let (tab, other) = (browser.open().await, browser.open().await);
+    browser.put(&tab, slow(Some(300), None, None)).await;
+    browser.install(&tab).await;
+    let took = millis(&browser.run(&tab, "await ask('/through')").await);
+    assert!(took > 290.0, "{took}");
+    browser.put(&other, OFFLINE).await;
+    assert_eq!(browser.through(&tab).await, KEPT);
+    browser.put(&other, ONLINE).await;
+    browser.put(&tab, ONLINE).await;
+    browser.is_fast(&tab, "await ask('/through')", 290.0).await;
+}
+
 /// #1146: what a page asks for as it hears of the change is under it already.
 #[tokio::test]
 async fn a_page_that_hears_of_a_change_has_its_service_worker_under_it() {
