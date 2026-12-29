@@ -125,16 +125,16 @@ impl ServiceWorkers {
         told.into_iter().map(to_it).collect()
     }
 
-    /// The pages that are to come back to the worker of `session`.
-    pub(crate) fn left(&self, session: &str) -> Vec<String> {
+    /// The pages that are to come back to the worker of `session`, each with that.
+    pub(crate) fn left(&self, session: &str) -> Vec<(String, String)> {
         let worker = self.sessions.get(session).map(|of| &of.worker);
         let left = self.left.iter().filter(|(_, left)| Some(left) == worker);
-        left.map(|(page, _)| page.clone()).collect()
+        left.cloned().collect()
     }
 
-    /// `page` came back to each worker that it still uses and that runs.
-    pub(crate) fn back(&mut self, page: &str) {
-        self.left.retain(|(left, _)| left != page);
+    /// A page came back to a worker, if it still uses that.
+    pub(crate) fn back(&mut self, left: &(String, String)) {
+        self.left.remove(left);
     }
 
     /// The worker of `session` stopped.
@@ -148,7 +148,7 @@ impl ServiceWorkers {
     pub(crate) fn gone(&mut self, session: &str) {
         self.sessions
             .retain(|id, attached| id != session && attached.page.as_deref() != Some(session));
-        self.back(session);
+        self.left.retain(|(page, _)| page != session);
     }
 
     /// What tells the workers what `pages` make of their network, and whether
@@ -200,16 +200,11 @@ impl ServiceWorkers {
         let changed = std::mem::replace(&mut self.watched, watch) != watch;
         if !watch {
             self.left.clear();
-            // The browser would stay attached, and not say so the next time. It
-            // keeps what a worker that stopped was told, so that one is told
-            // the last first.
-            self.sessions.retain(|session, of| {
-                let late = of.told != of.due;
-                if !late {
-                    commands.push((of.page.clone(), detach(session)));
-                }
-                late
-            });
+            // The browser would stay attached, and not say so the next time. With
+            // the last session goes what a worker that stopped was told, too.
+            for (session, of) in self.sessions.drain() {
+                commands.push((of.page, detach(&session)));
+            }
         }
         (commands, changed.then_some(watch))
     }
@@ -287,17 +282,17 @@ mod tests {
             ("own", RUN, false),
         ];
         assert_eq!(sent(&told), expected);
-        assert_eq!(workers.left("own"), ["P"]);
+        let left = workers.left("own");
+        assert_eq!(left, [("P".to_owned(), "W".to_owned())]);
         // It went to another site meanwhile, so no session of it came back.
-        workers.back("P");
+        workers.back(&left[0]);
         let (told, _) = workers.settle(&page(NetworkState::Offline));
         assert_eq!(sent(&told), [("own", network_conditions::REQUESTS, false)]);
     }
 
-    /// Chromium answers what a stopped worker is told, and drops it. A session
-    /// that stays keeps what it was told before.
+    /// Chromium answers what a stopped worker is told, and drops it.
     #[test]
-    fn a_stopped_worker_is_told_once_it_runs_and_let_go_only_then() {
+    fn a_stopped_worker_is_told_what_changed_once_it_runs() {
         let mut workers = ServiceWorkers::default();
         workers.settle(&page(NetworkState::Offline));
         workers.attached("own", &worker(), None, false);
@@ -305,17 +300,22 @@ mod tests {
         workers.settle(&page(NetworkState::Offline));
         workers.connected("own");
         workers.stopped("own");
-        let (told, watch) = workers.settle(&page(NetworkState::Online));
-        assert_eq!(sent(&told), [("P", "Target.detachFromTarget", false)]);
-        assert_eq!(watch, Some(false));
+        let (told, watch) = workers.settle(&page(NetworkState::Slow));
+        assert_eq!((sent(&told), watch), (vec![], None));
         assert!(!workers.offline("own"));
-
         let told = workers.connected("own");
         assert_eq!(sent(&told)[0], ("own", network_conditions::REQUESTS, false));
+
         let (told, watch) = workers.settle(&page(NetworkState::Online));
-        assert_eq!(sent(&told), [("", "Target.detachFromTarget", false)]);
-        assert_eq!(watch, None);
-        assert!(!workers.has("own"));
+        let mut told = sent(&told);
+        told.sort_unstable();
+        let expected = [
+            ("", "Target.detachFromTarget", false),
+            ("P", "Target.detachFromTarget", false),
+            ("own", network_conditions::REQUESTS, false),
+        ];
+        assert_eq!((told, watch), (expected.to_vec(), Some(false)));
+        assert!(!workers.has("own") && !workers.has("of-page"));
     }
 
     #[test]

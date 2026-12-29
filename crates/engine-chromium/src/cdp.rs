@@ -2123,9 +2123,9 @@ fn stop_holding() -> (&'static str, Value) {
 pub(crate) fn attach_browser(pages: bool, service_workers: bool) -> (&'static str, Value) {
     let types = [(pages, "page"), (service_workers, "service_worker")];
     let types: Vec<_> = types.iter().filter(|of| of.0).map(|of| of.1).collect();
-    // To none, too: turned off, it would detach from a worker that has yet to
-    // hear the last ([`ServiceWorkers`]).
-    attach_to(&types, !types.is_empty())
+    let (method, mut params) = attach_to(&types, !types.is_empty());
+    params["autoAttach"] = json!(!types.is_empty());
+    (method, params)
 }
 
 fn attach_to(types: &[&str], held: bool) -> (&'static str, Value) {
@@ -2739,20 +2739,17 @@ fn connect_service_worker(
     };
     commands.send_all(told);
     commands.settle_service_workers(&tracked);
-    for owner in left {
+    for left in left {
+        let owner = left.0.clone();
         let Some((method, params)) = tracked.get(&owner).map(Tracked::follow) else {
             continue;
         };
-        let (sender, pages, page) = (
-            Arc::downgrade(commands),
-            Arc::downgrade(revisions),
-            owner.clone(),
-        );
-        // Its answer comes after the workers that the page uses.
+        let (sender, pages) = (Arc::downgrade(commands), Arc::downgrade(revisions));
+        // Its answer comes after this worker, if the page uses it.
         let then = move || {
             if let (Some(commands), Some(revisions)) = (sender.upgrade(), pages.upgrade()) {
                 let tracked = lock(&revisions);
-                lock(&commands.service_workers).back(&page);
+                lock(&commands.service_workers).back(&left);
                 commands.settle_service_workers(&tracked);
             }
         };
