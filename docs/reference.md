@@ -1365,12 +1365,12 @@ back.
   has no `latency_ms`. A frame of another site can still read `navigator.onLine` as
   true while its requests fail.
 - **Service workers:** the tabs of a site in one workspace share its service
-  worker, so its own requests fail or slow down for all of them. The tab that
-  changed first decides for it: when that one is slow, a second tab that goes
-  offline still gets answers through the worker. And a worker that already runs
-  takes a tab's conditions only once the tab shows a page of its site: until then
-  it can answer the tab's navigation to that site from the network. So to test a
-  page offline, use one tab for its site, and go offline while it shows the page.
+  worker, so its own requests fail or slow down for all of them. It is offline
+  while any tab that shows its site, or is on its way there, is offline, and back
+  once none is. That goes for each worker of the site, whatever its scope. A
+  site's first worker cannot register meanwhile either, as its script does not
+  load. When several of them are slow, it has the longest `latency_ms` and the
+  lowest speeds of all.
 - **Other tabs** keep their network otherwise, but Chromium keeps
   `navigator.onLine` for each process. A page's popup of the same site shares the
   page's, unless it opened with `noopener`. It can read false as well, and when it
