@@ -2657,24 +2657,28 @@ async fn a_link_to_another_app_leaves_the_tab_its_input() {
         std::fs::create_dir(apps.path().join("applications")).unwrap();
         let called = apps.path().join("called");
         let entry = format!(
-            "[Desktop Entry]\nType=Application\nName=Caller\nExec=touch {} %u\n\
-             MimeType=x-scheme-handler/tel;\n",
+            "[Desktop Entry]\nType=Application\nName=Caller\n\
+             Exec=sh -c \"touch '{}'\" caller %u\nMimeType=x-scheme-handler/tel;\n",
             called.display()
         );
         std::fs::write(apps.path().join("applications/caller.desktop"), entry).unwrap();
         let default = "[Default Applications]\nx-scheme-handler/tel=caller.desktop\n";
         std::fs::write(apps.path().join("mimeapps.list"), default).unwrap();
         let test = "a_link_to_another_app_leaves_the_tab_its_input";
-        let again = std::process::Command::new(std::env::current_exe().unwrap())
+        let again = tokio::process::Command::new(std::env::current_exe().unwrap())
             .args([test, "--exact", "--nocapture"])
             .env(APPS, apps.path())
             .env("XDG_CONFIG_HOME", apps.path())
             .env("XDG_DATA_HOME", apps.path())
-            .status()
-            .unwrap();
-        assert!(again.success());
+            .kill_on_drop(true)
+            .status();
+        // The first run of all may download Firefox.
+        let again = tokio::time::timeout(Duration::from_secs(300), again).await;
+        assert!(again.expect("the test ends").unwrap().success());
+        assert!(apps.path().join("done").exists(), "no test ran");
         return;
     };
+    let apps = std::path::PathBuf::from(apps);
     let firefox = firefox().await;
     let context = firefox.create_context().await.unwrap();
     let links = [
@@ -2714,8 +2718,8 @@ async fn a_link_to_another_app_leaves_the_tab_its_input() {
         title(&context, &tab, &(row + 1).to_string()).await;
     }
     assert_eq!(context.tab_ids().len(), 2);
-    let called = std::path::Path::new(&apps).join("called");
-    assert!(!called.exists(), "the app started");
+    assert!(!apps.join("called").exists(), "the app started");
+    std::fs::write(apps.join("done"), "").unwrap();
 }
 
 /// The bar Firefox tells of a refused popup in would resize the page.

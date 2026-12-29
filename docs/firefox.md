@@ -145,9 +145,9 @@ finds again after a load. Every other operation answers `unsupported`.
   does a redirect to one. The page stays and takes further input, and the tab's
   `console` has a warning that names the link's scheme. The warning leaves out
   the rest of the address, since a sign-in can end at one with a secret in it.
-  In a sandboxed frame Firefox logs an error of its own with the address. A link that
-  opens in a new tab leaves that tab empty, with the warning. A person who
-  watches the tab gets no message.
+  When the `sandbox` of a frame forbids the link, Firefox logs an error of its
+  own, with the address. A link that opens in a new tab leaves that tab empty,
+  with the warning. A person who watches the tab gets no message.
 - A page whose process ends, as in a crash, leaves its tab: calls that need the
   page answer `page_crashed` and the tab says `crashed`, as for Chromium, until
   it loads a page. In the moment before Firefox reports the crash, a screenshot
