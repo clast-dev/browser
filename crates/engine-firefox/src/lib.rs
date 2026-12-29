@@ -207,8 +207,8 @@ struct Page {
     dialog: watch::Sender<Option<Shown>>,
     /// The document that is to replace this one.
     opening: Option<Opening>,
-    /// The engine asked for a `data:` address, which Firefox then always shows.
-    asked_data: bool,
+    /// How many loads the engine asked for and Firefox did not answer yet.
+    asked: usize,
     /// The last navigation that was a download, by its BiDi id.
     downloaded: Option<String>,
     /// What the tab's password fields held, for a context with an app to ask.
@@ -265,11 +265,9 @@ impl Page {
     /// that is the one the tab waits for.
     fn keeps(&mut self, event: &Value) -> bool {
         let ended = event["navigation"].as_str();
-        let waited = self
-            .opening
-            .take_if(|opening| ended == Some(&opening.navigation));
-        self.asked_data &= waited.is_none();
-        waited.is_some()
+        self.opening
+            .take_if(|opening| ended == Some(&opening.navigation))
+            .is_some()
     }
 
     /// Tells whoever reads the console of a link that opened nothing. Only its
@@ -472,7 +470,9 @@ impl Firefox {
                     let (tabs, changed) = (events.clone(), changed.clone());
                     tokio::spawn(async move {
                         tokio::time::sleep(DATA_SHOWN_WITHIN).await;
-                        shown_or_ended(&tabs, &changed, &ended);
+                        while !settles(&tabs, &changed, &ended) {
+                            tokio::time::sleep(DATA_SHOWN_WITHIN).await;
+                        }
                     });
                 }
             }),
@@ -787,14 +787,42 @@ fn data_load(method: &str, p: &Value) -> Option<Value> {
         .then(|| json!({ "context": p["context"], "navigation": p["navigation"] }))
 }
 
-/// Ends the wait for the page of `ended`, from [`data_load`], if it did not show
-/// and only a page asked for it.
-fn shown_or_ended(tabs: &Mutex<Tabs>, changes: &Notify, ended: &Value) {
-    let context = ended["context"].as_str().unwrap_or_default();
+/// Ends the wait for the page of `loaded`, from [`data_load`], if it did not show.
+/// Not while Firefox owes the engine an answer: it shows every page the engine
+/// asks for. Whether nobody waits for the page any more.
+fn settles(tabs: &Mutex<Tabs>, changes: &Notify, loaded: &Value) -> bool {
+    let context = loaded["context"].as_str().unwrap_or_default();
     let mut tabs = lock(tabs);
-    let page = tabs.0.get_mut(context);
-    if page.is_some_and(|page| !page.asked_data && page.keeps(ended)) {
+    let Some(page) = tabs.0.get_mut(context) else {
+        return true;
+    };
+    let waits = |opening: &Opening| loaded["navigation"] == opening.navigation;
+    if page.asked > 0 && page.opening.as_ref().is_some_and(waits) {
+        return false;
+    }
+    if page.keeps(loaded) {
         changes.notify_one();
+    }
+    true
+}
+
+/// Counts a load in [`Page::asked`] until it is dropped.
+struct Asked(Arc<Mutex<Tabs>>, String);
+
+impl Asked {
+    fn new(tabs: &Arc<Mutex<Tabs>>, context: &str) -> Self {
+        if let Some(page) = lock(tabs).0.get_mut(context) {
+            page.asked += 1;
+        }
+        Self(tabs.clone(), context.to_owned())
+    }
+}
+
+impl Drop for Asked {
+    fn drop(&mut self) {
+        if let Some(page) = lock(&self.0).0.get_mut(&self.1) {
+            page.asked -= 1;
+        }
     }
 }
 
@@ -900,7 +928,6 @@ fn record(tabs: &mut Tabs, method: &str, p: &Value) -> bool {
             // that they loaded.
             page.unfinished = !page.url.starts_with("about:");
             page.opening = None;
-            page.asked_data = false;
             // Neither can outlive its document.
             page.dialog.send_replace(None);
             page.leave_pick();
@@ -1613,13 +1640,7 @@ impl FirefoxContext {
             };
             let revision = || page().map(|(revision, ..)| revision);
             let before = revision();
-            let data = |url: &str| {
-                url.get(..5)
-                    .is_some_and(|scheme| scheme.eq_ignore_ascii_case("data:"))
-            };
-            if let Some(page) = lock(&tabs).0.get_mut(&context) {
-                page.asked_data = params["url"].as_str().is_some_and(data);
-            }
+            let _asked = Asked::new(&tabs, &context);
             let sent = bidi.call(method, params.clone(), LOAD).await;
             // Sent again, a step in the history would go one entry further.
             let again = method != "browsingContext.traverseHistory" && revision() == before;
@@ -1629,7 +1650,8 @@ impl FirefoxContext {
             // That of a reload is the address the tab kept.
             let url = params["url"].as_str().map(str::to_owned);
             let url = url.or_else(|| Some(page()?.1)).unwrap_or_default();
-            if !data(&url) {
+            let data = |scheme: &str| scheme.eq_ignore_ascii_case("data:");
+            if !url.get(..5).is_some_and(data) {
                 return bidi.call(method, params, LOAD).await;
             }
             // Firefox's crash page takes no `data:` address. A blank page does.
@@ -2331,22 +2353,38 @@ mod tests {
     #[tokio::test]
     async fn an_asked_for_data_address_is_waited_for() {
         let create = Arc::new(Notify::new());
-        let (context, _calls) = fake_firefox(create.clone()).await;
+        let (context, mut calls) = fake_firefox(create.clone()).await;
         create.notify_one();
         let tab = context.open_tab(None).await.unwrap();
-        let started = json!({ "context": "1", "navigation": "n1", "url": "data:,x" });
-        let ended = json!({ "context": "1", "navigation": "n1" });
-        for (asks, waits) in [("Data:,x", true), ("http://loads", false)] {
-            let asked = json!({ "context": "1", "url": asks });
-            context.go("browsingContext.navigate", asked).await.unwrap();
-            record(
-                &mut lock(&context.tabs),
-                "browsingContext.navigationStarted",
-                &started,
-            );
-            shown_or_ended(&context.tabs, &context.changes, &ended);
-            assert_eq!(context.opening(&tab).await.unwrap(), waits, "{asks}");
+        let load = json!({ "context": "1", "navigation": "n1", "url": "data:,x" });
+        let start = || {
+            let method = "browsingContext.navigationStarted";
+            record(&mut lock(&context.tabs), method, &load);
+        };
+        let settled = || settles(&context.tabs, &context.changes, &load);
+        tokio::select! {
+            loaded = context.navigate(&tab, "http://hangs") => panic!("answered: {loaded:?}"),
+            () = async {
+                gets(&mut calls, "browsingContext.navigate").await;
+                start();
+                assert!(!settled());
+                assert!(context.opening(&tab).await.unwrap());
+            } => {}
         }
+        // The call is gone, and so is the reason to wait.
+        assert!(settled());
+        assert!(!context.opening(&tab).await.unwrap());
+        // An answered one is no reason either.
+        context.navigate(&tab, "http://loads").await.unwrap();
+        start();
+        assert!(settled());
+        assert!(!context.opening(&tab).await.unwrap());
+        // A newer load is another one's to end.
+        let newer = json!({ "context": "1", "navigation": "n2", "url": "http://a.test/" });
+        let method = "browsingContext.navigationStarted";
+        record(&mut lock(&context.tabs), method, &newer);
+        assert!(settled());
+        assert!(context.opening(&tab).await.unwrap());
     }
 
     #[tokio::test]

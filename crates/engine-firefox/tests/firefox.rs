@@ -2793,6 +2793,15 @@ async fn a_link_to_a_data_address_leaves_the_tab_its_input() {
     let info = context.tab_info(&tab).await.unwrap();
     assert_eq!(info.title, "Asked for");
     loads(&context, &tab, false, false).await;
+
+    // A step within a page brings none, and the next link is the page's again.
+    let page = "data:text/html,<body style='margin:0'><a style='display:block;height:40px' \
+        href='data:text/html,Blocked'>Page</a>";
+    context.navigate(&tab, page).await.unwrap();
+    context.navigate(&tab, &format!("{page}#x")).await.unwrap();
+    press(&context, &tab, [10.0, 20.0], 1).await;
+    loads(&context, &tab, true, true).await;
+    loads(&context, &tab, false, false).await;
 }
 
 #[tokio::test]
