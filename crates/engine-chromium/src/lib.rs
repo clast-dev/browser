@@ -4518,6 +4518,9 @@ impl Shared {
         if !self.found_crashed(tab).await {
             return false;
         }
+        // Its dialog went with it, which is on record a moment later. Until
+        // then a size would be refused.
+        let _ = tab.revision.dialog().wait_for(Option::is_none).await;
         let back = async {
             // No page says how large it is: `initial_css` still does.
             tab.sizing.lock().await.unsure = true;
@@ -6096,6 +6099,7 @@ impl ChromiumContext {
         }
         .await;
         if scaled.is_none() {
+            let scale = self.cdp.scale();
             tab.owe_picture(Scaled { scale, css });
         }
         shown
@@ -12739,7 +12743,7 @@ mod tests {
         let page = context.tab(&tab).await.unwrap();
 
         // Model Chromium having applied a change for which the engine has
-        // no acknowledgement. A real dialog then refuses the set request.
+        // no acknowledgement. A call that a dialog refuses confirms nothing.
         context
             .call(
                 &page,
@@ -12752,6 +12756,7 @@ mod tests {
             .viewport_becomes(&page, [640.0, 480.0])
             .await
             .unwrap();
+        page.sizing.lock().await.unsure = true;
         context.cdp.send_and_forget(
             Some(&page.session),
             "Runtime.evaluate",
