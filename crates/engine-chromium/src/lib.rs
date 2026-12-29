@@ -4527,7 +4527,9 @@ impl Shared {
         // Asked after that wait: a person can have taken the tab meanwhile.
         refuse_open(&tab.revision.dialog())?;
         clast_browser_engine::may_start()?;
-        let before = tab.revision.setup().setup.clone();
+        if let Some(done) = self.apply_place(tab, &change).await? {
+            return Ok(done);
+        }
         // The state changes first: the page can report an item before the
         // browser's reply, and a lost reply must not bring one back.
         let changed = tab.revision.setup().change(&change);
@@ -4535,23 +4537,7 @@ impl Shared {
             Ok(changed) => changed,
             Err(why) => return Ok(Err(why)),
         };
-        if let Err(e) = self.change_place(tab, &before.place()).await {
-            let failed = tab.revision.setup().setup.place();
-            tab.revision.setup().setup.take_back_place(&before);
-            // Not waited for: a page that crashed answers none, and the
-            // browser would still give some of it to the next page.
-            for (method, params) in self.place_commands(tab, &failed).await? {
-                self.cdp.send_and_forget(Some(&tab.session), method, params);
-            }
-            self.cdp.tell_place(&tab.session);
-            self.stop_scripts(tab, gone).await?;
-            return match test_setup::is_taken(&e) {
-                true => Ok(Err("a page that shares this one's process, such as the one that opened it, has a timezone or language of its own; remove that first".into())),
-                false => Err(e),
-            };
-        }
         if let (SetupChange::Add(item), Some(id)) = (&change, &listed.added)
-            && !in_place(item)
             && let Err(e) = self.register_setup(tab, id, item).await
         {
             let scripts = tab.revision.setup().remove(id);
@@ -4560,6 +4546,43 @@ impl Shared {
         }
         self.stop_scripts(tab, gone).await?;
         Ok(Ok(listed))
+    }
+
+    /// Makes the part of `change` that is about the page's place. Answers the
+    /// setup after it when there is nothing else to change. A page that does
+    /// not take it keeps the place it had.
+    async fn apply_place(
+        &self,
+        tab: &Tab,
+        change: &SetupChange,
+    ) -> Result<Option<std::result::Result<TestSetup, String>>> {
+        let before = tab.revision.setup().setup.clone();
+        let mut next = before.clone();
+        let done = match change {
+            SetupChange::Add(item) if in_place(item) => match next.add(item.clone()) {
+                Ok(id) => Some(Some(id)),
+                Err(why) => return Ok(Some(Err(why))),
+            },
+            SetupChange::Remove(id) => {
+                next.leave_place(id.as_deref());
+                let one = id.is_some() && next.items().len() < before.items().len();
+                one.then_some(None)
+            }
+            _ => None,
+        };
+        tab.revision.setup().setup.take_place(&next);
+        if let Err(e) = self.change_place(tab, &before.place()).await {
+            tab.revision.setup().setup.take_place(&before);
+            // Not waited for: a page that crashed answers none, and the
+            // browser would still give some of it to the next page.
+            for (method, params) in self.place_commands(tab, &next.place()).await? {
+                self.cdp.send_and_forget(Some(&tab.session), method, params);
+            }
+            self.cdp.tell_place(&tab.session);
+            return Err(e);
+        }
+        let listed = tab.revision.setup().setup.list();
+        Ok(done.map(|added| Ok(TestSetup { added, ..listed })))
     }
 
     /// The browser gets every one of these commands, also when one times out.
@@ -6099,7 +6122,7 @@ impl ChromiumContext {
         use tokio::sync::broadcast::error::TryRecvError;
         // A tab being opened waits for this before its first script.
         opens.leave_own(&self.own_pages());
-        self.let_go(opens).await;
+        self.let_go(opens);
         let reply = self
             .cdp
             .call(
@@ -6124,7 +6147,7 @@ impl ChromiumContext {
             again |= opens.hear(&e);
         }
         opens.leave_own(&self.own_pages());
-        self.let_go(opens).await;
+        self.let_go(opens);
         self.note_live(opens).await;
         again |= opens.match_links(&self.own_pages());
         let seen = &mut discovery.seen;
@@ -6190,7 +6213,7 @@ impl ChromiumContext {
             if !registered {
                 opens.refuse(&target, &reply);
                 opens.unwanted.extend(paused);
-                self.let_go(opens).await;
+                self.let_go(opens);
             }
             let closed = registered || self.close_page(&target).await.is_ok();
             if closed {
@@ -6207,7 +6230,7 @@ impl ChromiumContext {
             }
         }
         opens.forget_old();
-        self.let_go(opens).await;
+        self.let_go(opens);
         Ok(again)
     }
 
@@ -6245,21 +6268,15 @@ impl ChromiumContext {
     }
 
     /// Resumes the pages the browser holds before their first script that
-    /// no tab is made of, and detaches from them. A failure is a page that
-    /// is gone. None is waited for: it may answer only once its server does.
-    async fn let_go(&self, opens: &mut Opens) {
+    /// no tab is made of. None is waited for: it may answer only once its
+    /// server does. Their sessions stay until the pages go: the end of one
+    /// that set a location, here to none, would give the page the computer's.
+    fn let_go(&self, opens: &mut Opens) {
         for session in std::mem::take(&mut opens.unwanted) {
             let resume = "Runtime.runIfWaitingForDebugger";
             let (method, nowhere) = test_setup::location(&Place::default());
             (self.cdp).send_and_forget(Some(&session), method, nowhere);
             (self.cdp).send_and_forget(Some(&session), resume, json!({}));
-            let _ = (self.cdp)
-                .call(
-                    None,
-                    "Target.detachFromTarget",
-                    json!({ "sessionId": session }),
-                )
-                .await;
         }
     }
 
@@ -7897,6 +7914,15 @@ impl Context for ChromiumContext {
             Slot::Unloaded(_) => Ok(()),
         };
         self.slot(tab, gone).await?.map_err(engine)?;
+        if let SetupChange::Add(SetupItem::Timezone(_) | SetupItem::Language(_)) = &change
+            && let Some(opener) = self.opener(tab)
+        {
+            // It can share a process with that page, which would change too.
+            return Ok(Err(format!(
+                "a tab that a page opened gets no timezone or language of its own; add it to {}, or in a tab you open",
+                opener.0
+            )));
+        }
         if let SetupChange::Add(item) = &change
             && let Some(why) = test_setup::refused(&self.cdp, item).await?
         {
@@ -14238,6 +14264,69 @@ mod tests {
         added.unwrap().unwrap();
         context.closes_fail.store(true, Ordering::Relaxed);
         tab
+    }
+
+    /// #624: a refused popup that does not close yet hears of no location
+    /// either, also with the permission.
+    #[tokio::test]
+    async fn a_refused_popup_never_learns_where_the_computer_is() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let exe = tokio::task::spawn_blocking(|| ensure_chrome(&default_cache_dir()))
+            .await
+            .unwrap()
+            .unwrap();
+        let opts = LaunchOptions {
+            no_sandbox: std::env::var_os("CLAST_BROWSER_NO_SANDBOX").is_some_and(|v| v == "1"),
+            adopt_popups: true,
+            ..LaunchOptions::default()
+        };
+        let chromium = Chromium::launch(&exe, &opts).await.unwrap();
+        let context = chromium.create_context().await.unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            // Asks for a position in the popup that it opens without a click.
+            let page = "<script>if (opener) navigator.geolocation.getCurrentPosition(
+                () => { opener.said = 'a position' },
+                (e) => { opener.said = 'error ' + e.code }, { timeout: 3000 });
+                else open('/')</script>";
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let _ = stream.read(&mut [0; 4096]).await;
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{page}",
+                    page.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+            }
+        });
+        let asked = SetupPermission {
+            origin: origin.clone(),
+            state: PermissionState::Granted,
+        };
+        let granted = test_setup::permit(&context.cdp, &context.context, &asked);
+        granted.await.unwrap();
+        context.closes_fail.store(true, Ordering::Relaxed);
+        let tab = context.open_tab(Some(&origin)).await.unwrap();
+        let live = context.tab(&tab).await.unwrap();
+        let said = async {
+            loop {
+                let said = context
+                    .call(
+                        &live,
+                        "Runtime.evaluate",
+                        json!({ "expression": "window.said" }),
+                    )
+                    .await
+                    .unwrap();
+                if let Some(said) = said["result"]["value"].as_str() {
+                    break said.to_owned();
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        let said = tokio::time::timeout(Duration::from_secs(10), said).await;
+        assert_eq!(said.expect("the popup asks"), "error 2");
+        context.closes_fail.store(false, Ordering::Relaxed);
     }
 
     /// #735: a page can take longer to come back after a close that failed

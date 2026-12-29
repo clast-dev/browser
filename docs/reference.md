@@ -1428,11 +1428,12 @@ without the `test_setup` capability (every engine but Chromium) `unsupported`.
   permission gets `PERMISSION_DENIED`, whatever the tab's location is. Browsers
   let a page ask only over `https` or from a loopback host.
 - **Shared processes:** Chromium keeps the timezone and the language of `Intl` for
-  a whole process. So a popup of the same site that still has its opener reads the
-  opener's, and is refused one of its own with `bad_request`. Frames of one other
-  site in two tabs can share a process too, and then have those of the tab that set
-  them first. Service workers and shared workers are not covered. Use a second
-  workspace for a tab that must differ.
+  a whole process, which a page can share with its popups. So those of the same
+  site read their opener's, also when it changes later, and a tab that a page
+  opened is refused one of its own with `bad_request`. Frames of one other site in
+  two tabs can share a process too: what one tab sets or removes then shows in the
+  other's frame. Use a second workspace for a tab that must not notice. Service
+  workers and shared workers are not covered.
 - **Documents:** storage and scripts reach only the page itself. Nothing is written or run in its frames
   or in the tabs it opens. What those share by the browser's own rules they still
   share: a frame of the same origin the page's storage, a `window.open` tab a copy
@@ -1452,7 +1453,7 @@ without the `test_setup` capability (every engine but Chromium) `unsupported`.
   host that is not ASCII (write `xn--...`), a source that does not parse, a cookie
   no server at the origin could set (a foreign `domain` or a public suffix, a
   broken `__Host-` prefix, `same_site` `none` without `secure`, `secure` without
-  `https` or a loopback host), a timezone or language the browser does not know,
+  `https` or a loopback host), a timezone or language the browser does not know or a page's popup would get,
   coordinates out of range, over 256 KiB in one item and more than 32 waiting
   items.
 - **Errors in the page:** a script that throws while it starts shows

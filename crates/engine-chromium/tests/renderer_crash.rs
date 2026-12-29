@@ -517,6 +517,48 @@ async fn a_place_refused_by_a_crash_leaves_the_one_before() {
     }
 }
 
+/// #624: what a crash keeps from being cleared is still listed, scripts too:
+/// the next page still runs them.
+#[tokio::test]
+async fn a_clear_refused_by_a_crash_keeps_every_item() {
+    let chromium = launch().await;
+    let context = chromium.create_context().await.unwrap();
+    let url = format!("http://127.0.0.1:{}/", serve().await);
+    let tab = context.open_tab(Some(&url)).await.unwrap();
+    for item in [
+        serde_json::json!({ "script": { "source": "window.marker = 'ran'" } }),
+        serde_json::json!({ "timezone": "Asia/Tokyo" }),
+    ] {
+        let add = SetupChange::Add(serde_json::from_value(item).unwrap());
+        context.change_setup(&tab, add).await.unwrap().unwrap();
+    }
+    let list = async || {
+        let listed = context.change_setup(&tab, SetupChange::List).await;
+        listed.unwrap().unwrap().items
+    };
+    let before = list().await;
+    let pid = chromium.pid();
+    let crash = move || {
+        kill_renderers_of(pid);
+        Ok(())
+    };
+    let clear = context.change_setup(&tab, SetupChange::Remove(None));
+    let refused = clast_browser_engine::checking_start(crash, clear).await;
+    assert!(
+        matches!(refused, Err(EngineError::PageCrashed)),
+        "{refused:?}"
+    );
+    assert_eq!(list().await, before);
+    past_the_crash(async || context.navigate(&tab, &url).await).await;
+    let read = "window.marker + ' ' + Intl.DateTimeFormat().resolvedOptions().timeZone";
+    let within = Duration::from_secs(5);
+    let (_, said) = context.run_page_script(&tab, read, within).await.unwrap();
+    assert!(
+        matches!(&said, PageScriptValue::Returned(v) if v == "ran Asia/Tokyo"),
+        "{said:?}"
+    );
+}
+
 /// #617: rules outlive a crash, and a crashed tab holds up no change of them
 /// and no close.
 #[tokio::test]

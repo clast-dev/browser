@@ -250,14 +250,19 @@ async fn a_tab_with_a_place_leaves_an_open_tab_as_it_was() {
     assert_eq!(read(&context, &other, "window.first").await, own);
     assert_eq!(asked_in(&languages, "/"), own_header);
 
-    // A popup shares its opener's process, and says why it can have no other.
+    // A popup shares its opener's process: its own would be the opener's too.
     let popup = open_popup(&context, &tab).await;
-    let paris = json!({ "timezone": "Europe/Paris" });
-    let paris = SetupChange::Add(serde_json::from_value(paris).unwrap());
-    let why = change(&context, &popup, paris).await.unwrap_err();
-    assert!(why.contains("the one that opened it"), "{why}");
+    for item in [
+        json!({ "timezone": "Europe/Paris" }),
+        json!({ "language": "fr-FR" }),
+    ] {
+        let add = SetupChange::Add(serde_json::from_value(item).unwrap());
+        let why = change(&context, &popup, add).await.unwrap_err();
+        assert!(why.contains(&tab.0), "{why}");
+    }
     let listed = change(&context, &popup, SetupChange::List).await.unwrap();
     assert!(listed.items.is_empty(), "{listed:?}");
+    assert_eq!(read(&context, &tab, SAYS).await, TOKYO);
 }
 
 #[tokio::test]
@@ -383,10 +388,12 @@ async fn what_the_browser_does_not_know_changes_nothing() {
         for bad in [
             json!({ "timezone": "Mars/Olympus" }),
             json!({ "timezone": "asia/tokyo" }),
+            json!({ "language": "xx" }),
+            json!({ "language": "zz-ZZ" }),
         ] {
             let bad = SetupChange::Add(serde_json::from_value(bad).unwrap());
             let why = change(&context, &tab, bad).await.unwrap_err();
-            assert!(why.contains("timezone is not one"), "{why}");
+            assert!(why.contains("is not one the browser knows"), "{why}");
         }
         assert_eq!(change(&context, &tab, SetupChange::List).await, kept);
     };

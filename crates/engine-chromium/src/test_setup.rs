@@ -8,8 +8,8 @@ use std::sync::Arc;
 
 use clast_browser_engine::test_setup::{Place, Setup, SetupChange, Waiting, in_place};
 use clast_browser_engine::{
-    CookieSameSite, EngineError, PermissionState, Result as Answer, SetupCookie, SetupItem,
-    SetupPermission, SetupScript, SetupStorage, TestSetup,
+    CookieSameSite, PermissionState, Result as Answer, SetupCookie, SetupItem, SetupPermission,
+    SetupScript, SetupStorage, TestSetup,
 };
 use serde_json::{Value, json};
 
@@ -372,33 +372,35 @@ pub(crate) async fn permit(cdp: &Cdp, context: &str, asked: &SetupPermission) ->
     set.map(drop).map_err(engine)
 }
 
-/// What Chromium says when another page of the process has one already.
-pub(crate) fn is_taken(e: &EngineError) -> bool {
-    matches!(e, EngineError::Engine(m) if m.contains("override is already in effect"))
-}
-
 /// Why the browser refuses `item`, asked in a page of its own.
 pub(crate) async fn refused(cdp: &Arc<Cdp>, item: &SetupItem) -> Answer<Option<String>> {
-    let mut place = Place::default();
-    let ((method, params), why) = match item {
+    let (method, params) = match item {
         SetupItem::Script(script) => return refused_script(cdp, script).await,
-        SetupItem::Timezone(name) => {
-            place.timezone = Some(name.clone());
-            let why = "timezone is not one the browser knows; write it as in Europe/Berlin";
-            (timezone(&place), why)
-        }
+        SetupItem::Timezone(name) => timezone(&Place {
+            timezone: Some(name.clone()),
+            ..Place::default()
+        }),
+        // Chromium takes any tag, and then has `Intl` speak its own language.
         SetupItem::Language(tag) => {
-            place.language = Some(tag.clone());
-            (locale(&place), "language is not one the browser knows")
+            let known = format!(
+                "Intl.DateTimeFormat.supportedLocalesOf({}).length > 0",
+                json!(tag)
+            );
+            let params = json!({ "expression": known, "returnByValue": true });
+            ("Runtime.evaluate", params)
         }
         _ => return Ok(None),
     };
     let scratch = Scratch::new(cdp).await?;
     let session = scratch.page().await?;
-    match cdp.call(Some(&session), method, params).await {
-        Err(e) if e.message.contains("Invalid") => Ok(Some(why.into())),
-        answer => answer.map(|_| None).map_err(engine),
-    }
+    let why = match cdp.call(Some(&session), method, params).await {
+        Err(e) if e.message.contains("Invalid timezone") => {
+            "timezone is not one the browser knows; write it as in Europe/Berlin"
+        }
+        Ok(known) if known["result"]["value"] == false => "language is not one the browser knows",
+        answer => return answer.map(|_| None).map_err(engine),
+    };
+    Ok(Some(why.into()))
 }
 
 /// Why `script` cannot be a setup script.

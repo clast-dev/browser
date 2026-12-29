@@ -56,11 +56,19 @@ impl Setup {
         place
     }
 
-    /// Puts back the [`Place`] that `before` had.
-    pub fn take_back_place(&mut self, before: &Self) {
-        self.items.retain(|i| !in_place(&i.item));
-        let place = before.items.iter().filter(|i| in_place(&i.item));
-        self.items.extend(place.cloned());
+    /// Takes the [`Place`] of `other` for its own. The rest stays.
+    pub fn take_place(&mut self, other: &Self) {
+        if self.place() != other.place() {
+            self.items.retain(|i| !in_place(&i.item));
+            let place = other.items.iter().filter(|i| in_place(&i.item));
+            self.items.extend(place.cloned());
+        }
+        self.added = self.added.max(other.added);
+    }
+
+    /// Removes what `id` names of the [`Place`], or with `None` all of it.
+    pub fn leave_place(&mut self, id: Option<&str>) {
+        (self.items).retain(|i| !in_place(&i.item) || id.is_some_and(|id| id != i.id));
     }
 
     pub fn items(&self) -> &[Waiting] {
@@ -202,8 +210,14 @@ mod tests {
         assert_eq!(setup.items().len(), MAX_SETUP_ITEMS);
         assert_eq!(setup.place().timezone.as_deref(), Some("Europe/Berlin"));
         setup.remove("s1");
-        setup.take_back_place(&before);
+        setup.take_place(&before);
         assert_eq!(setup.place(), before.place());
         assert_eq!(setup.items().len(), MAX_SETUP_ITEMS - 1);
+        setup.leave_place(Some("s2"));
+        assert_eq!(setup.items().len(), MAX_SETUP_ITEMS - 1, "a script");
+        setup.leave_place(None);
+        assert_eq!(setup.place(), Place::default());
+        let next = format!("s{}", MAX_SETUP_ITEMS + 2);
+        assert_eq!(setup.add(zone("UTC")), Ok(next));
     }
 }
