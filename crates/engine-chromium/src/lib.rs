@@ -25,6 +25,7 @@ mod release;
 mod request_rules;
 mod scratch;
 mod scripts;
+mod service_workers;
 mod sign_in_state;
 mod site_data;
 mod snapshot;
@@ -579,19 +580,11 @@ impl Chromium {
             // New pages wait before their first script for whoever adopts
             // them ([`ChromiumContext::adopt_popups`]), so a popup that
             // opens a dialog at once still gets its domains enabled.
+            let (method, params) = cdp::attach_browser(true, false);
             chromium
                 .browser
                 .cdp
-                .call(
-                    None,
-                    "Target.setAutoAttach",
-                    json!({
-                        "autoAttach": true,
-                        "waitForDebuggerOnStart": true,
-                        "flatten": true,
-                        "filter": [{ "type": "page" }],
-                    }),
-                )
+                .call(None, method, params)
                 .await
                 .map_err(engine)?;
         }
@@ -3220,6 +3213,7 @@ impl Shared {
         let revision =
             self.cdp
                 .track_revision(&session, target, initial_revision, Arc::clone(&log));
+        revision.in_context(&self.context);
         if let Some(files) = self.files.get() {
             // A page the browser did not hold may already have shown itself.
             let shown = paused.is_none()
