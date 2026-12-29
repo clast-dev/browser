@@ -201,8 +201,9 @@ impl Automation<'_> {
     }
 
     /// Puts the tab offline, on a slow connection or back online, in place of
-    /// what it was on; this connection and other tabs keep theirs. Only in a
-    /// private test workspace
+    /// what it was on. This connection and other tabs keep theirs, except that
+    /// tabs of one site share its service worker. Only in a private test
+    /// workspace
     /// ([`WorkspaceOptions::private_test`](crate::WorkspaceOptions::private_test));
     /// Chromium only.
     pub async fn emulate_network(self, tab: &Tab, network: NetworkConditions) -> Result<()> {

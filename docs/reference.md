@@ -1335,8 +1335,8 @@ clast-browser emulate-network t1 online
 
 MCP has `emulate_network{tab, state, latency_ms, download_kbps, upload_kbps}` and
 the SDK `automation().emulate_network`. Each call replaces what the tab was on.
-Your connection to the service is not affected, so the call that brings the tab
-back always works.
+Your connection to the service is not affected, so you can always bring the tab
+back.
 
 - **`offline`:** requests and navigations fail with `ERR_INTERNET_DISCONNECTED`
   and new WebSockets fail. `navigator.onLine` is false, and the page gets its
@@ -1349,7 +1349,8 @@ back always works.
 - **Refused:** a limit out of range, or one with `online` or `offline`, is
   `bad_request` and changes nothing. An ordinary workspace answers `forbidden`, an
   engine without the `emulate_network` capability `unsupported`. A page that has
-  crashed or shows a dialog takes no change.
+  crashed or shows a dialog takes no change: load a page or answer the dialog
+  first.
 - **Reach:** the page, its frames, their dedicated workers and the page's service
   workers, from the first request of each. Not shared workers, nor WebSockets that
   were open before. A frame of another site can still read `navigator.onLine` as

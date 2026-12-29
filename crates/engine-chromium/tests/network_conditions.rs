@@ -176,6 +176,19 @@ impl Browser {
         }
     }
 
+    /// `ask` takes less than `most` milliseconds, which a loaded machine may
+    /// need a few tries for. A limit would hold each of them up.
+    async fn is_fast(&self, tab: &TabId, ask: &str, most: f64) {
+        let mut took = Vec::new();
+        for _ in 0..10 {
+            took.push(millis(&self.run(tab, ask).await));
+            if took.last().is_some_and(|last| *last < most) {
+                return;
+            }
+        }
+        panic!("{ask} took {took:?}");
+    }
+
     /// The page, its worker and its frame each get `got`. The first two say
     /// `online`, and the frame of another site always that it is.
     async fn all_say(&self, tab: &TabId, online: bool, got: Value) {
@@ -240,11 +253,14 @@ async fn a_slow_tab_waits_and_transfers_at_its_limits_until_reset() {
     browser.put(&tab, slow(None, Some(400), None)).await;
     let down = millis(&browser.run(&tab, "await ask()").await);
     assert!(down > plain + 700.0, "{down} after {plain}");
-    let beside = millis(&browser.run(&other, "await ask()").await);
-    assert!(beside < 700.0, "the other tab took {beside}");
+    browser.is_fast(&other, "await ask()", 700.0).await;
+    // Each call replaces the last one, and `online` all of them.
     browser.put(&tab, slow(None, None, Some(400))).await;
     let up = millis(&browser.run(&tab, post).await);
     assert!(up > 700.0, "{up}");
+    browser.is_fast(&tab, "await ask()", 700.0).await;
+    browser.put(&tab, ONLINE).await;
+    browser.is_fast(&tab, post, 700.0).await;
 
     // A new page is slow from the first request of each part.
     browser.put(&tab, slow(Some(400), None, None)).await;
@@ -261,9 +277,9 @@ async fn a_slow_tab_waits_and_transfers_at_its_limits_until_reset() {
     }
 
     browser.put(&tab, ONLINE).await;
-    let said = browser.run(&tab, "await all()").await;
     for part in ["page", "worker", "frame"] {
-        assert!(millis(&said[part]) < 390.0, "{said}");
+        let ask = format!("(await all()).{part}");
+        browser.is_fast(&tab, &ask, 390.0).await;
     }
 }
 

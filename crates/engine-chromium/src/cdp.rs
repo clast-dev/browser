@@ -247,6 +247,9 @@ struct Tracked {
     /// `network` conditions than the computer's: they send requests for it.
     service_workers: HashSet<String>,
     network: Arc<Mutex<NetworkConditions>>,
+    /// The page crashed while `network` changed: each renderer that comes back
+    /// is told, as with `bypass_late`.
+    network_late: bool,
     rules: Arc<Mutex<Rules>>,
     /// The browser holds the page's requests for its rules, or is about to:
     /// a frame attached now does too.
@@ -655,9 +658,8 @@ impl Cdp {
         }
     }
 
-    /// Puts the page of `session` on `conditions`: its frames and workers, and
-    /// each that comes later. The page's own session takes them from the
-    /// caller, whose call is answered once the browser has all of these.
+    /// Puts the page of `session` on `conditions`, with its frames and workers
+    /// and each that comes later. Nothing comes between the commands.
     pub fn change_network(&self, session: &str, conditions: NetworkConditions) {
         let mut tracked = lock(&self.revisions);
         let Some(page) = tracked.get_mut(session) else {
@@ -670,7 +672,12 @@ impl Cdp {
                 self.commands.send_and_forget(Some(session), method, params);
             }
         };
-        send(session, vec![page.follow()]);
+        let own = vec![
+            page.follow(),
+            network_conditions::requests(conditions),
+            network_conditions::navigator(conditions),
+        ];
+        send(session, own);
         for frame in page.frames.values() {
             let mut commands = vec![
                 request_rules::report(),
@@ -815,6 +822,7 @@ impl Cdp {
             workers: HashMap::new(),
             service_workers: HashSet::new(),
             network: network.clone(),
+            network_late: false,
             rules: rules.clone(),
             holding: false,
             adding: false,
@@ -932,6 +940,24 @@ impl Revision {
     /// The conditions the page is on ([`Cdp::change_network`]).
     pub fn network(&self) -> NetworkConditions {
         *lock(&self.network)
+    }
+
+    /// The page crashed before it took [`Self::network`]: the reader sends
+    /// that once a page is there again.
+    pub fn network_later(&self) {
+        if let Some(tracked) = lock(&self.revisions).get_mut(&self.session) {
+            tracked.network_late = true;
+        }
+    }
+
+    /// The sessions of the page's frames, workers and service workers.
+    pub fn part_sessions(&self) -> Vec<String> {
+        let revisions = lock(&self.revisions);
+        let parts = revisions.get(&self.session).into_iter().flat_map(|page| {
+            let workers = page.workers.keys().chain(&page.service_workers);
+            page.frames.values().chain(workers).cloned()
+        });
+        parts.collect()
     }
 
     /// [`Tracked::follow`] for the page as it is now.
@@ -2300,11 +2326,22 @@ fn frame_event(
             }
             true
         }
-        "Inspector.targetReloadedAfterCrash" if own && page.bypass_late => {
+        "Inspector.targetReloadedAfterCrash" if own && (page.bypass_late || page.network_late) => {
             // Every time: this renderer may die too before it hears it.
             if let Some(commands) = commands.upgrade() {
-                let (method, params) = request_rules::bypass(!lock(&page.rules).is_empty());
-                commands.send_and_forget(Some(session), method, params);
+                let conditions = page.conditions();
+                let bypass = page
+                    .bypass_late
+                    .then(|| request_rules::bypass(!lock(&page.rules).is_empty()));
+                let network = page.network_late.then(|| {
+                    [
+                        network_conditions::requests(conditions),
+                        network_conditions::navigator(conditions),
+                    ]
+                });
+                for (method, params) in bypass.into_iter().chain(network.into_iter().flatten()) {
+                    commands.send_and_forget(Some(session), method, params);
+                }
             }
             false
         }
@@ -2437,6 +2474,7 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use clast_browser_engine::NetworkState;
     use clast_browser_engine::request_rules::RuleChange;
 
     /// A `Cdp` with no browser behind it, and the event sender its reader
@@ -2662,6 +2700,98 @@ pub(crate) mod tests {
         cdp.settle_hold("S1");
         let first = String::from_utf8(sent.try_recv().unwrap()).unwrap();
         assert!(first.contains("Fetch.disable"), "{first}");
+    }
+
+    /// #623: the page and all its parts are told at once, so nothing that
+    /// happens before an answer, such as a dialog, leaves half a change. The
+    /// end of the last rule leaves the domain on that the conditions need.
+    #[test]
+    fn a_change_of_network_is_sent_whole_and_outlasts_the_rules() {
+        let (cdp, mut sent, _events) = detached_cdp(Duration::from_secs(1));
+        let tab = cdp.track_revision("S1", "F1", 1, Arc::default());
+        let commands = Arc::downgrade(&cdp.commands);
+        let attach = |session: &str, kind: &str| {
+            let info = json!({ "targetId": format!("T-{session}"), "type": kind });
+            let attached = json!({ "sessionId": session, "targetInfo": info });
+            let method = "Target.attachedToTarget";
+            let (revisions, pending) = (&cdp.revisions, &cdp.pending);
+            assert!(frame_event(
+                revisions, pending, &commands, "S1", method, &attached
+            ));
+        };
+        // The sessions that got `method` since the last look, with its params.
+        let mut look = || {
+            let mut got: Vec<(String, String, Value)> = Vec::new();
+            while let Ok(bytes) = sent.try_recv() {
+                let command: Value = serde_json::from_slice(&bytes[..bytes.len() - 1]).unwrap();
+                let text = |key: &str| command[key].as_str().unwrap_or_default().to_owned();
+                got.push((text("sessionId"), text("method"), command["params"].clone()));
+            }
+            move |method: &str| -> Vec<(String, Value)> {
+                let of = got.iter().filter(|(_, m, _)| m == method);
+                let mut of: Vec<_> = of.map(|(s, _, p)| (s.clone(), p.clone())).collect();
+                of.sort_by(|a, b| a.0.cmp(&b.0));
+                of
+            }
+        };
+        let names = |got: Vec<(String, Value)>| got.into_iter().map(|(s, _)| s).collect::<Vec<_>>();
+        let (requests, navigator) = (
+            "Network.emulateNetworkConditionsByRule",
+            "Network.overrideNetworkState",
+        );
+        let on = |state| NetworkConditions {
+            state,
+            ..Default::default()
+        };
+        attach("S2", "iframe");
+        attach("S3", "worker");
+        drop(look());
+
+        cdp.change_network("S1", on(NetworkState::Offline));
+        let got = look();
+        assert_eq!(names(got(requests)), ["S1", "S2", "S3"]);
+        assert!(
+            got(requests)
+                .iter()
+                .all(|(_, p)| { p["matchedNetworkConditions"][0]["offline"] == true })
+        );
+        assert_eq!(names(got(navigator)), ["S1"]);
+        assert_eq!(names(got("Network.enable")), ["S2", "S3"]);
+        // One that comes later is told before it runs.
+        for (session, kind) in [("S4", "service_worker"), ("S5", "iframe"), ("S6", "worker")] {
+            attach(session, kind);
+            let got = look();
+            assert_eq!(names(got(requests)), [session]);
+            assert_eq!(names(got("Runtime.runIfWaitingForDebugger")), [session]);
+        }
+
+        tab.start_hold();
+        cdp.settle_hold("S1");
+        let got = look();
+        assert_eq!(names(got("Fetch.disable")), ["S1", "S2", "S5"]);
+        assert!(got("Network.disable").is_empty());
+        let follows = got("Target.setAutoAttach");
+        assert!(
+            follows
+                .iter()
+                .all(|(_, p)| p["waitForDebuggerOnStart"] == true)
+        );
+
+        cdp.change_network("S1", on(NetworkState::Online));
+        let got = look();
+        assert_eq!(names(got(requests)), ["S1", "S2", "S3", "S4", "S5", "S6"]);
+        assert!(
+            got(requests)
+                .iter()
+                .all(|(_, p)| p["matchedNetworkConditions"] == json!([]))
+        );
+        assert_eq!(names(got("Network.disable")), ["S2", "S5"]);
+        let follows = got("Target.setAutoAttach");
+        assert!(
+            follows
+                .iter()
+                .all(|(_, p)| p["waitForDebuggerOnStart"] == false)
+        );
     }
 
     /// #617: a document gets its way to the network before it shows. The first

@@ -418,8 +418,8 @@ async fn an_offline_tab_stays_so_after_a_crash() {
     };
     let (offline, online) = (on(NetworkState::Offline), on(NetworkState::Online));
     context.emulate_network(&tab, offline).await.unwrap();
+    // At once: Chromium has yet to report the crash.
     kill_renderers(&chromium);
-    crash_reported().await;
     let refused = context.emulate_network(&tab, online).await;
     assert!(
         matches!(refused, Err(EngineError::PageCrashed)),
