@@ -1303,7 +1303,9 @@ With touch on, the page reports 5 touch points, has touch events and matches
 | `pointer` wheel | A mouse wheel, as without touch. |
 
 Before a tap in a frame, the page still gets one mouse move, which finds the
-frame. A person who takes the tab over keeps their mouse.
+frame. On Linux, Chromium itself can send a tab's first page of a site one
+mouse move to (0, 0) while it loads. A person who takes the tab over keeps
+their mouse.
 
 The mobile user agent is Chrome's own on Android (`Android 10; K`, `Mobile`),
 with this Chromium's major version. Requests and `navigator.userAgent` carry it,

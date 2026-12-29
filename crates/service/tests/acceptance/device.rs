@@ -139,7 +139,11 @@ async fn a_phone_preset_taps_swipes_and_asks_as_a_phone_in_one_tab() {
     let [own_agent, _] = asked(&requests, "/other");
     assert!(!own_agent.contains("Mobile"), "{own_agent}");
 
-    let tab = ws.open_tab(None).await.unwrap();
+    // On Linux, Chromium itself moves a mouse to (0, 0) in a tab's first page
+    // of a site. The page that must hear of no mouse is the second one.
+    let first = format!("{base}/first");
+    let tab = ws.open_tab(Some(&first)).await.unwrap();
+    shows(&mut ws, &tab, &["0 touch points"]).await;
     let none = DeviceEmulation::default();
     ws.emulate_device(&tab, Some("phone"), none).await.unwrap();
     ws.navigate(&tab, &format!("{base}/phone")).await.unwrap();
@@ -270,7 +274,9 @@ async fn a_phone_preset_taps_swipes_and_asks_as_a_phone_in_one_tab() {
     let page = shows(&mut ws, &other, &own).await;
     let only = ref_of(&page, "button \"Touch only\" [ref=");
     ws.click(&other, &only).await.unwrap();
-    shows(&mut ws, &other, &["taps 0", "pointerdown/mouse"]).await;
+    // The hover before a mouse's click shows that the page tells of one.
+    let clicked = "events: pointermove/mouse pointerdown/mouse pointerup/mouse click/mouse.";
+    shows(&mut ws, &other, &["taps 0", clicked]).await;
 
     // Reset: the next request, page and click are the browser's own again.
     let reset = device(Some(Touch::Default), Some(UserAgent::Default));
