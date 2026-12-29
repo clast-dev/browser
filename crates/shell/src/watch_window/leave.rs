@@ -169,6 +169,9 @@ impl WatchWindow {
     /// Goes to the target a hand back was for. A hand back that failed or a
     /// tab that closed meanwhile leaves the window where it is.
     pub(super) fn finish_hand_back(&mut self, cx: &mut Context<Self>) {
+        if self.pending.is_some() {
+            return;
+        }
         let Some(target) = self.after_hand_back.take() else {
             return;
         };
@@ -191,6 +194,13 @@ impl WatchWindow {
     pub(super) fn stay_for_closed(&mut self, cx: &mut Context<Self>) {
         self.stay_notice = Some(CLOSED_MEANWHILE);
         cx.notify();
+    }
+
+    /// Whether `target` is the one on offer now, which the person can go to
+    /// once they hand back.
+    pub(super) fn offers(&self, target: &Target) -> bool {
+        let offer = self.hand_back_offer.as_ref();
+        self.control.driving && offer.is_some_and(|offer| offer.key() == target.key())
     }
 
     /// Takes the offer back if `gone` says that of its target.

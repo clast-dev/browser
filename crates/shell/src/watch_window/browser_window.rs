@@ -206,13 +206,15 @@ impl BrowserWindow {
             cx.subscribe_in(&sidebar, window, Self::sidebar_event),
             cx.observe(&sidebar, |_, _, cx| cx.notify()),
             cx.subscribe_in(&address, window, |view, _, event, window, cx| match event {
+                // Not once the keys are elsewhere, which ends a composition.
+                AddressEvent::Changed if !view.address.read(cx).has_focus(window, cx) => {}
                 AddressEvent::Changed => view.suggest(window, cx),
                 AddressEvent::Submit => view.submit(window, cx),
                 AddressEvent::Dismissed => cx.notify(),
             }),
             cx.observe(&address, |_, _, cx| cx.notify()),
             cx.on_focus(&field, window, |view, _, cx| {
-                if let Some(page) = view.agent().cloned() {
+                if let Some(page) = view.typed_page().cloned() {
                     page.update(cx, |page, cx| page.lend_keys(cx));
                 }
             }),
@@ -485,9 +487,15 @@ impl BrowserWindow {
             cx.subscribe_in(
                 &page,
                 window,
-                |view, page, back: &HandedBack, window, cx| match view.has_closed(&back.0, cx) {
-                    true => page.update(cx, |page, cx| page.stay_for_closed(cx)),
-                    false => view.go_to(back.0.clone(), window, cx),
+                |view, page, HandedBack(target), window, cx| {
+                    if view.has_closed(target, cx) {
+                        page.update(cx, |page, cx| page.stay_for_closed(cx));
+                    } else if view.is_closing(target, cx) {
+                        // The answer to that comes with news of the tabs.
+                        page.update(cx, |page, _| page.after_hand_back = Some(target.clone()));
+                    } else {
+                        view.go_to(target.clone(), window, cx);
+                    }
                 },
             ),
         ];
@@ -496,15 +504,18 @@ impl BrowserWindow {
         self.agent_changed(window, cx);
     }
 
-    /// Whether `target` is one of the person's tabs that is gone, or about to
-    /// go.
+    /// Whether `target` is one of the person's tabs that is gone.
     fn has_closed(&self, target: &Target, cx: &gpui::App) -> bool {
         let Target::OwnTab(tab) = target else {
             return false;
         };
-        let own = self.own.read(cx);
-        let mut tabs = own.frame().tabs().iter();
-        own.is_closing(tab) || !tabs.any(|row| row.tab == *tab)
+        let mut tabs = self.own.read(cx).frame().tabs().iter();
+        !tabs.any(|row| row.tab == *tab)
+    }
+
+    /// Whether it is one that was asked to close. The service can refuse that.
+    fn is_closing(&self, target: &Target, cx: &gpui::App) -> bool {
+        matches!(target, Target::OwnTab(tab) if self.own.read(cx).is_closing(tab))
     }
 
     /// Follows the agent's tab: the field has its address, and what the person
@@ -552,7 +563,6 @@ impl BrowserWindow {
             // A tab asked for before the window showed something else may have
             // come meanwhile.
             let expecting = own.is_awaited(new_tab.is_some(), cx);
-            own.start(cx);
             own.discover(cx);
             expecting
         });
@@ -587,6 +597,8 @@ impl BrowserWindow {
             if let Some(page) = self.agent().cloned() {
                 page.update(cx, |page, cx| {
                     page.drop_offer(|_, target, cx| self.has_closed(target, cx), cx);
+                    // It can have waited for one of the tabs to close.
+                    page.finish_hand_back(cx);
                 });
             }
             self.sync_home(cx);
@@ -777,7 +789,7 @@ impl BrowserWindow {
     }
 
     /// Sends the shown tab somewhere, and gives its page the keys.
-    pub(super) fn go(&mut self, input: DriveInput, window: &mut Window, cx: &mut Context<Self>) {
+    fn go(&mut self, input: DriveInput, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(page) = self.agent().cloned() {
             page.update(cx, |page, cx| page.go(input, cx));
             // Until it is there, the field has the address of the page on show.
@@ -1260,7 +1272,12 @@ impl BrowserWindow {
     }
 
     /// Goes that way, if the shown tab can.
-    fn travel(&mut self, input: DriveInput, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn travel(
+        &mut self,
+        input: DriveInput,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.can_go(&input, cx) {
             self.go(input, window, cx);
         }
@@ -1616,7 +1633,7 @@ mod tests {
     use super::super::own::tests::Asked;
     use super::super::session_tabs::SessionTab;
     use super::super::tests::{asked, empty_page, frame};
-    use super::super::{Connection, Control, Feed, Notice, shown};
+    use super::super::{Connection, Control, Feed, shown};
     use super::*;
     use crate::Frame;
     use crate::search_engines::{self, Fields};
@@ -2735,6 +2752,26 @@ mod tests {
         assert_ne!(says(&mut window), after);
     }
 
+    #[gpui::test]
+    fn an_address_the_service_stopped_for_waits_without_a_workspace(cx: &mut TestAppContext) {
+        let mut window = open(cx, &[]);
+        window.enter("two.test");
+        window.cx.simulate_keystrokes("enter");
+        window.cx.simulate_keystrokes("ctrl-,");
+        let own = window.view.read_with(window.cx, |view, _| view.own.clone());
+        own.update(window.cx, |own, cx| own.stop(cx));
+        window.cx.run_until_parked();
+        window.cx.simulate_keystrokes("escape");
+        window.view = frame(window.cx);
+        window.cx.run_until_parked();
+        let started = |cx: &mut VisualTestContext| own.read_with(cx, |own, _| own.is_started());
+        assert!(!started(window.cx));
+        assert_eq!(window.address(), "https://two.test/");
+        assert!(window.cx.debug_bounds("notice").is_some(), "it says why");
+        window.cx.simulate_keystrokes("enter");
+        assert!(started(window.cx), "and is the person's to send again");
+    }
+
     /// A press on `selector` that ends after `meanwhile`.
     fn press<R>(
         window: &mut Opened,
@@ -2791,6 +2828,123 @@ mod tests {
         assert!(line.sent.try_recv().is_err(), "nobody handed it back");
         window.click("hand-back-and-watch");
         assert!(matches!(line.sent.try_recv(), Ok(Command::HandBack)));
+    }
+
+    /// A click on `selector` whose release comes after `change` and before the
+    /// next drawing.
+    fn click_undrawn(
+        window: &mut Opened,
+        selector: &'static str,
+        change: impl FnOnce(&mut BrowserWindow, &mut Window, &mut Context<BrowserWindow>),
+    ) {
+        let at = window.cx.debug_bounds(selector).expect(selector).center();
+        let left = MouseButton::Left;
+        window.cx.simulate_mouse_down(at, left, Modifiers::none());
+        let view = window.view.clone();
+        window.cx.update(|window, cx| {
+            view.update(cx, |view, cx| change(view, window, cx));
+            let release = gpui::MouseUpEvent {
+                button: left,
+                position: at,
+                click_count: 1,
+                ..Default::default()
+            };
+            window.dispatch_event(gpui::PlatformInput::MouseUp(release), cx);
+        });
+        window.cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn a_release_before_the_next_drawing_does_only_what_was_drawn(cx: &mut TestAppContext) {
+        let mut window = open(cx, &[ONE, TWO]);
+        let mut sent = window.page_commands();
+        click_undrawn(&mut window, "toolbar-Reload", |_, _, _| {});
+        assert_eq!(sent_to(&mut sent), [DriveInput::Reload]);
+        let (send, mut sent) = mpsc::unbounded_channel();
+        click_undrawn(&mut window, "toolbar-Reload", |view, window, cx| {
+            view.own.update(cx, |own, cx| {
+                own.change(|frame| assert!(frame.tabs.select(&Tab("t1".into()))), cx);
+            });
+            view.sync(window, cx);
+            let page = view.page.clone().expect("the page of the other tab");
+            page.update(cx, |page, _| page.send = send);
+        });
+        assert_eq!(sent_to(&mut sent), [], "another tab is on show");
+        click_undrawn(&mut window, "toolbar-Reload", |view, window, cx| {
+            view.go_to(Target::NewTab(None), window, cx);
+        });
+        assert!(!window.has_page(), "a new one is on its way");
+
+        let page = window.watch("t1");
+        let changes: [fn(&mut WatchWindow); 2] = [
+            |page| page.control.driving = false,
+            |page| page.tab = Tab("t2".into()),
+        ];
+        for change in changes {
+            let mut line = window.drive(&page, "http://agent.test/");
+            click_undrawn(&mut window, "control", |_, _, cx| {
+                page.update(cx, |page, _| change(page));
+            });
+            assert!(line.sent.try_recv().is_err());
+        }
+
+        let mut line = window.drive(&page, "http://agent.test/");
+        window.click("tab-t0");
+        click_undrawn(&mut window, "hand-back-and-watch", |_, _, cx| {
+            page.update(cx, |page, _| page.hand_back_offer = Some(Target::Home));
+        });
+        assert!(line.sent.try_recv().is_err(), "nobody chose that one");
+        click_undrawn(&mut window, "hand-back-and-watch", |_, _, _| {});
+        assert!(matches!(line.sent.try_recv(), Ok(Command::HandBack)));
+    }
+
+    #[gpui::test]
+    fn a_tab_that_stays_open_after_all_is_still_there_to_go_to(cx: &mut TestAppContext) {
+        let mut window = open(cx, &[ONE, TWO]);
+        let page = window.watch("t1");
+        let t1 = Tab("t1".into());
+        let close = |window: &mut Opened| {
+            (window.view).update_in(window.cx, |view, window, cx| {
+                view.close_tab(&t1, window, cx)
+            });
+            window.cx.run_until_parked();
+        };
+        let refused = |window: &mut Opened| {
+            window.answer(TabCommand::Close(t1.clone()), Some("Someone else has it."));
+        };
+        let hand_back = |window: &mut Opened, line: &mut Line| {
+            window.click("hand-back-and-watch");
+            assert!(matches!(line.sent.try_recv(), Ok(Command::HandBack)));
+            line.control.send_modify(|control| {
+                control.transition += 1;
+                control.driving = false;
+            });
+            window.cx.run_until_parked();
+        };
+        let says = |window: &mut Opened| page.read_with(window.cx, |page, _| page.stay_notice);
+
+        let mut line = window.drive(&page, "http://agent.test/");
+        window.click("tab-t1");
+        close(&mut window);
+        refused(&mut window);
+        // The next one ends while the tab is on its way out.
+        close(&mut window);
+        hand_back(&mut window, &mut line);
+        assert_eq!(window.watched().as_ref(), Some(&page), "nobody knows yet");
+        assert_eq!(says(&mut window), None);
+        window.change(|frame| frame.apply(&Event::TabClosed { tab: "t1".into() }));
+        assert_eq!(window.watched().as_ref(), Some(&page));
+        assert_eq!(says(&mut window), Some(CLOSED_MEANWHILE));
+
+        window.change(|frame| arrive(frame, "t1", TWO));
+        let mut line = window.drive(&page, "http://agent.test/");
+        window.click("tab-t1");
+        close(&mut window);
+        hand_back(&mut window, &mut line);
+        window.asked.commands();
+        refused(&mut window);
+        assert_eq!(window.watched(), None);
+        assert_eq!(window.asked.commands(), [TabCommand::Select(t1.clone())]);
     }
 
     #[gpui::test]
@@ -2936,22 +3090,87 @@ mod tests {
         // The person's page is gone when the address of the new tab has the
         // keys.
         window.go_to(Target::OwnTabs);
-        let own = (window.view).read_with(window.cx, |view, _| view.page.clone());
-        let own = own.expect("their page");
-        let image = empty_page(window.cx);
-        own.update(window.cx, |own, cx| {
-            own.pending = None;
-            own.control.driving = true;
-            own.frame = Some(blank_frame(image, ONE));
-            cx.notify();
-        });
-        window.cx.run_until_parked();
+        let own = own_page(&mut window);
         mark_in_page(&mut window, &own);
         window.cx.simulate_keystrokes("ctrl-t");
         commit(&mut window, "日本");
         assert_eq!(window.address(), "");
         commit(&mut window, "語");
         assert_eq!(window.address(), "語");
+    }
+
+    /// The person drives their own tab on show.
+    fn own_page(window: &mut Opened) -> Entity<WatchWindow> {
+        let page = window
+            .view
+            .read_with(window.cx, |view, _| view.page.clone());
+        let page = page.expect("their page");
+        let image = empty_page(window.cx);
+        page.update(window.cx, |page, cx| {
+            page.pending = None;
+            page.control.driving = true;
+            page.frame = Some(blank_frame(image, ONE));
+            cx.notify();
+        });
+        window.cx.run_until_parked();
+        page
+    }
+
+    #[gpui::test]
+    fn an_own_page_works_on_after_a_composition_the_address_ended(cx: &mut TestAppContext) {
+        let mut window = open(cx, &[ONE]);
+        window.activate();
+        let page = own_page(&mut window);
+        let mut sent = window.page_commands();
+        mark_in_page(&mut window, &page);
+        window.cx.simulate_keystrokes("ctrl-l");
+        assert_eq!(typed(&mut sent), ["に"], "the page keeps it");
+        commit(&mut window, "日本");
+        assert_eq!(window.address(), ONE);
+
+        window.cx.simulate_keystrokes("escape a f5");
+        assert_eq!(typed(&mut sent), ["a"], "and gets nothing twice");
+        window
+            .cx
+            .simulate_resize(gpui::size(gpui::px(900.), gpui::px(600.)));
+        window.cx.run_until_parked();
+        window.cx.executor().advance_clock(Duration::from_secs(1));
+        window.cx.run_until_parked();
+        let sizes = std::iter::from_fn(|| sent.try_recv().ok());
+        let sizes = sizes.filter(|sent| matches!(sent, Command::View { .. }));
+        assert_eq!(sizes.count(), 1);
+
+        // A page that takes no input just then loses it.
+        mark_in_page(&mut window, &page);
+        page.update(window.cx, |page, _| page.control.opening = true);
+        window.cx.simulate_keystrokes("ctrl-l");
+        page.update(window.cx, |page, _| page.control.opening = false);
+        typed(&mut sent);
+        window.cx.simulate_keystrokes("f5");
+        assert_eq!(typed(&mut sent), [""; 0]);
+    }
+
+    #[gpui::test]
+    fn undo_works_on_in_an_address_left_while_composing(cx: &mut TestAppContext) {
+        let mut window = open(cx, &[ONE]);
+        window.activate();
+        window.enter("one");
+        let input =
+            (window.view).read_with(window.cx, |view, cx| view.address.read(cx).input().clone());
+        input.update_in(window.cx, |input, window, cx| {
+            input.replace_and_mark_text_in_range(None, "に", None, window, cx);
+        });
+        window.cx.run_until_parked();
+        (window.view).update_in(window.cx, |view, window, cx| view.focus_page(window, cx));
+        window.cx.run_until_parked();
+        assert_eq!(window.address(), "oneに");
+        let edits = (window.view).read_with(window.cx, |view, cx| view.address.read(cx).has_edit());
+        assert!(!edits, "no suggestions for a field without the keys");
+        (window.view).update_in(window.cx, |view, window, cx| {
+            view.focus_address(false, window, cx);
+        });
+        window.cx.simulate_keystrokes("ctrl-z");
+        assert_eq!(window.address(), "one");
     }
 
     #[gpui::test]
@@ -3013,28 +3232,62 @@ mod tests {
         window.list(sessions);
         let page = window.watch("t1");
         let _line = window.drive(&page, "http://agent.test/");
-        let says = |window: &mut Opened| {
-            page.read_with(window.cx, |page, _| {
-                let (notice, text) = page.notice()?;
-                (notice == Notice::Ending).then(|| text.into_owned())
-            })
-        };
-        assert_eq!(says(&mut window), None);
-        let text = "This session is about to end. Undo in the sidebar keeps it.";
+        let says = |window: &mut Opened| window.cx.debug_bounds("session-ends").is_some();
+        assert!(!says(&mut window));
         // Someone else can end it, too.
-        for (state, says_so) in [("ending", Some(text)), ("active", None)] {
+        for (state, says_so) in [("ending", true), ("active", false)] {
             let sessions = window.sessions(state);
             window.list(sessions);
-            assert_eq!(says(&mut window).as_deref(), says_so, "{state}");
+            assert_eq!(says(&mut window), says_so, "{state}");
         }
         window.click("end-w1-hint");
-        assert_eq!(says(&mut window).as_deref(), Some(text));
+        assert!(says(&mut window));
         window.click("undo-end");
-        assert_eq!(says(&mut window), None);
+        assert!(!says(&mut window));
         // The service has yet to do it.
         let sessions = window.sessions("ending");
         window.list(sessions);
-        assert_eq!(says(&mut window), None);
+        assert!(!says(&mut window));
+    }
+
+    #[gpui::test]
+    fn an_offer_does_not_hide_that_the_session_is_about_to_end(cx: &mut TestAppContext) {
+        let mut window = open(cx, &[ONE]);
+        let small = gpui::size(gpui::px(420.), gpui::px(260.));
+        window.cx.simulate_resize(small);
+        window.cx.update(|_, cx| theme::set_interface_size(150, cx));
+        let sessions = window.sessions("active");
+        window.list(sessions);
+        let page = window.watch("t1");
+        let _line = window.drive(&page, "http://agent.test/");
+        window.cx.simulate_keystrokes("ctrl-t");
+        let offer = window.cx.debug_bounds("hand-back-and-watch");
+        assert!(offer.is_some());
+
+        let hold = |window: &mut Opened, press| {
+            page.update(window.cx, |page, cx| {
+                page.press = press;
+                cx.notify();
+            });
+            window.cx.run_until_parked();
+        };
+        let pressed = super::super::LeftPress {
+            count: 1,
+            other_button_released: false,
+        };
+        hold(&mut window, Some(pressed));
+        let sessions = window.sessions("ending");
+        window.list(sessions);
+        assert_eq!(
+            window.cx.debug_bounds("session-ends"),
+            None,
+            "the page moves"
+        );
+        hold(&mut window, None);
+        let says = window.cx.debug_bounds("session-ends").expect("the line");
+        assert!(says.bottom() <= small.height, "{says:?}");
+        assert_eq!(window.cx.debug_bounds("hand-back-and-watch"), offer);
+        window.cx.update(|_, cx| theme::set_interface_size(100, cx));
     }
 
     #[gpui::test]

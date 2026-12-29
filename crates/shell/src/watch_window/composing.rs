@@ -42,7 +42,7 @@ impl BrowserWindow {
         focused.then(|| Place::Page(page.entity_id()))
     }
 
-    fn typed_page(&self) -> Option<&Entity<WatchWindow>> {
+    pub(super) fn typed_page(&self) -> Option<&Entity<WatchWindow>> {
         self.agent().or(self.page.as_ref())
     }
 

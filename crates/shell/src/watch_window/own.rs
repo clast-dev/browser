@@ -473,7 +473,7 @@ impl OwnTabs {
 
     /// Makes the workspace, unless there is one or it is on its way. It starts
     /// the service, but no browser.
-    pub fn start(&mut self, cx: &mut Context<Self>) {
+    fn start(&mut self, cx: &mut Context<Self>) {
         if self.asks.is_some() {
             return;
         }
@@ -490,10 +490,6 @@ impl OwnTabs {
             }
         });
         self.asks = Some(asks);
-        // A window yet to hear of a failed open says why it failed.
-        if self.arrival != Some(None) {
-            self.error = None;
-        }
         self._listener = Some(cx.spawn(async move |this, cx| {
             while let Some(told) = told.recv().await {
                 if this.update(cx, |own, cx| own.take(told, cx)).is_err() {

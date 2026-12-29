@@ -103,7 +103,8 @@ impl BrowserWindow {
             last,
         ]
         .map(|(label, icon, input)| {
-            let button = Button::new(self.id_here(label, cx))
+            let id = self.id_here(label, cx);
+            let button = Button::new(id.clone())
                 .ghost()
                 .icon(icon)
                 .size(theme::ui(BUTTON))
@@ -111,7 +112,10 @@ impl BrowserWindow {
                 .tooltip(label)
                 .disabled(!self.can_go(&input, cx))
                 .on_click(cx.listener(move |view, _, window, cx| {
-                    view.go(input.clone(), window, cx);
+                    // Another tab can be on show since the last drawing.
+                    if view.id_here(label, cx) == id {
+                        view.travel(input.clone(), window, cx);
+                    }
                 }));
             div()
                 .flex_none()
@@ -255,10 +259,11 @@ impl BrowserWindow {
         let server = view.link.server.as_ref().map(|on| on.name.clone());
         let chromium = view.chromium;
         let can_pick = view.can_pick(cx) && !view.annotating();
-        let label = if driving { "Hand back" } else { "Take control" };
+        let label = control_label(driving);
         // By what it does and in which tab: a press that began on something
         // else does nothing.
-        let control = Button::new(id_in(page, label, cx))
+        let id = control_id(page, cx);
+        let control = Button::new(id.clone())
             .debug_selector(|| "control".into())
             .outline()
             .small()
@@ -268,10 +273,13 @@ impl BrowserWindow {
             .accessibility_label(label)
             .tooltip(format!("{label} ({CONTROL_KEYS})"))
             .disabled(!can_change)
-            .on_click({
-                let page = page.clone();
-                move |_, window, cx| page.update(cx, |page, cx| page.change_control(window, cx))
-            });
+            .on_click(cx.listener(move |view, _, window, cx| {
+                // Either can have changed since the last drawing.
+                let page = view.agent().filter(|page| control_id(page, cx) == id);
+                if let Some(page) = page.cloned() {
+                    page.update(cx, |page, cx| page.change_control(window, cx));
+                }
+            }));
         let record = Button::new(id_in(page, "pick-clip", cx))
             .debug_selector(|| "pick-clip".into())
             .ghost()
@@ -315,6 +323,17 @@ impl BrowserWindow {
 
 fn id_in(page: &Entity<WatchWindow>, name: &str, cx: &gpui::App) -> SharedString {
     page.read(cx).id_here(name, page.entity_id())
+}
+
+fn control_label(driving: bool) -> &'static str {
+    match driving {
+        true => "Hand back",
+        false => "Take control",
+    }
+}
+
+fn control_id(page: &Entity<WatchWindow>, cx: &gpui::App) -> SharedString {
+    id_in(page, control_label(page.read(cx).control.driving), cx)
 }
 
 /// The server the session is on, where it shows in every size of the window.

@@ -461,9 +461,8 @@ impl AddressView {
     /// Keeps the text of an input method as it is once the keys are elsewhere.
     pub fn settle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.composes(window, cx) {
-            self.input.update(cx, |state, cx| {
-                state.set_value(state.value(), window, cx);
-            });
+            // Setting the text again would forget what Undo takes back.
+            (self.input).update(cx, |state, cx| state.unmark_text(window, cx));
         }
     }
 

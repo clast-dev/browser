@@ -94,6 +94,9 @@ const RESIZED_AFTER: Duration = Duration::from_millis(150);
 /// The same words as [`ended_message`] has for it.
 const SESSION_ENDED: &str = "The watched session ended.";
 
+/// It goes by itself once the person takes that back.
+const ENDS_SOON: &str = "This session is about to end. Undo in the sidebar keeps it.";
+
 /// This many frames in a row that do not decode end the watch.
 const MAX_BAD_FRAMES: usize = 10;
 /// How long an exit waits for what gives the notes' grants back, which can be
@@ -339,8 +342,6 @@ enum Notice {
     RightClick,
     MiddleClick,
     Ended,
-    /// It goes by itself once the person takes that back.
-    Ending,
     /// It goes by itself once the person has control.
     Waiting,
 }
@@ -953,6 +954,8 @@ impl WatchWindow {
     /// after a click elsewhere.
     fn lend_keys(&mut self, cx: &mut Context<Self>) {
         self.compose(Composer::unmark, cx);
+        // A page that takes no input right now cannot keep it.
+        self.composer.cancel();
         self.close_popup(cx);
     }
 
@@ -1261,11 +1264,6 @@ impl WatchWindow {
             (Notice::Control, error.filter(|_| !self.error_closed)),
             (Notice::Load, self.loads.error()),
             (Notice::Stay, self.stay_notice),
-            (
-                Notice::Ending,
-                (self.session_ends)
-                    .then_some("This session is about to end. Undo in the sidebar keeps it."),
-            ),
             (Notice::Recording, self.recording_error.as_deref()),
             (Notice::Notes, self.notes.error.as_deref()),
             (
@@ -1297,7 +1295,7 @@ impl WatchWindow {
             Notice::RightClick => self.right_click_closed = true,
             Notice::MiddleClick => self.middle_click_notice = false,
             Notice::Ended => self.ended_closed = true,
-            Notice::Waiting | Notice::Ending => {}
+            Notice::Waiting => {}
         }
         cx.notify();
     }
@@ -2463,6 +2461,7 @@ impl Render for WatchWindow {
             .notice()
             .map(|(notice, text)| (notice, text.into_owned()));
         let notice_shown = notice.is_some();
+        let session_ends = self.session_ends && !ended;
         let offer = self
             .hand_back_offer
             .as_ref()
@@ -2486,48 +2485,28 @@ impl Render for WatchWindow {
                     .gap_1()
                     .px_3()
                     .pb_2()
-                    .child(
+                    .child(notice_text("notice", message.clone().into(), notes_need_room).flex_1())
+                    .children((notice != Notice::Waiting).then(|| {
+                        // A press closes no notice that came in place of the
+                        // one it began on.
+                        let asked = self.control.transition;
+                        let target = self.hand_back_offer.as_ref().map(Target::key);
+                        let id = SharedString::from(format!(
+                            "close-notice-{asked}-{target:?}-{message}"
+                        ));
+                        let close = Button::new(id)
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Close)
+                            .accessibility_label("Close message")
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                view.close_notice(notice, cx);
+                            }));
                         div()
-                            .id("notice")
-                            .flex_1()
-                            .min_w_0()
-                            .text_sm()
-                            .line_height(theme::ui(18.))
-                            .map(|notice| match notes_need_room {
-                                true => notice.truncate().tooltip({
-                                    let message = message.clone();
-                                    move |window, cx| hint(message.clone().into(), window, cx)
-                                }),
-                                false => notice
-                                    .max_h(theme::ui(54.))
-                                    .overflow_y_scroll()
-                                    .whitespace_normal(),
-                            })
-                            .child(message.clone()),
-                    )
-                    .children(
-                        (![Notice::Waiting, Notice::Ending].contains(&notice)).then(|| {
-                            // A press closes no notice that came in place of the
-                            // one it began on.
-                            let asked = self.control.transition;
-                            let target = self.hand_back_offer.as_ref().map(Target::key);
-                            let id = SharedString::from(format!(
-                                "close-notice-{asked}-{target:?}-{message}"
-                            ));
-                            let close = Button::new(id)
-                                .ghost()
-                                .xsmall()
-                                .icon(IconName::Close)
-                                .accessibility_label("Close message")
-                                .on_click(cx.listener(move |view, _, _, cx| {
-                                    view.close_notice(notice, cx);
-                                }));
-                            div()
-                                .debug_selector(|| "close-notice".to_owned())
-                                .flex_none()
-                                .child(close)
-                        }),
-                    )
+                            .debug_selector(|| "close-notice".to_owned())
+                            .flex_none()
+                            .child(close)
+                    }))
             }))
             .children(offer.map(|target| {
                 let label = self.offer_label(target);
@@ -2546,15 +2525,22 @@ impl Render for WatchWindow {
                         .bg(rgb(0x375d8c))
                         .cursor_pointer()
                         .on_click(cx.listener(move |view, _, window, cx| {
-                            // Control can end between the press and this
-                            // click, which would then take it.
-                            if view.control.driving {
+                            // Control can have ended since the last drawing,
+                            // and this click would take it.
+                            if view.offers(&target) {
                                 view.after_hand_back = Some(target.clone());
                                 view.change_control(window, cx);
                             }
                         }))
                         .child(label),
                 )
+            }))
+            // Last: what it says beside goes on where it was.
+            .children(session_ends.then(|| {
+                let short = notes_need_room || notice_shown && self.is_low(window);
+                let text = notice_text("session-ends", ENDS_SOON.into(), short);
+                let text = text.debug_selector(|| "session-ends".to_owned());
+                div().px_3().pb_2().child(text)
             }));
         // Else Tab goes around the window's own buttons. The page is one of its
         // stops while the person has something to do there.
@@ -2562,7 +2548,7 @@ impl Render for WatchWindow {
         let page_keys = self.page_takes_keys(window) && (own || driving_here);
         let page_stop =
             !own && (driving_here || self.annotating()) && !self.notes_cover_page(window);
-        let notices = notice_shown.then_some(notices);
+        let notices = (notice_shown || session_ends).then_some(notices);
         let (above, over) = match own {
             true => (None, notices),
             false => (notices, None),
@@ -2598,6 +2584,25 @@ impl Render for WatchWindow {
             .child(self.with_notes(page, window, cx))
             .children(over)
             .children(self.low_files_card(window, cx))
+    }
+}
+
+/// What the notices over a page say. `short`: in one line.
+fn notice_text(id: &'static str, text: SharedString, short: bool) -> gpui::Stateful<gpui::Div> {
+    let notice = div()
+        .id(id)
+        .min_w_0()
+        .text_sm()
+        .line_height(theme::ui(18.))
+        .child(text.clone());
+    match short {
+        true => notice
+            .truncate()
+            .tooltip(move |window, cx| hint(text.clone(), window, cx)),
+        false => notice
+            .max_h(theme::ui(54.))
+            .overflow_y_scroll()
+            .whitespace_normal(),
     }
 }
 
