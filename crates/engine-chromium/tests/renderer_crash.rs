@@ -60,7 +60,12 @@ async fn serve_counting(visible: Arc<AtomicUsize>) -> u16 {
                     kind = "text/javascript";
                     "onactivate = (e) => e.waitUntil(clients.claim());
                      onfetch = (e) => { if (e.request.url.endsWith('/answer'))
-                         e.respondWith(new Response('from the worker')); }"
+                         e.respondWith(new Response('from the worker'));
+                         if (e.request.url.endsWith('/asks'))
+                             e.respondWith(fetch('/answer?' + Math.random(), { cache: 'no-store' })
+                                 .then((r) => r.text(), () => 'kept')
+                                 .then((text) => new Response(`<title>${text}</title>`,
+                                     { headers: { 'content-type': 'text/html' } }))); }"
                 } else if head[..n].starts_with(b"GET /answer") {
                     "from the server"
                 } else if head[..n].starts_with(b"GET /worked") {
@@ -127,9 +132,15 @@ fn kill_renderers_of(browser: u32) {
     let renderers = rows
         .iter()
         .filter(|(pid, _, renderer)| *renderer && below.contains(pid))
-        .map(|(pid, ..)| pid);
-    let killed = Command::new("kill").arg("-KILL").args(renderers).status();
-    assert!(killed.unwrap().success());
+        .map(|(pid, ..)| *pid)
+        .collect::<Vec<_>>();
+    assert!(!renderers.is_empty());
+    // It fails when one ended by itself meanwhile, and kills the others.
+    Command::new("kill")
+        .arg("-KILL")
+        .args(renderers)
+        .status()
+        .unwrap();
 }
 
 /// Mostly long enough for Chromium to report a crash.
@@ -637,6 +648,94 @@ async fn rules_cleared_on_a_crashed_tab_let_its_service_worker_answer() {
     load().await;
     load().await;
     assert_eq!(answer().await, "from the worker");
+}
+
+/// #1146: Chromium takes no conditions for a worker that does not run, and
+/// starts it with the ones it had.
+#[tokio::test]
+async fn a_service_worker_that_stopped_starts_with_the_network_of_its_tabs() {
+    let chromium = launch().await;
+    let context = chromium.create_context().await.unwrap();
+    let origin = format!("http://127.0.0.1:{}", serve().await);
+    let (worked, asks) = (format!("{origin}/worked"), format!("{origin}/asks"));
+    let on = async |tab: &TabId, state| {
+        let conditions = NetworkConditions {
+            state,
+            latency_ms: (state == NetworkState::Slow).then_some(1),
+            ..Default::default()
+        };
+        context.emulate_network(tab, conditions).await.unwrap();
+    };
+    let shows = async |tab: &TabId, title: &str| {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while context.tab_info(tab).await.unwrap().title != title {
+            assert!(tokio::time::Instant::now() < deadline, "never {title}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let load = async |tab: &TabId, url: &str| {
+        let loads = async {
+            // On a busy machine the crash may show only now, in the page or in
+            // the worker, for which the server answers then. A load that comes
+            // to a worker as it dies may never end.
+            loop {
+                let once = Duration::from_secs(4);
+                match tokio::time::timeout(once, context.navigate(tab, url)).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(EngineError::NavigationFailed(_))) | Err(_) => continue,
+                    Ok(Err(e)) => panic!("{url}: {e:?}"),
+                }
+                let title = context.tab_info(tab).await.unwrap().title;
+                if title != "here" {
+                    return title;
+                }
+            }
+        };
+        let within = tokio::time::timeout(Duration::from_secs(20), loads);
+        within.await.expect("the load still waits after 20 s")
+    };
+    let asked = async |tab: &TabId| load(tab, &asks).await;
+    let tab = context.open_tab(Some(&worked)).await.unwrap();
+    shows(&tab, "from the worker").await;
+    for round in 0..3 {
+        // It starts for the offline tab.
+        on(&tab, NetworkState::Offline).await;
+        kill_renderers(&chromium);
+        crash_reported().await;
+        assert_eq!(asked(&tab).await, "kept", "{round}");
+        // And for the first visit of another one, after it stopped with a
+        // page that was back.
+        on(&tab, NetworkState::Online).await;
+        kill_renderers(&chromium);
+        crash_reported().await;
+        let first = context.open_tab(None).await.unwrap();
+        on(&first, NetworkState::Offline).await;
+        assert_eq!(asked(&first).await, "kept", "{round}");
+        context.close_tab(&first).await.unwrap();
+        assert_eq!(asked(&tab).await, "from the server", "{round}");
+        on(&tab, NetworkState::Offline).await;
+        // And for the one that is back, after it stopped offline.
+        kill_renderers(&chromium);
+        crash_reported().await;
+        let blank = "data:text/html,<title>blank</title>";
+        load(&tab, blank).await;
+        on(&tab, NetworkState::Online).await;
+        assert_eq!(asked(&tab).await, "from the server", "{round}");
+        // And for the first visit of another one.
+        kill_renderers(&chromium);
+        crash_reported().await;
+        let other = context.open_tab(None).await.unwrap();
+        on(&other, NetworkState::Offline).await;
+        assert_eq!(asked(&other).await, "kept", "{round}");
+        // And for one that is left with it, after it stopped offline.
+        assert_eq!(asked(&tab).await, "kept", "{round}");
+        on(&tab, NetworkState::Slow).await;
+        kill_renderers(&chromium);
+        crash_reported().await;
+        context.close_tab(&other).await.unwrap();
+        assert_eq!(asked(&tab).await, "from the server", "{round}");
+        on(&tab, NetworkState::Online).await;
+    }
 }
 
 /// A tab is woken before each call, also the one that loads a page again.

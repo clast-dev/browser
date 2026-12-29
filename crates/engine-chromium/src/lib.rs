@@ -25,6 +25,7 @@ mod release;
 mod request_rules;
 mod scratch;
 mod scripts;
+mod service_workers;
 mod sign_in_state;
 mod site_data;
 mod snapshot;
@@ -579,19 +580,11 @@ impl Chromium {
             // New pages wait before their first script for whoever adopts
             // them ([`ChromiumContext::adopt_popups`]), so a popup that
             // opens a dialog at once still gets its domains enabled.
+            let (method, params) = cdp::attach_browser(true, false);
             chromium
                 .browser
                 .cdp
-                .call(
-                    None,
-                    "Target.setAutoAttach",
-                    json!({
-                        "autoAttach": true,
-                        "waitForDebuggerOnStart": true,
-                        "flatten": true,
-                        "filter": [{ "type": "page" }],
-                    }),
-                )
+                .call(None, method, params)
                 .await
                 .map_err(engine)?;
         }
@@ -2766,6 +2759,7 @@ impl Shared {
         }
         let page = json!({ "targetId": target });
         self.cdp.call(None, "Target.closeTarget", page).await?;
+        self.cdp.page_closes(target);
         follow_close(&self.cdp, target.to_owned());
         Ok(())
     }
@@ -3220,6 +3214,7 @@ impl Shared {
         let revision =
             self.cdp
                 .track_revision(&session, target, initial_revision, Arc::clone(&log));
+        revision.in_context(&self.context);
         if let Some(files) = self.files.get() {
             // A page the browser did not hold may already have shown itself.
             let shown = paused.is_none()
@@ -3653,7 +3648,15 @@ impl Shared {
         let before = tab.revision.network();
         // From here on a dialog that opens ends the wait, not the change.
         let told = self.cdp.change_network(&tab.session, conditions);
-        let told = told.map_err(engine)?;
+        let mut told = told.map_err(engine)?;
+        if let Some(follows) = told.follows {
+            let answer = cdp::answer(follows, self.cdp.timeout()).await;
+            answer.map_err(engine)?;
+        }
+        if !told.own.is_empty() {
+            let page = self.cdp.tell_navigator(&tab.session, conditions);
+            told.own.push(page);
+        }
         let own = told.own.into_iter().map(|asked| async {
             let method = asked.0;
             let answer = async {
