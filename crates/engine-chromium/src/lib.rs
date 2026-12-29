@@ -48,6 +48,7 @@ use clast_browser_engine::geometry::{Frame, script};
 use clast_browser_engine::hidden::Hidden;
 use clast_browser_engine::request_rules::{RuleChange, Rules};
 use clast_browser_engine::test_setup::SetupChange;
+use clast_browser_engine::test_setup::{Place, in_place};
 use clast_browser_engine::{
     AccessibilityReport, AnchorMatch, Area, BodyContent, Capability, Carried, CertificateHosts,
     Changes, Chord, CloseReason, ColorScheme, ConsoleMessage, Context, Cookie, CookieCopy,
@@ -62,6 +63,7 @@ use clast_browser_engine::{
     anchor_expression, describe_expression, from_page_json, inspect_expression, parse_inspected,
 };
 use clast_browser_engine::{CONTROL, META, SHIFT};
+use clast_browser_engine::{MAX_SETUP_ITEMS, PermissionState, SetupPermission};
 use clast_browser_engine::{passwords, popup};
 use futures_util::future::join_all;
 use serde_json::{Value, json};
@@ -750,6 +752,7 @@ impl Chromium {
             linking: Arc::default(),
             traced: std::sync::Mutex::default(),
             certificates: Arc::default(),
+            location_permissions: Mutex::default(),
             #[cfg(test)]
             closes_fail: AtomicBool::default(),
             profile: self.browser.profile.clone(),
@@ -824,6 +827,7 @@ mod shared {
         /// tab's id. Never locked across an await.
         pub(crate) traced: std::sync::Mutex<HashMap<String, Vec<evidence::Held>>>,
         pub(crate) certificates: Arc<certificates::Certificates>,
+        pub(crate) location_permissions: Mutex<Vec<SetupPermission>>,
         /// The browser closes no page of a tab, as when it does not answer.
         #[cfg(test)]
         pub(crate) closes_fail: AtomicBool,
@@ -2142,6 +2146,7 @@ impl Shared {
         let (mut fresh, _) = self
             .attach(tab, &target, log, Some(gate), info.revision + 1, None)
             .await?;
+        lock_setup(&setup).agent = None;
         fresh.revision.share_setup(setup);
         fresh.revision.share_rules(rules);
         let fresh = Arc::new(fresh);
@@ -2180,6 +2185,7 @@ impl Shared {
         if let Some(storage) = &session_storage {
             self.restore_session_storage(&fresh, storage).await?;
         }
+        self.change_place(&fresh, &Place::default()).await?;
         // After what the tab had, which is written only into empty storage.
         let waiting = fresh.revision.setup().restore();
         for waiting in waiting {
@@ -3330,6 +3336,7 @@ impl Shared {
                 json!({ "name": events::TITLE_BINDING, "executionContextName": events::TITLE_WORLD }),
             ),
             document_script(events::TITLE_WATCH, events::TITLE_WORLD, false),
+            test_setup::location(&Place::default()),
             report_passwords,
             watch_passwords,
             mark_passwords,
@@ -4260,13 +4267,10 @@ impl Shared {
             Touch::Default => json!({ "enabled": false }),
         });
         let agent = match update.user_agent {
-            Some(UserAgent::Mobile) => {
-                let version = self.cdp.call(None, "Browser.getVersion", json!({})).await;
-                let version = version.map_err(engine)?;
-                Some(mobile_user_agent(&str_field(&version, "product")?))
+            Some(_) => {
+                let language = tab.revision.setup().setup.place().language;
+                Some(self.agent(update, language.as_deref()).await?)
             }
-            // Empty is the browser's own, client hints included.
-            Some(UserAgent::Default) => Some(json!({ "userAgent": "" })),
             None => None,
         };
         refuse_open(&tab.revision.dialog())?;
@@ -4288,10 +4292,76 @@ impl Shared {
         }
         if let Some(agent) = agent {
             keep(update);
-            self.call_any(tab, "Emulation.setUserAgentOverride", agent)
-                .await?;
+            let had_language = {
+                let mut setup = tab.revision.setup();
+                let known = setup.agent.as_mut();
+                known.map(|known| known.clone_from(&agent)).is_some()
+            };
+            let told = self.call_any(tab, test_setup::AGENT, agent).await;
+            if had_language {
+                self.cdp.tell_place(&tab.session);
+            }
+            told?;
         }
         Ok(())
+    }
+
+    /// The parameters that make the browser the one of `device`, set to
+    /// `language`: one command has both.
+    async fn agent(&self, device: DeviceEmulation, language: Option<&str>) -> Result<Value> {
+        let mut agent = match device.user_agent {
+            Some(UserAgent::Mobile) => {
+                let version = self.cdp.call(None, "Browser.getVersion", json!({})).await;
+                let version = version.map_err(engine)?;
+                mobile_user_agent(&str_field(&version, "product")?)
+            }
+            // Empty is the browser's own, client hints included.
+            Some(UserAgent::Default) | None => json!({ "userAgent": "" }),
+        };
+        if let Some(language) = language {
+            test_setup::speak(&mut agent, language);
+        }
+        Ok(agent)
+    }
+
+    /// What tells the page's session where its setup says it is, where that
+    /// is not as in `before`.
+    async fn place_commands(
+        &self,
+        tab: &Tab,
+        before: &Place,
+    ) -> Result<Vec<(&'static str, Value)>> {
+        let now = tab.revision.setup().setup.place();
+        let mut commands = Vec::new();
+        if now.language != before.language {
+            let device = *tab.device.lock().unwrap_or_else(|e| e.into_inner());
+            let agent = self.agent(device, now.language.as_deref()).await?;
+            tab.revision.setup().agent = Some(agent.clone());
+            commands.extend([test_setup::locale(&now), (test_setup::AGENT, agent)]);
+        }
+        if now.timezone != before.timezone {
+            commands.push(test_setup::timezone(&now));
+        }
+        if now.location != before.location {
+            commands.push(test_setup::location(&now));
+        }
+        Ok(commands)
+    }
+
+    /// Has the page be where its setup says, after it was at `before`. The
+    /// browser gets every one of these commands, also when one fails.
+    async fn change_place(&self, tab: &Tab, before: &Place) -> Result<()> {
+        let commands = self.place_commands(tab, before).await?;
+        if commands.is_empty() {
+            return Ok(());
+        }
+        let told = commands.into_iter().map(async |(method, params)| {
+            let send = || self.call_any(tab, method, params.clone());
+            past_swap(ARRIVAL_TIMEOUT, send).await.map(drop)
+        });
+        let told = join_all(told).await.into_iter().collect();
+        self.cdp.tell_place(&tab.session);
+        told
     }
 
     /// [`Context::emulate_device`] on a loaded tab whose `busy` lock the
@@ -4457,6 +4527,9 @@ impl Shared {
         // Asked after that wait: a person can have taken the tab meanwhile.
         refuse_open(&tab.revision.dialog())?;
         clast_browser_engine::may_start()?;
+        if let Some(done) = self.apply_place(tab, &change).await? {
+            return Ok(done);
+        }
         // The state changes first: the page can report an item before the
         // browser's reply, and a lost reply must not bring one back.
         let changed = tab.revision.setup().change(&change);
@@ -4473,6 +4546,43 @@ impl Shared {
         }
         self.stop_scripts(tab, gone).await?;
         Ok(Ok(listed))
+    }
+
+    /// Makes the part of `change` that is about the page's place. Answers the
+    /// setup after it when there is nothing else to change. A page that does
+    /// not take it keeps the place it had.
+    async fn apply_place(
+        &self,
+        tab: &Tab,
+        change: &SetupChange,
+    ) -> Result<Option<std::result::Result<TestSetup, String>>> {
+        let before = tab.revision.setup().setup.clone();
+        let mut next = before.clone();
+        let done = match change {
+            SetupChange::Add(item) if in_place(item) => match next.add(item.clone()) {
+                Ok(id) => Some(Some(id)),
+                Err(why) => return Ok(Some(Err(why))),
+            },
+            SetupChange::Remove(id) => {
+                next.leave_place(id.as_deref());
+                let one = id.is_some() && next.items().len() < before.items().len();
+                one.then_some(None)
+            }
+            _ => None,
+        };
+        tab.revision.setup().setup.take_place(&next);
+        if let Err(e) = self.change_place(tab, &before.place()).await {
+            tab.revision.setup().setup.take_place(&before);
+            // Not waited for: a page that crashed answers none, and the
+            // browser would still give some of it to the next page.
+            for (method, params) in self.place_commands(tab, &next.place()).await? {
+                self.cdp.send_and_forget(Some(&tab.session), method, params);
+            }
+            self.cdp.tell_place(&tab.session);
+            return Err(e);
+        }
+        let listed = tab.revision.setup().setup.list();
+        Ok(done.map(|added| Ok(TestSetup { added, ..listed })))
     }
 
     /// The browser gets every one of these commands, also when one times out.
@@ -5496,8 +5606,8 @@ struct Opens {
     /// script, by target: the session it attached for, and when.
     paused: HashMap<String, (String, Instant)>,
     /// Sessions the browser attached for pages that are no popup, and
-    /// popups nobody decided on: they wait to be resumed and let go.
-    unwanted: Vec<String>,
+    /// popups nobody decided on, by target: they wait to be resumed.
+    unwanted: Vec<(String, String)>,
     /// Each link that asked for a new tab or window ([`cdp::LINK_OPENS`]) and
     /// got none yet: its page's session, whether a click or key allowed it, and
     /// then behind the shown tab, its number, and when.
@@ -5546,7 +5656,7 @@ impl Opens {
                     self.note_lone(target);
                     (self.lone_paused).insert(target.to_owned(), paused);
                 } else {
-                    self.unwanted.push(session.to_owned());
+                    (self.unwanted).push((target.to_owned(), session.to_owned()));
                 }
                 true
             }
@@ -5607,7 +5717,7 @@ impl Opens {
             .retain(|(_, target, _)| own.made.iter().all(|(made, _)| made != target));
         for (made, _) in &own.made {
             let paused = self.lone_paused.remove(made);
-            self.unwanted.extend(paused.map(|(session, _)| session));
+            (self.unwanted).extend(paused.map(|(session, _)| (made.clone(), session)));
         }
     }
 
@@ -5624,8 +5734,8 @@ impl Opens {
             .partition(|(session, ..)| known(session));
         self.links = links;
         if self.links.is_empty() {
-            let paused = std::mem::take(&mut self.lone_paused).into_values();
-            self.unwanted.extend(paused.map(|(session, _)| session));
+            let paused = std::mem::take(&mut self.lone_paused).into_iter();
+            (self.unwanted).extend(paused.map(|(target, (session, _))| (target, session)));
             return false;
         }
         if self.lone.is_empty() || own.making > 0 {
@@ -5811,17 +5921,17 @@ impl Opens {
         let fresh = |at: &Instant, within| now.duration_since(*at) < within;
         // A popup no decision came for must not wait for ever.
         let unwanted = &mut self.unwanted;
-        self.paused.retain(|_, (session, at)| {
+        self.paused.retain(|target, (session, at)| {
             let keep = fresh(at, POPUP_HEARD_FOR);
             if !keep {
-                unwanted.push(std::mem::take(session));
+                unwanted.push((target.clone(), std::mem::take(session)));
             }
             keep
         });
-        self.lone_paused.retain(|_, (session, at)| {
+        self.lone_paused.retain(|target, (session, at)| {
             let keep = fresh(at, POPUP_HEARD_FOR);
             if !keep {
-                unwanted.push(std::mem::take(session));
+                unwanted.push((target.clone(), std::mem::take(session)));
             }
             keep
         });
@@ -6102,7 +6212,7 @@ impl ChromiumContext {
             // opener may wait for it.
             if !registered {
                 opens.refuse(&target, &reply);
-                opens.unwanted.extend(paused);
+                (opens.unwanted).extend(paused.map(|session| (target.clone(), session)));
                 self.let_go(opens).await;
             }
             let closed = registered || self.close_page(&target).await.is_ok();
@@ -6158,19 +6268,25 @@ impl ChromiumContext {
     }
 
     /// Resumes the pages the browser holds before their first script that
-    /// no tab is made of, and detaches from them. A failure is a page that
-    /// is gone. None is waited for: it may answer only once its server does.
+    /// no tab is made of. None is waited for: it may answer only once its
+    /// server does. Their sessions stay until the pages go: the end of one
+    /// that set a location, here to none, would give the page the computer's.
     async fn let_go(&self, opens: &mut Opens) {
-        for session in std::mem::take(&mut opens.unwanted) {
+        for (target, session) in std::mem::take(&mut opens.unwanted) {
             let resume = "Runtime.runIfWaitingForDebugger";
+            // A tab's own session says where it is, and may have by now.
+            let tab = self.tab_of_target(&target).await.is_some();
+            if !tab
+                && self
+                    .own_pages()
+                    .made
+                    .iter()
+                    .all(|(made, _)| *made != target)
+            {
+                let (method, nowhere) = test_setup::location(&Place::default());
+                (self.cdp).send_and_forget(Some(&session), method, nowhere);
+            }
             (self.cdp).send_and_forget(Some(&session), resume, json!({}));
-            let _ = (self.cdp)
-                .call(
-                    None,
-                    "Target.detachFromTarget",
-                    json!({ "sessionId": session }),
-                )
-                .await;
         }
     }
 
@@ -7188,6 +7304,7 @@ impl Context for ChromiumContext {
             viewports,
             media,
             certificate_hosts: self.certificates.hosts(),
+            location_permissions: self.location_permissions.lock().await.clone(),
             devices,
             networks,
             setup: setups,
@@ -7221,6 +7338,10 @@ impl Context for ChromiumContext {
         // Before any tab can load: its page finds its logins in place.
         site_data::restore(&self.cdp, &self.context, &carried.site_data).await?;
         self.certificates.restore(carried.certificate_hosts);
+        for permission in &carried.location_permissions {
+            test_setup::permit(&self.cdp, &self.context, permission).await?;
+        }
+        *self.location_permissions.lock().await = carried.location_permissions;
         let mut session_storage: HashMap<TabId, SessionStorage> =
             (carried.site_data.session_storage)
                 .into_iter()
@@ -7767,14 +7888,53 @@ impl Context for ChromiumContext {
                 "the browser refused the cookie: check its name, value, domain and prefix rules";
             return Ok(if set { Ok(listed) } else { Err(why.into()) });
         }
-        // Before the script is tried in a page of its own, which takes longer.
+        if let SetupChange::Add(SetupItem::LocationPermission(asked)) = &change {
+            let listed = self.slot(tab, list).await?;
+            clast_browser_engine::may_start()?;
+            let (context, asked) = (self.0.clone(), asked.clone());
+            let check = clast_browser_engine::StartCheck::current();
+            // Its own task: a caller that goes away leaves no change half made.
+            let set = tokio::spawn(async move {
+                let mut known = context.location_permissions.lock().await;
+                let others = known.iter().filter(|p| p.origin != asked.origin);
+                if others.count() == MAX_SETUP_ITEMS {
+                    return Ok(false);
+                }
+                check.run()?;
+                test_setup::permit(&context.cdp, &context.context, &asked).await?;
+                known.retain(|p| p.origin != asked.origin);
+                if asked.state != PermissionState::Default {
+                    known.push(asked);
+                }
+                Ok(true)
+            });
+            let set = set
+                .await
+                .map_err(|e| EngineError::Engine(e.to_string()))??;
+            return Ok(match set {
+                true => Ok(listed),
+                false => Err(format!(
+                    "a workspace has at most {MAX_SETUP_ITEMS} location permissions; set one to default first"
+                )),
+            });
+        }
+        // Before the item is tried in a page of its own, which takes longer.
         let gone = |s: &Slot| match s {
             Slot::Live(t) => self.cdp.page_gone(&t.session),
             Slot::Unloaded(_) => Ok(()),
         };
         self.slot(tab, gone).await?.map_err(engine)?;
-        if let SetupChange::Add(SetupItem::Script(script)) = &change
-            && let Some(why) = test_setup::refused(&self.cdp, script).await?
+        if let SetupChange::Add(SetupItem::Timezone(_) | SetupItem::Language(_)) = &change
+            && let Some(opener) = self.opener(tab)
+        {
+            // It can share a process with that page, which would change too.
+            return Ok(Err(format!(
+                "a tab that a page opened gets no timezone or language of its own; add it to {}, or in a tab you open",
+                opener.0
+            )));
+        }
+        if let SetupChange::Add(item) = &change
+            && let Some(why) = test_setup::refused(&self.cdp, item).await?
         {
             return Ok(Err(why));
         }
@@ -12773,7 +12933,7 @@ mod tests {
         opens.hear(&link("elsewhere", true));
         opens.hear(&attached("other"));
         assert!(!opens.match_links(&none));
-        assert_eq!(opens.unwanted, ["s-other"]);
+        assert_eq!(opens.unwanted, [("other".into(), "s-other".into())]);
         assert!(opens.links.is_empty() && !opens.heard("other"));
         opens.lone.clear();
 
@@ -13025,7 +13185,7 @@ mod tests {
         assert!(!opens.hear(&attached("s4", "own-session", "c", true, false)));
         assert_eq!(opens.paused["popup"].0, "s1");
         assert_eq!(opens.paused.len(), 1);
-        assert_eq!(opens.unwanted, ["s2"]);
+        assert_eq!(opens.unwanted, [("fresh-tab".into(), "s2".into())]);
 
         // A popup listed before its held session came waits for it; once
         // that wait is over, it is attached to as any page.
@@ -13044,7 +13204,7 @@ mod tests {
         opens.paused.get_mut("popup").unwrap().1 -= POPUP_HEARD_FOR * 2;
         opens.forget_old();
         assert!(opens.paused.is_empty());
-        assert_eq!(opens.unwanted, ["s2", "s1"]);
+        assert_eq!(opens.unwanted[1], ("popup".into(), "s1".into()));
     }
 
     /// #534: a tab is known to adoption from its attach on, so one that
@@ -14114,6 +14274,84 @@ mod tests {
         added.unwrap().unwrap();
         context.closes_fail.store(true, Ordering::Relaxed);
         tab
+    }
+
+    /// #624: a refused popup that does not close yet hears of no location
+    /// either, also with the permission.
+    #[tokio::test]
+    async fn a_refused_popup_never_learns_where_the_computer_is() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let exe = tokio::task::spawn_blocking(|| ensure_chrome(&default_cache_dir()))
+            .await
+            .unwrap()
+            .unwrap();
+        let opts = LaunchOptions {
+            no_sandbox: std::env::var_os("CLAST_BROWSER_NO_SANDBOX").is_some_and(|v| v == "1"),
+            adopt_popups: true,
+            ..LaunchOptions::default()
+        };
+        let chromium = Chromium::launch(&exe, &opts).await.unwrap();
+        let context = chromium.create_context().await.unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            // Asks for a position in the popup that it opens without a click.
+            let page = "<script>if (opener) navigator.geolocation.getCurrentPosition(
+                () => { opener.said = 'a position' },
+                (e) => { opener.said = 'error ' + e.code }, { timeout: 3000 });
+                else open('/')</script>";
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let _ = stream.read(&mut [0; 4096]).await;
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{page}",
+                    page.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+            }
+        });
+        let asked = SetupPermission {
+            origin: origin.clone(),
+            state: PermissionState::Granted,
+        };
+        let granted = test_setup::permit(&context.cdp, &context.context, &asked);
+        granted.await.unwrap();
+        context.closes_fail.store(true, Ordering::Relaxed);
+        let tab = context.open_tab(Some(&origin)).await.unwrap();
+        let live = context.tab(&tab).await.unwrap();
+        let said = async {
+            loop {
+                let said = context
+                    .call(
+                        &live,
+                        "Runtime.evaluate",
+                        json!({ "expression": "window.said" }),
+                    )
+                    .await
+                    .unwrap();
+                if let Some(said) = said["result"]["value"].as_str() {
+                    break said.to_owned();
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        let said = tokio::time::timeout(Duration::from_secs(10), said).await;
+        assert_eq!(said.expect("the popup asks"), "error 2");
+
+        // The popup that does not close holds up the scan, which then finds a
+        // tab that has a location by now, and leaves it that.
+        let there = json!({ "location": { "latitude": 1, "longitude": 2 } });
+        let there = SetupChange::Add(serde_json::from_value(there).unwrap());
+        let other = context.open_tab(None).await.unwrap();
+        context.change_setup(&other, there).await.unwrap().unwrap();
+        // The page loads only once the scan let it go.
+        context.navigate(&other, &origin).await.unwrap();
+        let live = context.tab(&other).await.unwrap();
+        let ask = json!({ "awaitPromise": true, "expression":
+            "new Promise((done) => navigator.geolocation.getCurrentPosition(
+                (p) => done(p.coords.latitude), (e) => done('error ' + e.code)))" });
+        let said = context.call(&live, "Runtime.evaluate", ask).await.unwrap();
+        assert_eq!(said["result"]["value"], 1, "{said}");
+        context.closes_fail.store(false, Ordering::Relaxed);
     }
 
     /// #735: a page can take longer to come back after a close that failed

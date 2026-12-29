@@ -1,13 +1,15 @@
 //! A tab's setup (#618) in Chromium's terms: each item is a script the
-//! browser runs in new documents before the page's own.
+//! browser runs in new documents before the page's own. A place (#624) is
+//! what the browser itself says to the page instead.
 
 use std::collections::HashMap;
 use std::hash::{BuildHasher, Hasher, RandomState};
 use std::sync::Arc;
 
-use clast_browser_engine::test_setup::{Setup, SetupChange, Waiting};
+use clast_browser_engine::test_setup::{Place, Setup, SetupChange, Waiting, in_place};
 use clast_browser_engine::{
-    CookieSameSite, Result as Answer, SetupCookie, SetupItem, SetupScript, SetupStorage, TestSetup,
+    CookieSameSite, PermissionState, Result as Answer, SetupCookie, SetupItem, SetupPermission,
+    SetupScript, SetupStorage, TestSetup,
 };
 use serde_json::{Value, json};
 
@@ -21,6 +23,7 @@ pub(crate) const REMOVE: &str = "Page.removeScriptToEvaluateOnNewDocument";
 /// Where storage is written and reported: page scripts cannot reach it.
 pub(crate) const WORLD: &str = "clast-setup";
 pub(crate) const BINDING: &str = "__clastSetup";
+pub(crate) const AGENT: &str = "Emulation.setUserAgentOverride";
 /// Starts the URL of a script of the setup; its id and the nonce follow.
 const SCRIPT_URL: &str = "clast-setup:";
 
@@ -55,6 +58,8 @@ pub(crate) struct Active {
     page: u64,
     /// Part of the URL of a setup script, so that no page's own passes for one.
     nonce: u64,
+    /// The parameters of the page's last [`AGENT`], once it had a language.
+    pub agent: Option<Value>,
 }
 
 impl Default for Active {
@@ -71,6 +76,7 @@ impl Active {
             restored: None,
             page: 0,
             nonce: RandomState::new().build_hasher().finish(),
+            agent: None,
         }
     }
 
@@ -98,12 +104,13 @@ impl Active {
         }
     }
 
-    /// The items a next document gets: not storage that could not be written.
+    /// The items a next document gets: not storage that could not be written,
+    /// nor the place, which the browser keeps.
     fn waiting(&self) -> impl Iterator<Item = &Waiting> {
         let tried = |i: &Waiting| i.error.is_some() && !matches!(i.item, SetupItem::Script(_));
         let wrote = |i: &Waiting| self.restored.iter().flatten().any(|id| *id == i.id);
         let items = self.setup.items().iter();
-        items.filter(move |i| !tried(i) && !wrote(i))
+        items.filter(move |i| !in_place(&i.item) && !tried(i) && !wrote(i))
     }
 
     /// Whether a next document writes storage.
@@ -217,9 +224,32 @@ impl Active {
                 commands.push((ADD, json!({ "source": self.run(id, script) })));
                 commands.push(isolated(self.ask(id, script)));
             }
-            SetupItem::Cookie(_) => {}
+            _ => {}
         }
         commands
+    }
+
+    /// Whether the page's workers, and its frames of other sites, must be told
+    /// something before they run: they do not get it from the page.
+    pub fn reaches_parts(&self) -> bool {
+        let place = self.setup.place();
+        place.timezone.is_some() || place.language.is_some()
+    }
+
+    /// What tells a frame with a renderer of its own where it is. `again` for
+    /// one that may have been told otherwise.
+    pub fn for_frame(&self, again: bool) -> Vec<(&'static str, Value)> {
+        let place = self.setup.place();
+        let zone = (again || place.timezone.is_some()).then(|| timezone(&place));
+        let locale = (again || place.language.is_some()).then(|| locale(&place));
+        let commands = zone.into_iter().chain(locale);
+        commands.chain(self.for_worker(again)).collect()
+    }
+
+    /// As [`Self::for_frame`]. A worker has the rest from its frame's process.
+    pub fn for_worker(&self, again: bool) -> Option<(&'static str, Value)> {
+        let tells = again || self.setup.place().language.is_some();
+        Some((AGENT, self.agent.clone().filter(|_| tells)?))
     }
 
     fn write(&self, id: &str, area: &str, storage: &SetupStorage) -> String {
@@ -293,12 +323,92 @@ fn only(origin: Option<&str>) -> String {
     }
 }
 
-/// Why `script` cannot be a setup script, asked in a page of its own.
+/// The computer's own without one. Chromium keeps it for a whole process.
+pub(crate) fn timezone(place: &Place) -> (&'static str, Value) {
+    let zone = place.timezone.as_deref().unwrap_or_default();
+    (
+        "Emulation.setTimezoneOverride",
+        json!({ "timezoneId": zone }),
+    )
+}
+
+/// The language of `Intl`; [`speak`] has that of `navigator` and requests.
+pub(crate) fn locale(place: &Place) -> (&'static str, Value) {
+    let tag = place.language.as_deref().unwrap_or_default();
+    ("Emulation.setLocaleOverride", json!({ "locale": tag }))
+}
+
+/// Without a location the page is told that there is none: never where this
+/// computer is, whatever it may ask for.
+pub(crate) fn location(place: &Place) -> (&'static str, Value) {
+    let at = place.location.map_or(json!({}), |at| {
+        json!({ "latitude": at.latitude, "longitude": at.longitude, "accuracy": at.accuracy() })
+    });
+    ("Emulation.setGeolocationOverride", at)
+}
+
+/// Has the browser that `agent` describes prefer `language`, and any other
+/// form of it after that, as one set to it does.
+pub(crate) fn speak(agent: &mut Value, language: &str) {
+    agent["acceptLanguage"] = json!(match language.split_once('-') {
+        Some((any, _)) => format!("{language},{any}"),
+        None => language.to_owned(),
+    });
+}
+
+/// Whether a page may ask where it is, in the whole context.
+pub(crate) async fn permit(cdp: &Cdp, context: &str, asked: &SetupPermission) -> Answer<()> {
+    let params = json!({
+        "permission": { "name": "geolocation" },
+        "setting": match asked.state {
+            PermissionState::Granted => "granted",
+            PermissionState::Denied => "denied",
+            PermissionState::Default => "prompt",
+        },
+        "origin": asked.origin,
+        "browserContextId": context,
+    });
+    let set = cdp.call(None, "Browser.setPermission", params).await;
+    set.map(drop).map_err(engine)
+}
+
+/// Why the browser refuses `item`, asked in a page of its own.
+pub(crate) async fn refused(cdp: &Arc<Cdp>, item: &SetupItem) -> Answer<Option<String>> {
+    let (method, params) = match item {
+        SetupItem::Script(script) => return refused_script(cdp, script).await,
+        SetupItem::Timezone(name) => timezone(&Place {
+            timezone: Some(name.clone()),
+            ..Place::default()
+        }),
+        // Chromium takes any tag, and then has `Intl` speak its own language.
+        SetupItem::Language(tag) => {
+            let known = format!(
+                "Intl.DateTimeFormat.supportedLocalesOf({}).length > 0",
+                json!(tag)
+            );
+            let params = json!({ "expression": known, "returnByValue": true });
+            ("Runtime.evaluate", params)
+        }
+        _ => return Ok(None),
+    };
+    let scratch = Scratch::new(cdp).await?;
+    let session = scratch.page().await?;
+    let why = match cdp.call(Some(&session), method, params).await {
+        Err(e) if e.message.contains("Invalid timezone") => {
+            "timezone is not one the browser knows; write it as in Europe/Berlin"
+        }
+        Ok(known) if known["result"]["value"] == false => "language is not one the browser knows",
+        answer => return answer.map(|_| None).map_err(engine),
+    };
+    Ok(Some(why.into()))
+}
+
+/// Why `script` cannot be a setup script.
 ///
 /// It must parse between round and between square brackets. One that closes
 /// the function to go on outside the condition around it has to close the
 /// bracket too, which only one of the two lets it.
-pub(crate) async fn refused(cdp: &Arc<Cdp>, script: &SetupScript) -> Answer<Option<String>> {
+async fn refused_script(cdp: &Arc<Cdp>, script: &SetupScript) -> Answer<Option<String>> {
     let scratch = Scratch::new(cdp).await?;
     let session = scratch.page().await?;
     let enabled = cdp.call(Some(&session), "Runtime.enable", json!({}));

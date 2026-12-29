@@ -23,6 +23,7 @@
 //! clast-browser certificate-hosts add HOST | remove HOST | clear
 //! clast-browser test-setup TAB           # what waits for the tab's next page
 //! clast-browser test-setup TAB add '{"script":{"source":"window.ready = true"}}'  # or - for stdin
+//! clast-browser test-setup TAB add '{"timezone":"Europe/Berlin"}'   # also language, location
 //! clast-browser test-setup TAB remove ID | clear
 //! clast-browser test-sign-in save ORIGIN...  # keeps a test sign-in for another
 //!     # private test workspace; prints its id, all it takes to restore it
@@ -1521,15 +1522,19 @@ async fn run(args: &[&str], action: Option<&str>, file: Option<&Path>) -> Result
             ["emulate-network", t, ..] => c.automation().emulate_network(&tab(t), network).await?,
             ["test-setup", t, change @ ..] => {
                 let (tab, automation) = (tab(t), c.automation());
-                let cookie = matches!(item, Some(SetupItem::Cookie(_)));
+                let set = match item {
+                    Some(SetupItem::Cookie(_)) => Some("cookie"),
+                    Some(SetupItem::LocationPermission(_)) => Some("location permission"),
+                    _ => None,
+                };
                 let setup = match (change, item) {
                     (_, Some(item)) => automation.add_test_setup(&tab, item).await?,
                     (["remove", id], _) => automation.remove_test_setup(&tab, Some(id)).await?,
                     (["clear"], _) => automation.remove_test_setup(&tab, None).await?,
                     _ => automation.list_test_setup(&tab).await?,
                 };
-                if cookie {
-                    println!("cookie set in the workspace");
+                if let Some(set) = set {
+                    println!("{set} set in the workspace");
                 }
                 print!("{}", describe_test_setup(&setup));
             }

@@ -34,7 +34,11 @@ async fn only_a_private_test_workspace_takes_setup() {
     let tab = personal.open_tab(None).await.unwrap();
     let origin = "http://127.0.0.1:3000";
     let cookie = || item(json!({ "cookie": { "origin": origin, "name": "n", "value": "v" } }));
+    let zone = item(json!({ "timezone": "Asia/Tokyo" }));
+    let asks = item(json!({ "location_permission": { "origin": origin, "state": "granted" } }));
     let refused = [
+        personal.automation().add_test_setup(&tab, zone).await,
+        personal.automation().add_test_setup(&tab, asks).await,
         personal.automation().add_test_setup(&tab, cookie()).await,
         personal.automation().remove_test_setup(&tab, None).await,
         personal.automation().list_test_setup(&tab).await,
@@ -52,6 +56,10 @@ async fn only_a_private_test_workspace_takes_setup() {
         json!({ "script": { "source": format!("'{KEY}' '{KEY}'") } }),
         json!({ "script": { "source": format!("x = /{KEY}(/") } }),
         json!({ "cookie": { "origin": "http://127.0.0.1:bad", "name": "n", "value": KEY } }),
+        json!({ "timezone": "Mars/X" }),
+        json!({ "language": "de_DE" }),
+        json!({ "location": { "latitude": 0, "longitude": 181 } }),
+        json!({ "location_permission": { "origin": "http://*.test", "state": "granted" } }),
     ] {
         let refused = private.automation().add_test_setup(&own, item(bad)).await;
         let refused = refused.unwrap_err();
