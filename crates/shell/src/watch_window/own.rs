@@ -376,6 +376,11 @@ impl OwnTabs {
         self.workspace.as_ref()
     }
 
+    /// What came of an open that ended, until it is taken.
+    pub fn arrival(&self) -> Option<&Option<Tab>> {
+        self.arrival.as_ref()
+    }
+
     /// What came of an open that ended since the last call.
     pub fn take_arrival(&mut self) -> Option<Option<Tab>> {
         self.arrival.take()

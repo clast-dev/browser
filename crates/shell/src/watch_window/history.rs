@@ -5,27 +5,27 @@ use std::time::Duration;
 
 use clast_browser_sdk::{Endpoint, HistoryEntry};
 use gpui::{
-    App, Context, Entity, Focusable as _, KeyBinding, SharedString, Subscription, SvgRenderer,
-    Task, Window, actions, div, prelude::*,
+    App, Context, Entity, EventEmitter, FocusHandle, Focusable, KeyBinding, KeyDownEvent,
+    Modifiers, SharedString, Subscription, Task, Window, actions, div, prelude::*,
 };
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 
-use super::browser_window::Back;
+use super::screens::Closed;
 use super::session_list::{NO_ANSWER, failure};
 use crate::history::{Change, change};
 use crate::ui::history::{self, HistoryEvent, HistoryView};
 use crate::ui::theme;
 
-actions!(history_window, [CloseHistory]);
+actions!(history_screen, [CloseHistory]);
 
-const CONTEXT: &str = "HistoryWindow";
+const CONTEXT: &str = "HistoryScreen";
 
 pub(super) fn bind_keys(cx: &mut App) {
     // The search field has a Ctrl+H of its own, which this one outranks as
     // the later binding.
     cx.bind_keys(
-        ["HistoryWindow", "HistoryWindow > Input"]
+        ["HistoryScreen", "HistoryScreen > Input"]
             .map(|context| KeyBinding::new("ctrl-h", CloseHistory, Some(context))),
     );
 }
@@ -61,12 +61,8 @@ async fn answer(
     }
 }
 
-pub(super) struct HistoryWindow {
+pub(super) struct HistoryScreen {
     view: Entity<HistoryView>,
-    endpoint: Endpoint,
-    tasks: tokio::runtime::Handle,
-    svg: SvgRenderer,
-    back: Back,
     /// The keys that opened the screen are still down, and their repeats do
     /// not close it.
     held: bool,
@@ -77,13 +73,15 @@ pub(super) struct HistoryWindow {
     _listener: Task<()>,
 }
 
-impl HistoryWindow {
-    /// `held` says that keys opened it, not the pointer.
+impl EventEmitter<Closed> for HistoryScreen {}
+
+impl HistoryScreen {
+    /// `back` says where closing it leads, and `held` that keys opened it, not
+    /// the pointer.
     pub fn new(
         endpoint: Endpoint,
-        tasks: tokio::runtime::Handle,
-        svg: SvgRenderer,
-        back: Back,
+        tasks: &tokio::runtime::Handle,
+        back: &'static str,
         held: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -91,17 +89,17 @@ impl HistoryWindow {
         window.set_window_title("Clast Browser — History");
         let (asks, asked) = mpsc::unbounded_channel();
         let (answers, mut answered) = mpsc::unbounded_channel();
-        tasks.spawn(answer(endpoint.clone(), asked, answers));
+        tasks.spawn(answer(endpoint, asked, answers));
         let button = history::Back {
-            label: back.label(),
+            label: back,
             shortcut: "Ctrl+H",
         };
         let view = cx.new(|cx| HistoryView::new(button, window, cx));
-        let events = cx.subscribe_in(&view, window, |host, _, event, window, cx| match event {
+        let events = cx.subscribe(&view, |host, _, event, cx| match event {
             HistoryEvent::Ask(change, text) => {
                 host.asks.send((change.clone(), text.clone())).ok();
             }
-            HistoryEvent::Close => host.close(window, cx),
+            HistoryEvent::Close => cx.emit(Closed),
         });
         let listener = cx.spawn(async move |this, cx| {
             while let Some(entries) = answered.recv().await {
@@ -115,15 +113,20 @@ impl HistoryWindow {
         asks.send((Change::None, None)).ok();
         Self {
             view,
-            endpoint,
-            tasks,
-            svg,
-            back,
             held,
             asks,
             error: None,
             _events: events,
             _listener: listener,
+        }
+    }
+
+    /// The same key beside the screen, where the bound one does not reach.
+    pub fn key_down(event: &KeyDownEvent, cx: &mut Context<Self>) {
+        let stroke = &event.keystroke;
+        if stroke.key == "h" && stroke.modifiers == Modifiers::control() && !event.is_held {
+            cx.emit(Closed);
+            cx.stop_propagation();
         }
     }
 
@@ -133,14 +136,15 @@ impl HistoryWindow {
         self.error = entries.err().map(Into::into);
         cx.notify();
     }
+}
 
-    fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (endpoint, tasks) = (self.endpoint.clone(), self.tasks.clone());
-        (self.back).open(endpoint, tasks, self.svg.clone(), window, cx);
+impl Focusable for HistoryScreen {
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        self.view.focus_handle(cx)
     }
 }
 
-impl Render for HistoryWindow {
+impl Render for HistoryScreen {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let toolbar = self
             .view
@@ -149,13 +153,10 @@ impl Render for HistoryWindow {
             .size_full()
             .flex()
             .flex_col()
-            .bg(theme::BG)
-            .text_color(theme::FG)
-            .text_size(theme::ui(theme::TEXT_SM))
             .key_context(CONTEXT)
-            .on_action(cx.listener(|host, _: &CloseHistory, window, cx| {
+            .on_action(cx.listener(|host, _: &CloseHistory, _, cx| {
                 if !host.held {
-                    host.close(window, cx);
+                    cx.emit(Closed);
                 }
             }))
             .on_key_up(cx.listener(|host, _, _, _| host.held = false))

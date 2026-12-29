@@ -6,13 +6,13 @@ use std::time::Duration;
 
 use clast_browser_sdk::{Endpoint, Stats};
 use gpui::{
-    Context, Entity, Focusable as _, KeyDownEvent, Modifiers, SharedString, Subscription,
-    SvgRenderer, Task, Window, div, prelude::*,
+    App, Context, Entity, EventEmitter, FocusHandle, Focusable, KeyDownEvent, Modifiers,
+    SharedString, Subscription, Task, Window, div, prelude::*,
 };
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 
-use super::browser_window::Back;
+use super::screens::Closed;
 use super::session_list::{NO_ANSWER, failure};
 use crate::sessions::POLL_EVERY;
 use crate::ui::theme;
@@ -61,12 +61,9 @@ async fn measure(endpoint: Endpoint, updates: mpsc::UnboundedSender<Update>) {
     }
 }
 
-pub(super) struct UsageWindow {
+pub(super) struct UsageScreen {
     view: Entity<UsageView>,
     endpoint: Endpoint,
-    tasks: tokio::runtime::Handle,
-    svg: SvgRenderer,
-    back: Back,
     /// Why the last read failed.
     error: Option<SharedString>,
     /// Why the gauge's options are not kept.
@@ -75,12 +72,18 @@ pub(super) struct UsageWindow {
     _listener: Task<()>,
 }
 
-impl UsageWindow {
+impl EventEmitter<Closed> for UsageScreen {}
+
+impl Focusable for UsageScreen {
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        self.view.focus_handle(cx)
+    }
+}
+
+impl UsageScreen {
     pub fn new(
         endpoint: Endpoint,
-        tasks: tokio::runtime::Handle,
-        svg: SvgRenderer,
-        back: Back,
+        tasks: &tokio::runtime::Handle,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -95,8 +98,8 @@ impl UsageWindow {
             view.closes = true;
             view
         });
-        let events = cx.subscribe_in(&view, window, |host, _, event, window, cx| match event {
-            UsageEvent::Toggle => host.close(window, cx),
+        let events = cx.subscribe(&view, |host, _, event, cx| match event {
+            UsageEvent::Toggle => cx.emit(Closed),
             UsageEvent::Save(options) => {
                 if let Some(dir) = &host.endpoint.state_dir {
                     let failed = options.save(dir).err();
@@ -119,9 +122,6 @@ impl UsageWindow {
         Self {
             view,
             endpoint,
-            tasks,
-            svg,
-            back,
             error: None,
             unsaved: None,
             _events: events,
@@ -144,13 +144,22 @@ impl UsageWindow {
         }
     }
 
-    fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (endpoint, tasks) = (self.endpoint.clone(), self.tasks.clone());
-        (self.back).open(endpoint, tasks, self.svg.clone(), window, cx);
+    pub fn key_down(event: &KeyDownEvent, cx: &mut Context<Self>) {
+        let stroke = &event.keystroke;
+        let closes = match stroke.key.as_str() {
+            "escape" => !stroke.modifiers.modified(),
+            "u" => stroke.modifiers == Modifiers::control(),
+            _ => false,
+        };
+        // The keys that opened the screen may still be down.
+        if closes && !event.is_held {
+            cx.emit(Closed);
+            cx.stop_propagation();
+        }
     }
 }
 
-impl Render for UsageWindow {
+impl Render for UsageScreen {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let gauge = self
             .view
@@ -159,22 +168,6 @@ impl Render for UsageWindow {
             .size_full()
             .flex()
             .flex_col()
-            .bg(theme::BG)
-            .text_color(theme::FG)
-            .text_size(theme::ui(theme::TEXT_SM))
-            .on_key_down(cx.listener(|host, event: &KeyDownEvent, window, cx| {
-                let stroke = &event.keystroke;
-                let closes = match stroke.key.as_str() {
-                    "escape" => !stroke.modifiers.modified(),
-                    "u" => stroke.modifiers == Modifiers::control(),
-                    _ => false,
-                };
-                // The keys that opened the screen may still be down.
-                if closes && !event.is_held {
-                    host.close(window, cx);
-                    cx.stop_propagation();
-                }
-            }))
             .child(
                 div()
                     .flex_none()
@@ -214,73 +207,42 @@ impl Render for UsageWindow {
 
 #[cfg(test)]
 mod tests {
-    use gpui::{Keystroke, TestAppContext, VisualTestContext};
-    use gpui_component::Root;
+    use gpui::{TestAppContext, VisualTestContext};
 
     use super::super::leave::Target;
-    use super::super::shown;
+    use super::super::screens::Screen;
+    use super::super::screens::tests::{press, start_page};
+    use super::super::tests::frame;
     use super::*;
 
-    /// The screen of a window whose service never answers: nothing drives
-    /// the runtime.
-    fn open(
-        cx: &mut TestAppContext,
-        state: &std::path::Path,
-    ) -> (Entity<UsageWindow>, gpui::AnyWindowHandle) {
-        cx.update(crate::ui::init);
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .build()
-            .unwrap();
-        let endpoint = Endpoint {
-            socket: state.join("none"),
-            state_dir: Some(state.to_owned()),
-            token: None,
-            host_token: None,
-        };
-        let svg = cx.update(|cx| cx.svg_renderer());
-        let mut opened = None;
-        let window = cx.add_window(|window, cx| {
-            let tasks = runtime.handle().clone();
-            let back = Back {
-                to: Target::Home,
-                selected: None,
-            };
-            let view = cx.new(|cx| UsageWindow::new(endpoint, tasks, svg, back, window, cx));
-            opened = Some(view.clone());
-            Root::new(view, window, cx)
-        });
-        // Its handle outlives this function.
-        std::mem::forget(runtime);
-        (opened.unwrap(), window.into())
+    fn usage(cx: &mut VisualTestContext) -> Option<Entity<UsageScreen>> {
+        let frame = frame(cx);
+        frame.read_with(cx, |frame, _| match &frame.screen.as_ref()?.screen {
+            Screen::Usage(view) => Some(view.clone()),
+            _ => None,
+        })
     }
 
-    fn press(cx: &mut VisualTestContext, keys: &'static str, is_held: bool) {
-        cx.simulate_event(KeyDownEvent {
-            keystroke: Keystroke::parse(keys).unwrap(),
-            is_held,
-            prefer_character_input: false,
+    fn open(cx: &mut VisualTestContext) -> Entity<UsageScreen> {
+        frame(cx).update_in(cx, |frame, window, cx| {
+            frame.go_to(Target::Usage, window, cx);
         });
         cx.run_until_parked();
-    }
-
-    fn is_open(cx: &mut VisualTestContext) -> bool {
-        cx.update(|window, cx| {
-            let root = window.root::<Root>().flatten().unwrap();
-            shown::<UsageWindow>(root.into(), cx).is_some()
-        })
+        usage(cx).unwrap()
     }
 
     #[gpui::test]
     fn the_keys_that_open_the_screen_close_it_only_when_pressed_again(cx: &mut TestAppContext) {
+        let state = tempfile::tempdir().unwrap();
+        let window = start_page(cx, state.path());
+        let cx = &mut VisualTestContext::from_window(window, cx);
         for keys in ["ctrl-u", "escape"] {
-            let state = tempfile::tempdir().unwrap();
-            let (_, window) = open(cx, state.path());
-            let cx = &mut VisualTestContext::from_window(window, cx);
+            open(cx);
             press(cx, "ctrl-u", true);
             press(cx, "u", false);
-            assert!(is_open(cx), "a repeat, and U alone");
+            assert!(usage(cx).is_some(), "a repeat, and U alone");
             press(cx, keys, false);
-            assert!(!is_open(cx), "{keys}");
+            assert!(usage(cx).is_none(), "{keys}");
         }
     }
 
@@ -290,8 +252,9 @@ mod tests {
         // A folder in the place of the file.
         let file = state.path().join("usage-indicator");
         std::fs::create_dir(&file).unwrap();
-        let (view, window) = open(cx, state.path());
+        let window = start_page(cx, state.path());
         let cx = &mut VisualTestContext::from_window(window, cx);
+        let view = open(cx);
         press(cx, "3", false);
         let stats: Stats = serde_json::from_value(serde_json::json!({"sessions": []})).unwrap();
         view.update(cx, |host, cx| {
