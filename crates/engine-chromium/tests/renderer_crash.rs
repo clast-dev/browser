@@ -9,8 +9,8 @@ use std::time::Duration;
 use clast_browser_engine::request_rules::RuleChange;
 use clast_browser_engine::test_setup::SetupChange;
 use clast_browser_engine::{
-    Area, Context, DeviceEmulation, DriveInput, Engine, EngineError, PageScriptValue, TabId, Touch,
-    UserAgent, Viewport,
+    Area, Context, DeviceEmulation, DriveInput, Engine, EngineError, NetworkConditions,
+    NetworkState, PageScriptValue, TabId, Touch, UserAgent, Viewport,
 };
 use clast_browser_engine_chromium::{Chromium, LaunchOptions, default_cache_dir, ensure_chrome};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -402,6 +402,46 @@ async fn a_device_outlives_a_crash_but_not_a_refused_change_of_it() {
     let page = context.locate(&tab, "body").await.unwrap().unwrap().r#ref;
     context.click(&tab, &page).await.unwrap();
     assert_eq!(context.tab_info(&tab).await.unwrap().title, "mouse");
+}
+
+/// #623: a crashed tab takes no other network, and its next page has the one
+/// it was on, also when it is the same page again.
+#[tokio::test]
+async fn an_offline_tab_stays_so_after_a_crash() {
+    let chromium = launch().await;
+    let context = chromium.create_context().await.unwrap();
+    let url = format!("http://127.0.0.1:{}/", serve().await);
+    let on = |state| NetworkConditions {
+        state,
+        ..Default::default()
+    };
+    let (offline, online) = (on(NetworkState::Offline), on(NetworkState::Online));
+    // They need no network, so they bring a renderer back.
+    let pages = ["one", "two"].map(|title| format!("data:text/html,<title>{title}</title>"));
+    for next in &pages {
+        let tab = context.open_tab(Some(&pages[0])).await.unwrap();
+        context.emulate_network(&tab, offline).await.unwrap();
+        // At once: Chromium has yet to report the crash.
+        kill_renderers(&chromium);
+        let refused = context.emulate_network(&tab, online).await;
+        assert!(
+            matches!(refused, Err(EngineError::PageCrashed)),
+            "{refused:?}"
+        );
+        past_the_crash(async || context.navigate(&tab, next).await).await;
+        let within = Duration::from_secs(5);
+        let read = "navigator.onLine";
+        let (_, said) = context.run_page_script(&tab, read, within).await.unwrap();
+        assert!(
+            matches!(&said, PageScriptValue::Returned(v) if v == false),
+            "{next}: {said:?}"
+        );
+        let gone = context.navigate(&tab, &url).await.unwrap_err();
+        assert!(gone.to_string().contains("INTERNET_DISCONNECTED"), "{gone}");
+        context.emulate_network(&tab, online).await.unwrap();
+        context.navigate(&tab, &url).await.unwrap();
+        context.close_tab(&tab).await.unwrap();
+    }
 }
 
 /// #617: rules outlive a crash, and a crashed tab holds up no change of them

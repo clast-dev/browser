@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 mod accessibility;
 mod capability;
 mod certificate_hosts;
+mod network_conditions;
 mod request_rules;
 pub mod settings;
 mod site_brief;
@@ -31,6 +32,7 @@ pub use app_requests::{
     AppAnswer, AppRequestEnd, AppWant, Download, DownloadState, FileActivity, FileOutcome,
 };
 pub use certificate_hosts::{CertificateHosts, MAX_CERTIFICATE_HOSTS};
+pub use network_conditions::{MAX_KBPS, MAX_LATENCY_MS, NetworkConditions, NetworkState};
 pub use request_rules::{
     MAX_REQUEST_RULES, MAX_RULE_BODY, MAX_RULE_HEADER_VALUE, MAX_RULE_HEADERS, MAX_RULE_URL,
     MockResponse, ModifyRequest, REQUEST_RULE_FORM, RequestAction, RequestRule, RequestRules,
@@ -2276,6 +2278,15 @@ pub enum Op {
         preset: Option<String>,
         #[serde(flatten)]
         device: DeviceEmulation,
+    },
+    /// Puts the tab offline, on a slow connection or back online (#623), in
+    /// place of what it was on. Only in a private test workspace: elsewhere
+    /// [`ErrorCode::Forbidden`]. Conditions that cannot be
+    /// ([`NetworkConditions::checked`]) are refused and change nothing.
+    EmulateNetwork {
+        tab: String,
+        #[serde(flatten)]
+        network: NetworkConditions,
     },
     /// Adds what the tab's next documents start with ([`SetupItem`]), or
     /// sets a cookie in the workspace. Only in a private test workspace:

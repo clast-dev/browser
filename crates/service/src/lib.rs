@@ -4332,6 +4332,12 @@ impl Service {
             );
             return (Err(denied), None);
         }
+        if !ws.private_test && matches!(op, Op::EmulateNetwork { .. }) {
+            let denied = forbidden(
+                "a tab goes offline or slow only in a private test workspace; start one with `clast-browser mcp --unattended` or `clast-browser workspace --unattended`",
+            );
+            return (Err(denied), None);
+        }
         // Not for a feature or an app either: a saved sign-in outlives their
         // grant.
         if !(ws.private_test && matches!(access, Access::Agent | Access::Resumed))
@@ -4434,6 +4440,11 @@ impl Service {
         }
         if let Op::EmulateDevice { preset, device, .. } = &op
             && let Err(why) = device.with_preset(preset.as_deref())
+        {
+            return (Err(err(ErrorCode::BadRequest, &why)), None);
+        }
+        if let Op::EmulateNetwork { network, .. } = &op
+            && let Err(why) = network.checked()
         {
             return (Err(err(ErrorCode::BadRequest, &why)), None);
         }
@@ -5496,6 +5507,11 @@ impl Service {
                     .with_preset(preset.as_deref())
                     .map_err(|why| err(ErrorCode::BadRequest, &why))?;
                 ws.emulate_device(&tab, size, device).await.map_err(fail)?;
+                Ok(Reply::Done)
+            }
+            Op::EmulateNetwork { tab, network } => {
+                let changed = ws.emulate_network(&TabId(tab), network).await;
+                changed.map_err(fail)?;
                 Ok(Reply::Done)
             }
             Op::AddTestSetup { tab, item } => {
@@ -11955,6 +11971,7 @@ fn tab_of(op: &mut Op) -> Option<&mut String> {
         | Op::EmulateMedia { tab, .. }
         | Op::RunPageScript { tab, .. }
         | Op::EmulateDevice { tab, .. }
+        | Op::EmulateNetwork { tab, .. }
         | Op::AddTestSetup { tab, .. }
         | Op::RemoveTestSetup { tab, .. }
         | Op::ListTestSetup { tab }
@@ -12203,6 +12220,7 @@ fn needs_page(op: &Op) -> Option<&str> {
         | Op::ListTestSetup { .. }
         | Op::RemoveTestSetup { .. }
         | Op::AddTestSetup { .. }
+        | Op::EmulateNetwork { .. }
         | Op::AddRequestRule { .. }
         | Op::RemoveRequestRules { .. }
         | Op::ListRequestRules { .. }
@@ -12355,6 +12373,7 @@ fn capability(op: &Op) -> Option<Capability> {
         | Op::ListCertificateHosts => Capability::LocalCertificates,
         Op::RunPageScript { .. } => Capability::RunPageScript,
         Op::EmulateDevice { .. } => Capability::EmulateDevice,
+        Op::EmulateNetwork { .. } => Capability::EmulateNetwork,
         Op::AddTestSetup { .. } | Op::RemoveTestSetup { .. } | Op::ListTestSetup { .. } => {
             Capability::TestSetup
         }
