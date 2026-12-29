@@ -2609,6 +2609,119 @@ async fn a_tab_knows_that_it_loads_and_a_person_can_stop_it() {
     loads(&context, &tab, false, false).await;
 }
 
+/// A page with one link in each row of 40 pixels, and a button that counts its
+/// presses in the title. `/away` redirects to another app.
+async fn page_with_links(links: &[&str]) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let rows: String = links
+        .iter()
+        .map(|link| format!("<div style='height:40px'>{link}</div>"))
+        .collect();
+    let page = format!(
+        "<title>0</title><style>body{{margin:0}}a{{display:block;height:40px}}\
+         iframe{{border:0;height:40px}}</style>{rows}<button style='height:40px' \
+         onclick='document.title = ++document.title'>Count</button>"
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let mut request = [0; 4096];
+            let read = stream.read(&mut request).await.unwrap_or(0);
+            let response = if request[..read].starts_with(b"GET /away ") {
+                "HTTP/1.1 302 Found\r\nlocation: myapp://done?code=1\r\n\
+                 content-length: 0\r\nconnection: close\r\n\r\n"
+                    .to_owned()
+            } else {
+                format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\n\
+                     content-length: {}\r\nconnection: close\r\n\r\n{page}",
+                    page.len()
+                )
+            };
+            let _ = stream.write_all(response.as_bytes()).await;
+        }
+    });
+    origin
+}
+
+/// #1114: Firefox asked which app opens a mail address, in a dialog nobody saw,
+/// and the tab waited for a page that never came.
+#[tokio::test]
+async fn a_link_to_another_app_leaves_the_tab_its_input() {
+    // `mailto:` aside, Firefox asks only when there is an app for the link. So
+    // the test runs itself again with one for `tel:`.
+    const APPS: &str = "CLAST_TEST_APPS";
+    let Some(apps) = std::env::var_os(APPS) else {
+        let apps = tempfile::tempdir().unwrap();
+        std::fs::create_dir(apps.path().join("applications")).unwrap();
+        let called = apps.path().join("called");
+        let entry = format!(
+            "[Desktop Entry]\nType=Application\nName=Caller\n\
+             Exec=sh -c \"touch '{}'\" caller %u\nMimeType=x-scheme-handler/tel;\n",
+            called.display()
+        );
+        std::fs::write(apps.path().join("applications/caller.desktop"), entry).unwrap();
+        let default = "[Default Applications]\nx-scheme-handler/tel=caller.desktop\n";
+        std::fs::write(apps.path().join("mimeapps.list"), default).unwrap();
+        let test = "a_link_to_another_app_leaves_the_tab_its_input";
+        let again = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args([test, "--exact", "--nocapture"])
+            .env(APPS, apps.path())
+            .env("XDG_CONFIG_HOME", apps.path())
+            .env("XDG_DATA_HOME", apps.path())
+            .kill_on_drop(true)
+            .status();
+        // The first run of all may download Firefox.
+        let again = tokio::time::timeout(Duration::from_secs(300), again).await;
+        assert!(again.expect("the test ends").unwrap().success());
+        assert!(apps.path().join("done").exists(), "no test ran");
+        return;
+    };
+    let apps = std::path::PathBuf::from(apps);
+    let firefox = firefox().await;
+    let context = firefox.create_context().await.unwrap();
+    let links = [
+        ("<a href='mailto:a@a.test'>Mail</a>", "mailto"),
+        ("<a href='tel:123'>Call</a>", "tel"),
+        ("<a href='news:a.test'>News</a>", "news"),
+        (
+            "<iframe srcdoc=\"<style>body{margin:0}a{display:block;height:40px}</style>\
+             <a href='sms:123'>Text</a>\"></iframe>",
+            "sms",
+        ),
+        ("<a href='/away'>Redirect</a>", "myapp"),
+        ("<a target='_blank' href='irc:a.test'>Tab</a>", "irc"),
+    ];
+    let origin = page_with_links(&links.map(|(link, _)| link)).await;
+    let tab = context.open_tab(Some(&origin)).await.unwrap();
+    let count = links.len() as f64 * 40.0 + 20.0;
+    for (row, (link, scheme)) in links.into_iter().enumerate() {
+        let wanted = format!("Not opened: a {scheme}: link. Links to other apps are off.");
+        press(&context, &tab, [10.0, row as f64 * 40.0 + 20.0], 1).await;
+        // A new tab stays empty, and has the message.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let (last, told) = loop {
+            let last = context.tab_ids().pop().unwrap();
+            let console = context.console(&last).await.unwrap().entries;
+            if let Some(told) = console.into_iter().find(|entry| entry.text == wanted) {
+                break (last, told);
+            }
+            assert!(std::time::Instant::now() < deadline, "{link} logs nothing");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert_eq!(told.level, Level::Warning);
+        for tab in [&tab, &last] {
+            assert!(!context.loading(tab).await.unwrap(), "{link}");
+        }
+        press(&context, &tab, [10.0, count], 1).await;
+        title(&context, &tab, &(row + 1).to_string()).await;
+    }
+    assert_eq!(context.tab_ids().len(), 2);
+    assert!(!apps.join("called").exists(), "the app started");
+    std::fs::write(apps.join("done"), "").unwrap();
+}
+
 /// The bar Firefox tells of a refused popup in would resize the page.
 #[tokio::test]
 async fn a_refused_popup_leaves_the_page_its_size() {
