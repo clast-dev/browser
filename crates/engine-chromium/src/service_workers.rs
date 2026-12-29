@@ -200,11 +200,17 @@ impl ServiceWorkers {
         let changed = std::mem::replace(&mut self.watched, watch) != watch;
         if !watch {
             self.left.clear();
-            // The browser would stay attached, and not say so the next time. With
-            // the last session goes what a worker that stopped was told, too.
-            for (session, of) in self.sessions.drain() {
-                commands.push((of.page, detach(&session)));
-            }
+            // The browser would stay attached, and not say so the next time. It
+            // leaves a worker that stopped by itself, and what that was told goes
+            // with it. One that starts again already keeps it, so its session
+            // stays until it is told the last.
+            self.sessions.retain(|session, of| {
+                let late = of.told != of.due;
+                if !late {
+                    commands.push((of.page.clone(), detach(session)));
+                }
+                late
+            });
         }
         (commands, changed.then_some(watch))
     }
@@ -316,6 +322,26 @@ mod tests {
         ];
         assert_eq!((told, watch), (expected.to_vec(), Some(false)));
         assert!(!workers.has("own") && !workers.has("of-page"));
+    }
+
+    /// It may be on its way back with what it was told, and hears nothing yet.
+    #[test]
+    fn a_worker_that_starts_as_the_last_tab_goes_online_is_told_before_it_is_left() {
+        let mut workers = ServiceWorkers::default();
+        workers.settle(&page(NetworkState::Offline));
+        workers.attached("own", &worker(), None, false);
+        workers.attached("of-page", &worker(), Some("P"), false);
+        workers.settle(&page(NetworkState::Offline));
+        workers.connected("own");
+        workers.stopped("own");
+        let (told, watch) = workers.settle(&page(NetworkState::Online));
+        assert_eq!(sent(&told), [("P", "Target.detachFromTarget", false)]);
+        assert_eq!(watch, Some(false));
+        let told = workers.connected("own");
+        assert_eq!(sent(&told)[0], ("own", network_conditions::REQUESTS, false));
+        let (told, _) = workers.settle(&page(NetworkState::Online));
+        assert_eq!(sent(&told), [("", "Target.detachFromTarget", false)]);
+        assert!(!workers.has("own"));
     }
 
     #[test]
