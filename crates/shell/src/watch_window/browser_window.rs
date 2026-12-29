@@ -912,8 +912,6 @@ impl BrowserWindow {
             let tabs = page.tabs.as_deref().unwrap_or_default();
             let watched = sessions::canonical(&page.tab.0);
             let next = session_tabs::neighbor(tabs, &watched, forward);
-            // A notice moves the page, so not under a press in it.
-            let next = next.filter(|_| page.press.is_none());
             if let Some(tab) = next.map(|tab| Tab(tab.id.clone())) {
                 let target = Target::Tab(page.link.clone().into(), tab);
                 self.go_to(target, window, cx);
@@ -1241,8 +1239,14 @@ impl BrowserWindow {
             return;
         }
         cx.stop_propagation();
-        // One press is one tab.
-        if event.is_held {
+        // One press is one tab. A notice moves the agent's page, so not while
+        // the mouse holds something in it. After a click of another button the
+        // window can miss the release, and then the keys would stay dead.
+        let drags = agent.is_some_and(|page| {
+            let press = page.read(cx).press.as_ref();
+            press.is_some_and(|press| !press.other_button_released)
+        });
+        if event.is_held || drags {
             return;
         }
         match (stroke.key.as_str(), forward, address) {
@@ -3387,6 +3391,34 @@ mod tests {
         window.change(|frame| frame.tabs.tab_mut("t0").unwrap().url = "about:blank".into());
         assert!(window.shows_home());
         assert_eq!(goes(&mut window), [true; 2]);
+    }
+
+    #[gpui::test]
+    fn no_shortcut_moves_the_page_under_a_drag(cx: &mut TestAppContext) {
+        let mut window = open(cx, &[ONE]);
+        let page = window.watch("t1");
+        page.update(window.cx, |page, _| {
+            let tabs = ["t1", "t2"].map(|id| SessionTab::new(id, id, "http://agent.test/"));
+            page.tabs = Some(tabs.into());
+        });
+        let _line = window.drive(&page, "http://agent.test/");
+        for keys in ["ctrl-t", "ctrl-,", "ctrl-tab"] {
+            // Held, held with another button released since, and not held.
+            for (other_button_released, acts) in
+                [(Some(false), false), (Some(true), true), (None, true)]
+            {
+                let press =
+                    other_button_released.map(|other_button_released| super::super::LeftPress {
+                        count: 1,
+                        other_button_released,
+                    });
+                page.update(window.cx, |page, _| page.press = press);
+                window.cx.simulate_keystrokes(keys);
+                let offers = page.read_with(window.cx, |page, _| page.hand_back_offer.is_some());
+                assert_eq!(offers, acts, "{keys} {other_button_released:?}");
+                page.update(window.cx, |page, _| page.clear_stay_notice());
+            }
+        }
     }
 
     #[gpui::test]
