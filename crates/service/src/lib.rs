@@ -1714,8 +1714,11 @@ impl Service {
         let mut since = Instant::now();
         loop {
             tick.tick().await;
+            let sessions = self.session_ids().await;
+            // Read last: a client can connect during the wait above, and an
+            // exit now would close its connection.
             let clients = self.clients.load(std::sync::atomic::Ordering::Relaxed);
-            if clients > 0 || !self.session_ids().await.is_empty() {
+            if clients > 0 || !sessions.is_empty() {
                 since = Instant::now();
             } else if since.elapsed() >= idle {
                 return;
@@ -12591,6 +12594,36 @@ fn resume<W>(
 
 #[cfg(test)]
 mod tests {
+    /// A client can connect while the check waits for the grants. The
+    /// service would drop its connection by exiting.
+    #[tokio::test]
+    async fn a_client_that_connects_during_the_last_check_keeps_the_service() {
+        use super::{Connected, Service};
+        use clast_browser_engine_fake::FakeEngine;
+        use std::time::Duration;
+
+        let files = tempfile::tempdir().unwrap();
+        let (service, _) = Service::new(FakeEngine, files.path().to_path_buf());
+        let idle = Duration::from_millis(40);
+        let grants = service.grants.write().await;
+        let mut unused = std::pin::pin!(service.clone().exit_when_unused(idle));
+        // Its first poll waits for the grants, and `idle` passes meanwhile.
+        assert!(
+            tokio::time::timeout(idle * 2, &mut unused).await.is_err(),
+            "the check waits for the grants"
+        );
+        let client = Connected::count(&service.clients);
+        drop(grants);
+        assert!(
+            tokio::time::timeout(idle * 5, &mut unused).await.is_err(),
+            "the service exits with a client connected"
+        );
+        drop(client);
+        tokio::time::timeout(Duration::from_secs(10), unused)
+            .await
+            .expect("the service exits once the client is gone");
+    }
+
     #[tokio::test]
     async fn overlay_refuses_a_tab_share_grant_in_a_local_workspace() {
         use super::{
