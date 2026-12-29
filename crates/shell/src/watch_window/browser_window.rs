@@ -2805,6 +2805,9 @@ mod tests {
         let select = TabCommand::Select(Tab("t2".into()));
         assert_eq!(window.asked.commands(), [select]);
         assert_eq!(window.address(), "three", "at once");
+        // Another screen before the tab is there.
+        window.cx.simulate_keystrokes("ctrl-, escape");
+        assert_eq!(window.address(), "three", "again");
         window.cx.simulate_input("+");
         window.change(|_| {});
         window.change(|frame| assert!(frame.tabs.select(&Tab("t2".into()))));

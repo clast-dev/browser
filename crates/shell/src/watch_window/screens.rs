@@ -242,7 +242,8 @@ impl BrowserWindow {
         (kept && (prefix.is_some() || !text.is_empty())).then(|| Typed {
             prefix,
             text,
-            tab: self.shown.clone(),
+            // One on its way back is not on show yet.
+            tab: self.drafted.as_ref().or(self.shown.as_ref()).cloned(),
             expecting: self.expecting,
         })
     }
