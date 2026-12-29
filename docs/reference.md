@@ -1344,8 +1344,11 @@ back.
   still load.
 - **`slow`:** needs at least one limit. `latency_ms` (1 to 60000) is how long
   each request waits for its answer at least. `download_kbps` and `upload_kbps`
-  (1 to 10000000) are kilobits per second; the requests of one page, frame of
-  another site or worker share them. What you leave out has no limit.
+  (1 to 10000000) are kilobits per second, which the page's requests share, those
+  of its workers included. A frame of another site can have a share of its own.
+  What you leave out has no limit.
+- **Requests under way** are not cut off by `offline`: they finish. One that only
+  waits for its `latency_ms` goes on at once when the tab changes.
 - **Refused:** a limit out of range, or one with `online` or `offline`, is
   `bad_request` and changes nothing. An ordinary workspace answers `forbidden`, an
   engine without the `emulate_network` capability `unsupported`. A page that has
@@ -1355,15 +1358,19 @@ back.
   workers, from the first request of each. Not shared workers, nor WebSockets that
   were open before. A frame of another site can still read `navigator.onLine` as
   true while its requests fail.
-- **Other tabs** keep their network, with one exception: the tabs of a site in one
-  workspace share its service worker, so its own requests fail for all of them.
-  Chromium keeps `navigator.onLine` for each process: a tab that shares the page's,
-  such as its popup of the same site, can read false too. Use a second workspace
-  for a tab that must not notice.
+- **Service workers:** the tabs of a site in one workspace share its service
+  worker, so its own requests fail or slow down for all of them. When two of these
+  tabs are slow, the limits that were set first apply to it.
+- **Other tabs** keep their network otherwise, but Chromium keeps
+  `navigator.onLine` for each process. A page's popup of the same site shares the
+  page's, unless it opened with `noopener`. It can read false as well, and when it
+  navigates or closes the offline page reads true again and gets an `online`
+  event, while its requests still fail. The same call again sets it right. Use a
+  second workspace for a tab that must not notice.
 - **Lifetime:** until the next change or until the tab closes, through navigations,
-  a crash and an idle unload. A change to an unloaded tab does not load it, and an
-  unloaded tab that is offline cannot load until it is back online. A tab the page
-  opens starts online.
+  a crash and an idle unload. A change to an unloaded tab does not load it. An
+  unloaded tab that is offline comes back as the browser's error page: go online,
+  then navigate. A tab the page opens starts online.
 
 Journal events record the call, but `journal save` cannot replay it yet.
 
