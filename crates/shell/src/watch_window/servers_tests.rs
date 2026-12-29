@@ -701,6 +701,8 @@ fn no_way_leads_to_a_server_that_is_off_the_list(cx: &mut TestAppContext) {
     });
     let link = watched.read_with(person.cx, |view, _| view.link.clone());
     person.press("ctrl-,");
+    let settings = (person.frame()).read_with(person.cx, |view, _| view.screen.is_some());
+    assert!(settings);
     drop(watched);
     person.servers.update(person.cx, |servers, cx| {
         let id = servers.id_of(&one.name).unwrap();

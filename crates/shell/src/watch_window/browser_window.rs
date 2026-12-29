@@ -21,7 +21,7 @@ use super::composing::Place;
 use super::files::Files;
 use super::leave::{HandedBack, Target};
 use super::own::{self, OwnTabs};
-use super::screens::Open;
+use super::screens::{Open, Typed};
 use super::session_list::{self, Connection};
 use super::{Link, WatchWindow, content_size, hint, session_tabs};
 use crate::address_prefix::Prefix;
@@ -84,12 +84,14 @@ pub(super) struct BrowserWindow {
     pub(super) showing: Showing,
     /// Settings, History or Usage over the start page, which is on show then.
     pub(super) screen: Option<Open>,
+    /// What the person typed before a screen, until its tab is on show again.
+    pub(super) unsent: Option<Typed>,
     /// The person's tab on show, and its page once it has one to show.
     pub(super) shown: Option<Tab>,
     pub(super) page: Option<Entity<WatchWindow>>,
     /// The person chose this one of their tabs while the window showed
     /// something else, and it is not on show among theirs yet.
-    wanted: Option<Tab>,
+    pub(super) wanted: Option<Tab>,
     /// A tab the person asked for is on its way. The start page shows for it
     /// already.
     pub(super) expecting: bool,
@@ -227,8 +229,16 @@ impl BrowserWindow {
             }),
         ];
         let (asks, listener) = session_list::listen(&endpoint, &tasks, cx);
+        let focus = cx.focus_handle();
+        // A press beside a screen, on nothing that takes the keys. They stay.
+        cx.on_focus(&focus, window, |view, window, cx| {
+            if let Some(open) = &view.screen {
+                open.focus(window, cx);
+            }
+        })
+        .detach();
         let mut view = Self {
-            focus: cx.focus_handle(),
+            focus,
             endpoint,
             tasks,
             svg,
@@ -239,6 +249,7 @@ impl BrowserWindow {
             files,
             showing: Showing::Home,
             screen: None,
+            unsent: None,
             shown: None,
             page: None,
             wanted: None,
@@ -377,7 +388,7 @@ impl BrowserWindow {
     /// Lets go of what the page area shows, for the start page. The person's
     /// tabs stay open, and the list marks the session they leave.
     pub(super) fn leave(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.screen = None;
+        (self.screen, self.unsent) = (None, None);
         self.agent_events.clear();
         match std::mem::replace(&mut self.showing, Showing::Home) {
             Showing::Home => {}
@@ -654,6 +665,7 @@ impl BrowserWindow {
         self.refresh_suggestions(SuggestionUpdate::Refresh, cx);
         let shown = self.shown.clone().filter(|_| !self.expecting);
         self.files.update(cx, |files, cx| files.show(shown, cx));
+        self.type_again(window, cx);
         cx.notify();
     }
 
@@ -665,7 +677,7 @@ impl BrowserWindow {
         }
     }
 
-    fn sync_home(&self, cx: &mut Context<Self>) {
+    pub(super) fn sync_home(&self, cx: &mut Context<Self>) {
         let own = self.own.read(cx);
         // The service finds the sites for the person's own workspace alone.
         if !own.is_started() {
@@ -1577,8 +1589,9 @@ mod tests {
     use super::super::files::News;
     use super::super::leave::CLOSED_MEANWHILE;
     use super::super::own::tests::Asked;
+    use super::super::screens::Screen;
     use super::super::session_tabs::SessionTab;
-    use super::super::tests::{asked, empty_page};
+    use super::super::tests::{asked, empty_page, frame};
     use super::super::{Connection, Control, Feed};
     use super::*;
     use crate::search_engines::{self, Fields};
@@ -1682,6 +1695,17 @@ mod tests {
         fn address(&mut self) -> String {
             self.view.read_with(self.cx, |view, cx| {
                 view.address.read(cx).text(cx).to_string()
+            })
+        }
+
+        fn screen(&mut self) -> &'static str {
+            self.view.read_with(self.cx, |view, _| {
+                match view.screen.as_ref().map(|open| &open.screen) {
+                    Some(Screen::Settings(_)) => "settings",
+                    Some(Screen::History(_)) => "history",
+                    Some(Screen::Usage(_)) => "usage",
+                    None => "",
+                }
             })
         }
 
@@ -2648,21 +2672,46 @@ mod tests {
     }
 
     #[gpui::test]
-    fn closing_a_screen_shows_the_agents_tab_again(cx: &mut TestAppContext) {
+    fn closing_a_screen_shows_the_same_tab_again(cx: &mut TestAppContext) {
+        let mut window = open(cx, &[ONE, TWO]);
+        for screen in ["settings", "history", "usage"] {
+            window.click(screen);
+            assert_eq!(window.screen(), screen);
+            assert_eq!(frame(window.cx), window.view, "the one root view");
+            window.click(screen);
+            assert_eq!(window.screen(), "");
+            assert_eq!(frame(window.cx), window.view);
+            assert!(window.page_has_keys());
+            assert_eq!(window.address(), ONE);
+        }
+        for screen in ["settings", "history", "usage"] {
+            window.watch("t7");
+            window.click(screen);
+            assert_eq!(window.screen(), screen);
+            assert!(window.watched().is_none(), "nothing watches it meanwhile");
+            window.click(screen);
+            let page = window.watched().expect("the agent's tab");
+            page.read_with(window.cx, |page, _| {
+                assert_eq!(
+                    (page.link.session.as_str(), page.tab.0.as_str()),
+                    ("w1", "t7")
+                );
+            });
+        }
+    }
+
+    #[gpui::test]
+    fn a_press_beside_a_screen_leaves_it_the_keys(cx: &mut TestAppContext) {
         let mut window = open(cx, &[ONE]);
-        window.watch("t7");
-        window.cx.simulate_keystrokes("ctrl-,");
-        assert!(window.has_screen());
-        assert!(window.watched().is_none(), "nothing watches it meanwhile");
-        window.cx.simulate_keystrokes("escape");
-        let view = window.view.clone();
-        view.read_with(window.cx, |view, cx| {
-            let page = view.agent().expect("the agent's tab").read(cx);
-            assert_eq!(
-                (page.link.session.as_str(), page.tab.0.as_str()),
-                ("w1", "t7")
-            );
-        });
+        window.activate();
+        window.click("usage");
+        let sidebar = window.cx.debug_bounds("sidebar").unwrap();
+        let nothing = point(sidebar.center().x, gpui::px(200.));
+        window.cx.simulate_click(nothing, Modifiers::none());
+        window.cx.run_until_parked();
+        window.cx.simulate_keystrokes("3");
+        let kept = std::fs::read_to_string(window.state.path().join("usage-indicator"));
+        assert_eq!(kept.unwrap(), "Both false\n");
     }
 
     #[gpui::test]
@@ -2742,9 +2791,22 @@ mod tests {
         window.cx.simulate_keystrokes("ctrl-l");
         window.enter("three");
 
-        // Another tab has its own address.
+        // A page brought up another tab meanwhile.
         window.cx.simulate_keystrokes("ctrl-,");
         window.change(|frame| assert!(frame.tabs.select(&Tab("t0".into()))));
+        window.asked.commands();
+        window.cx.simulate_keystrokes("escape");
+        let select = TabCommand::Select(Tab("t2".into()));
+        assert_eq!(window.asked.commands(), [select]);
+        window.change(|frame| assert!(frame.tabs.select(&Tab("t2".into()))));
+        assert_eq!(window.address(), "three");
+
+        // Without its tab it goes: another one has its own address.
+        window.cx.simulate_keystrokes("ctrl-,");
+        window.change(|frame| {
+            frame.apply(&Event::TabClosed { tab: "t2".into() });
+            assert!(frame.tabs.select(&Tab("t0".into())));
+        });
         window.cx.simulate_keystrokes("escape");
         assert_eq!(window.address(), ONE);
         assert!(window.page_has_keys());

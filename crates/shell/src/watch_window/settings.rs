@@ -640,6 +640,13 @@ esac
         cx.update(|window, cx| window.focus_prev(cx));
         press(cx, "up", false);
         assert_eq!(section(cx), Section::Journal, "back from the search");
+        // The list is beside the screen.
+        cx.update(|window, _| window.activate_window());
+        let row = cx.debug_bounds("settings-Tabs").unwrap().center();
+        cx.simulate_click(row, Modifiers::none());
+        cx.run_until_parked();
+        press(cx, "down", false);
+        assert_eq!(section(cx), Section::Appearance, "after a click there");
     }
 
     #[gpui::test]

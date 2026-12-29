@@ -38,7 +38,7 @@ pub(super) struct Open {
 }
 
 /// What the person typed for the address and did not send.
-struct Typed {
+pub(super) struct Typed {
     prefix: Option<Prefix>,
     text: SharedString,
     /// The tab it was for. Without one it was for the start page.
@@ -109,7 +109,7 @@ impl Open {
 fn back_label(back: &Target) -> &'static str {
     match back {
         Target::Tab(..) => "Back to the agent's tab",
-        Target::OwnTabs => "Back to your tabs",
+        Target::OwnTabs | Target::OwnTab(_) => "Back to your tabs",
         _ => "Back to the start page",
     }
 }
@@ -164,10 +164,11 @@ impl BrowserWindow {
                     cx.new(|cx| HistoryScreen::new(endpoint, &tasks, label, *by_keys, window, cx));
                 Open::new(view, Screen::History, way, window, cx)
             }
-            _ => {
+            Target::Usage => {
                 let view = cx.new(|cx| UsageScreen::new(endpoint, &tasks, window, cx));
                 Open::new(view, Screen::Usage, way, window, cx)
             }
+            _ => unreachable!("no screen"),
         };
         self.screen = Some(open);
         cx.notify();
@@ -177,37 +178,59 @@ impl BrowserWindow {
         let Some(Open { back, typed, .. }) = self.screen.take() else {
             return;
         };
-        // The person's tabs may have ended since, and coming back makes no new
-        // workspace.
+        let own = self.own.read(cx);
+        let on_show = |tab: &Tab| own.frame().active().is_some_and(|row| row.tab == *tab);
+        let is_open = |tab: &Tab| own.frame().tabs().iter().any(|row| row.tab == *tab);
         let back = match back {
-            Target::OwnTabs if !self.own.read(cx).has_tabs() => Target::Home,
+            // The person's tabs may have ended since, and coming back makes no
+            // new workspace.
+            Target::OwnTabs | Target::OwnTab(_) if !own.has_tabs() => Target::Home,
+            Target::OwnTab(tab) if on_show(&tab) || own.is_closing(&tab) || !is_open(&tab) => {
+                Target::OwnTabs
+            }
             back => back,
         };
-        let arrival = self.own.read(cx).arrival().cloned();
+        let arrival = own.arrival().cloned();
         self.go_to(back, window, cx);
-        let typed = typed.filter(|typed| {
-            let meant = match arrival {
-                // The tab it was for, unless that did not open.
-                Some(Some(arrived)) if typed.expecting => Some(arrived),
-                _ => typed.tab.clone(),
-            };
-            // Another tab has an address of its own.
-            self.expecting || self.shown.is_none() || self.shown == meant
+        self.unsent = typed.map(|typed| match arrival {
+            // The tab it was for, unless that did not open.
+            Some(Some(tab)) if typed.expecting => Typed {
+                tab: Some(tab),
+                ..typed
+            },
+            _ => typed,
         });
-        if let Some(typed) = typed {
-            if let Some(prefix) = typed.prefix {
-                (self.address).update(cx, |view, cx| view.accept_prefix(prefix, window, cx));
-            }
-            let input = self.address.read(cx).input().clone();
-            input.update(cx, |input, cx| input.set_value(typed.text, window, cx));
-            self.focus_address(false, window, cx);
+        self.type_again(window, cx);
+    }
+
+    /// Puts the unsent address back once its tab is on show.
+    pub(super) fn type_again(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.wanted.is_some() {
+            return;
         }
+        let typed = self.unsent.take().filter(|typed| {
+            // Another tab has an address of its own.
+            self.expecting || self.shown.is_none() || self.shown == typed.tab
+        });
+        let Some(typed) = typed else { return };
+        if let Some(prefix) = typed.prefix {
+            (self.address).update(cx, |view, cx| view.accept_prefix(prefix, window, cx));
+        }
+        let input = self.address.read(cx).input().clone();
+        input.update(cx, |input, cx| input.set_value(typed.text, window, cx));
+        self.focus_address(false, window, cx);
+        // It narrows the list of sites.
+        self.sync_home(cx);
     }
 
     fn way_back(&self, cx: &gpui::App) -> Target {
         match &self.showing {
             Showing::Home => Target::Home,
-            Showing::Own => Target::OwnTabs,
+            // A page can bring up another one meanwhile.
+            Showing::Own => match self.wanted.as_ref().or(self.shown.as_ref()) {
+                Some(tab) if !self.expecting => Target::OwnTab(tab.clone()),
+                _ => Target::OwnTabs,
+            },
             Showing::Agent(page) => {
                 let page = page.read(cx);
                 Target::Tab(page.link.clone().into(), page.tab.clone())
