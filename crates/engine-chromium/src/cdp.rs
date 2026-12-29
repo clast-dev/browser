@@ -539,6 +539,8 @@ pub struct Cdp {
     /// Longest wait for one reply. A page stuck in script never answers
     /// session calls; without a deadline its client would wait forever.
     timeout: Duration,
+    /// [`LaunchOptions::scale`](crate::LaunchOptions::scale).
+    scale: f64,
     pending: Pending,
     /// Only the reader holds the strong sender, so the channel closes when
     /// the browser's pipe does and every event waiter sees it.
@@ -551,6 +553,11 @@ impl Cdp {
     /// Longest [`Cdp::call`] waits for a reply.
     pub fn timeout(&self) -> Duration {
         self.timeout
+    }
+
+    /// The density of a page without an override.
+    pub fn scale(&self) -> f64 {
+        self.scale
     }
 
     pub async fn call(&self, session: Option<&str>, method: &str, params: Value) -> Reply {
@@ -1575,6 +1582,7 @@ impl Browser {
                 commands,
                 launch_failure: failure,
                 timeout: opts.call_timeout,
+                scale: opts.scale.unwrap_or(1.0),
                 pending,
                 events: weak_events,
                 routes,
@@ -2621,6 +2629,7 @@ pub(crate) mod tests {
             }),
             launch_failure: Arc::default(),
             timeout,
+            scale: 1.0,
             pending: Arc::new(Mutex::new(Some(Calls::default()))),
             events: events.downgrade(),
             routes: Arc::default(),
