@@ -178,6 +178,7 @@ pub(crate) fn mutates(op: &Op) -> bool {
             | Op::SetViewport { .. }
             | Op::EmulateMedia { .. }
             | Op::EmulateDevice { .. }
+            | Op::EmulateNetwork { .. }
             | Op::AddTestSetup { .. }
             | Op::RemoveTestSetup { .. }
             | Op::AddRequestRule { .. }

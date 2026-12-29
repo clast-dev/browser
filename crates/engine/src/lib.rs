@@ -30,9 +30,10 @@ pub use clast_browser_protocol::{
     AccessibilityFinding, AccessibilityReport, AccessibilityRule, AccessibilitySkip,
     AccessibilitySkipReason, AnchorMatch, AppAnswer, AppWant, Capability, CertificateHosts,
     ColorScheme, CookieSameSite, DeviceEmulation, FileActivity, FileOutcome, HostText as ShownText,
-    MAX_ACCESSIBILITY_ITEMS, MAX_CERTIFICATE_HOSTS, MediaFeatures, ModifyRequest, OverlayItem,
-    OverlayPlacement, ReducedMotion, RequestAction, RequestRule, RequestRules, SecretValue,
-    SetupCookie, SetupItem, SetupScript, SetupStorage, TestSetup, Touch, UserAgent, Viewport,
+    MAX_ACCESSIBILITY_ITEMS, MAX_CERTIFICATE_HOSTS, MediaFeatures, ModifyRequest,
+    NetworkConditions, NetworkState, OverlayItem, OverlayPlacement, ReducedMotion, RequestAction,
+    RequestRule, RequestRules, SecretValue, SetupCookie, SetupItem, SetupScript, SetupStorage,
+    TestSetup, Touch, UserAgent, Viewport,
 };
 pub use dyn_engine::{DynContext, DynEngine};
 pub use keys::{ALT, CONTROL, Chord, HeldKey, Key, META, SHIFT};
@@ -1029,6 +1030,8 @@ pub struct Carried {
     pub certificate_hosts: Vec<String>,
     /// Touch and user agent overrides to restore before their tabs load.
     pub devices: Vec<(TabId, DeviceEmulation)>,
+    /// Networks other than the computer's own, in place before their tabs load.
+    pub networks: Vec<(TabId, NetworkConditions)>,
     /// Test setup that still waits, to give to their pages before they load.
     pub setup: Vec<(TabId, test_setup::Setup)>,
     /// Request rules, in place before their tabs load.
@@ -1841,6 +1844,18 @@ pub trait Context: Send + Sync + 'static {
     ) -> impl Future<Output = Result<()>> + Send {
         let _ = (tab, size, device);
         async { Err(EngineError::Unsupported(Capability::EmulateDevice)) }
+    }
+
+    /// Puts the tab's page, its frames and their workers on `conditions`, in
+    /// place of what they were on; no other tab. They stay until changed, also
+    /// when the tab unloads, which this neither does nor undoes.
+    fn emulate_network(
+        &self,
+        tab: &TabId,
+        conditions: NetworkConditions,
+    ) -> impl Future<Output = Result<()>> + Send {
+        let _ = (tab, conditions);
+        async { Err(EngineError::Unsupported(Capability::EmulateNetwork)) }
     }
 
     /// Changes or lists what waits for the tab's next documents, or sets a

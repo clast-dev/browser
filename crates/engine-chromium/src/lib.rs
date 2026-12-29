@@ -19,6 +19,7 @@ mod page_script;
 mod pick;
 mod pointer;
 pub use pointer::{Mouse, Placed};
+mod network_conditions;
 mod recording;
 mod release;
 mod request_rules;
@@ -52,13 +53,13 @@ use clast_browser_engine::{
     Changes, Chord, CloseReason, ColorScheme, ConsoleMessage, Context, Cookie, CookieCopy,
     CookieKey, Described, DeviceEmulation, Dialog, DialogKind, DriveInput, Driven, ElementShot,
     Engine, EngineError, FrameStream, HeldKey, InspectOptions, InspectTarget, Inspected,
-    InspectedPlace, Located, MediaFeatures, Messages, NetworkRequest, PageScripts, PageSnapshot,
-    PickedRefs, PointFrame, Pointer, Press, Recorded, Recording, ReducedMotion, RequestDetails,
-    RequestRules, ResponseBody, Result, Screenshot, ScriptQuery, SearchLink, SelectedOption,
-    SetupItem, SignInState, SiteData, StreamFrame, TabEvent, TabEventKind, TabId, TabInfo,
-    TabLifecycle, TabLifecycleEvent, TabObserver, TabStats, TestSetup, Touch, TraceSummary,
-    Traffic, TrafficPoint, UploadFile, Usage, UserAgent, Viewport, anchor_expression,
-    describe_expression, from_page_json, inspect_expression, parse_inspected,
+    InspectedPlace, Located, MediaFeatures, Messages, NetworkConditions, NetworkRequest,
+    PageScripts, PageSnapshot, PickedRefs, PointFrame, Pointer, Press, Recorded, Recording,
+    ReducedMotion, RequestDetails, RequestRules, ResponseBody, Result, Screenshot, ScriptQuery,
+    SearchLink, SelectedOption, SetupItem, SignInState, SiteData, StreamFrame, TabEvent,
+    TabEventKind, TabId, TabInfo, TabLifecycle, TabLifecycleEvent, TabObserver, TabStats,
+    TestSetup, Touch, TraceSummary, Traffic, TrafficPoint, UploadFile, Usage, UserAgent, Viewport,
+    anchor_expression, describe_expression, from_page_json, inspect_expression, parse_inspected,
 };
 use clast_browser_engine::{CONTROL, META, SHIFT};
 use clast_browser_engine::{passwords, popup};
@@ -97,6 +98,7 @@ pub const CAPABILITIES: &[Capability] = &[
     Capability::EmulateMedia,
     Capability::RunPageScript,
     Capability::EmulateDevice,
+    Capability::EmulateNetwork,
     Capability::TestSetup,
     Capability::History,
     Capability::Snapshot,
@@ -899,6 +901,7 @@ struct Parked {
     viewport: Option<Viewport>,
     media: MediaFeatures,
     device: DeviceEmulation,
+    network: NetworkConditions,
     /// The page that loads for the tab again takes from it too.
     setup: Arc<std::sync::Mutex<test_setup::Active>>,
     /// The page that loads for the tab again counts in it too.
@@ -1309,7 +1312,7 @@ struct Tab {
     sizing: Mutex<ViewportSizing>,
     /// The confirmed media overrides. Changes hold `busy` through the CDP reply.
     media: std::sync::Mutex<MediaFeatures>,
-    /// Changes to the tab's request rules take turns.
+    /// Changes to the tab's request rules and network take turns.
     rules_turn: Arc<Mutex<()>>,
     /// The touch and user agent overrides, kept like `media`.
     device: std::sync::Mutex<DeviceEmulation>,
@@ -2110,6 +2113,7 @@ impl Shared {
                     p.viewport,
                     p.media,
                     p.device,
+                    p.network,
                     p.setup.clone(),
                     p.rules.clone(),
                 )),
@@ -2118,7 +2122,8 @@ impl Shared {
                 break (restoring, held, parked);
             }
         };
-        let (info, log, loading, session_storage, viewport, media, device, setup, rules) = parked;
+        let (info, log, loading, session_storage, viewport, media, device, network, setup, rules) =
+            parked;
         // Registered before the page exists, so a stop during target setup
         // ends the restore's load before it is sent.
         let wait = (!blank).then(|| loading.begin());
@@ -2164,6 +2169,9 @@ impl Shared {
         }
         if !device.is_empty() {
             self.override_device(&fresh, device).await?;
+        }
+        if !network.is_online() {
+            self.change_network(&fresh, network).await?;
         }
         let url = info.url;
         let shown = if blank { "about:blank" } else { url.as_str() };
@@ -2426,6 +2434,7 @@ impl Shared {
             viewport: tab.sizing.get_mut().explicit,
             media: *tab.media.get_mut().unwrap_or_else(|e| e.into_inner()),
             device: *tab.device.get_mut().unwrap_or_else(|e| e.into_inner()),
+            network: tab.revision.network(),
             setup: tab.revision.shared_setup(),
             rules: tab.revision.shared_rules(),
         };
@@ -3570,7 +3579,7 @@ impl Shared {
         for (method, params) in request_rules::hold(true, true) {
             call(method, params).await?;
         }
-        let (method, params) = cdp::follow_frames(true);
+        let (method, params) = tab.revision.follow();
         call(method, params).await?;
         // Those attached before.
         for session in tab.revision.frame_sessions() {
@@ -3581,12 +3590,12 @@ impl Shared {
             {
                 return Err(engine(e));
             }
-            for (method, params) in commands.chain([cdp::follow_frames(true)]) {
+            for (method, params) in commands.chain([tab.revision.follow()]) {
                 self.cdp.send_and_forget(Some(&session), method, params);
             }
         }
         for session in tab.revision.worker_sessions() {
-            for (method, params) in [request_rules::report(), cdp::follow_frames(true)] {
+            for (method, params) in [request_rules::report(), tab.revision.follow()] {
                 self.cdp.send_and_forget(Some(&session), method, params);
             }
         }
@@ -3622,6 +3631,24 @@ impl Shared {
         }
         call(method, params).await?;
         call("Page.getFrameTree", json!({})).await?;
+        Ok(())
+    }
+
+    /// Puts a loaded tab on `conditions`, whose turn the caller has.
+    async fn change_network(&self, tab: &Tab, conditions: NetworkConditions) -> Result<()> {
+        refuse_open(&tab.revision.dialog())?;
+        // A crashed page would take only a part.
+        self.cdp.page_gone(&tab.session).map_err(engine)?;
+        clast_browser_engine::may_start()?;
+        self.cdp.change_network(&tab.session, conditions);
+        for (method, params) in [
+            network_conditions::requests(conditions),
+            network_conditions::navigator(conditions),
+        ] {
+            // Also when a navigation swaps the page's renderer meanwhile.
+            let send = || self.call(tab, method, params.clone());
+            past_swap(ARRIVAL_TIMEOUT, send).await?;
+        }
         Ok(())
     }
 
@@ -7017,11 +7044,12 @@ impl Context for ChromiumContext {
         let mut viewports = Vec::new();
         let mut media = Vec::new();
         let mut devices = Vec::new();
+        let mut networks = Vec::new();
         let mut setups = Vec::new();
         let mut request_rules = Vec::new();
         let mut passwords = Vec::new();
         for (id, info) in listed {
-            let (next_ref, viewport, overrides, device, setup, rules, log) =
+            let (next_ref, viewport, overrides, device, network, setup, rules, log) =
                 match registry.get(&id.0) {
                     Some(Slot::Unloaded(p)) => {
                         if let Some((origin, items)) = &p.session_storage {
@@ -7033,6 +7061,7 @@ impl Context for ChromiumContext {
                             p.viewport,
                             p.media,
                             p.device,
+                            p.network,
                             setup,
                             lock_rules(&p.rules).clone(),
                             &p.log,
@@ -7045,7 +7074,10 @@ impl Context for ChromiumContext {
                         let device = *t.device.lock().unwrap_or_else(|e| e.into_inner());
                         let setup = t.revision.setup().setup.clone();
                         let rules = t.revision.rules().clone();
-                        (next_ref, viewport, overrides, device, setup, rules, &t.log)
+                        let network = t.revision.network();
+                        (
+                            next_ref, viewport, overrides, device, network, setup, rules, &t.log,
+                        )
                     }
                     None => continue,
                 };
@@ -7057,6 +7089,9 @@ impl Context for ChromiumContext {
             }
             if !device.is_empty() {
                 devices.push((id.clone(), device));
+            }
+            if !network.is_online() {
+                networks.push((id.clone(), network));
             }
             // Also when nothing waits: ids count on.
             setups.push((id.clone(), setup));
@@ -7074,6 +7109,7 @@ impl Context for ChromiumContext {
             media,
             certificate_hosts: self.certificates.hosts(),
             devices,
+            networks,
             setup: setups,
             request_rules,
             passwords,
@@ -7114,6 +7150,7 @@ impl Context for ChromiumContext {
         let mut viewports: HashMap<_, _> = carried.viewports.into_iter().collect();
         let mut media: HashMap<_, _> = carried.media.into_iter().collect();
         let mut devices: HashMap<_, _> = carried.devices.into_iter().collect();
+        let mut networks: HashMap<_, _> = carried.networks.into_iter().collect();
         let mut setups: HashMap<_, _> = carried.setup.into_iter().collect();
         let mut rules: HashMap<_, _> = carried.request_rules.into_iter().collect();
         let mut passwords: HashMap<_, _> = carried.passwords.into_iter().collect();
@@ -7123,6 +7160,7 @@ impl Context for ChromiumContext {
             let viewport = viewports.remove(&id);
             let media = media.remove(&id).unwrap_or_default();
             let device = devices.remove(&id).unwrap_or_default();
+            let network = networks.remove(&id).unwrap_or_default();
             let setup = test_setup::Active::new(setups.remove(&id).unwrap_or_default());
             let rules = rules.remove(&id).unwrap_or_default();
             let session_storage = session_storage.remove(&id);
@@ -7153,6 +7191,7 @@ impl Context for ChromiumContext {
                 viewport,
                 media,
                 device,
+                network,
                 setup: Arc::new(std::sync::Mutex::new(setup)),
                 rules: Arc::new(std::sync::Mutex::new(rules)),
             };
@@ -7483,6 +7522,44 @@ impl Context for ChromiumContext {
         .await
         .map_err(|error| EngineError::Engine(error.to_string()))?
     }
+
+    async fn emulate_network(&self, tab: &TabId, conditions: NetworkConditions) -> Result<()> {
+        // An unloaded tab stays so: offline it could not load.
+        let live = loop {
+            if let Some(live) = self.live_tab(tab).await? {
+                break live;
+            }
+            let state = |s: &Slot| match s {
+                Slot::Live(_) => None,
+                Slot::Unloaded(p) => Some(p.restoring.clone()),
+            };
+            let Some(restoring) = self.slot(tab, state).await? else {
+                continue;
+            };
+            let _settled = restoring.lock().await;
+            let mut registry = self.tabs.lock().await;
+            // Parked anew meanwhile, it has another lock to wait for.
+            if let Some(Slot::Unloaded(p)) = registry.get_mut(&tab.0)
+                && Arc::ptr_eq(&p.restoring, &restoring)
+            {
+                clast_browser_engine::may_start()?;
+                p.network = conditions;
+                return Ok(());
+            }
+        };
+        let turn = live.rules_turn.clone().lock_owned().await;
+        let engine = self.0.clone();
+        let check = clast_browser_engine::StartCheck::current();
+        // Its own task: a caller that goes away leaves no change half made.
+        tokio::spawn(async move {
+            let _turn = turn;
+            let change = engine.change_network(&live, conditions);
+            clast_browser_engine::checking_start(move || check.run(), change).await
+        })
+        .await
+        .map_err(|error| EngineError::Engine(error.to_string()))?
+    }
+
     async fn change_request_rules(
         &self,
         tab: &TabId,
@@ -12319,6 +12396,7 @@ mod tests {
                 viewport: None,
                 media: MediaFeatures::default(),
                 device: DeviceEmulation::default(),
+                network: NetworkConditions::default(),
                 setup: Arc::default(),
                 rules: Arc::default(),
             };
@@ -14205,6 +14283,7 @@ mod tests {
                 viewport: None,
                 media: MediaFeatures::default(),
                 device: DeviceEmulation::default(),
+                network: NetworkConditions::default(),
                 setup: Arc::default(),
                 rules: Arc::default(),
             };

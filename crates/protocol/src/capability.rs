@@ -14,6 +14,8 @@ pub enum Capability {
     RunPageScript,
     /// Give a tab touch input or a phone's user agent.
     EmulateDevice,
+    /// Put a tab offline or on a slow connection.
+    EmulateNetwork,
     /// Give a tab cookies, storage and scripts before its page starts
     /// (`Context::change_setup`).
     TestSetup,
@@ -154,6 +156,7 @@ impl Capability {
             Capability::EmulateMedia => "emulate_media",
             Capability::RunPageScript => "run_page_script",
             Capability::EmulateDevice => "emulate_device",
+            Capability::EmulateNetwork => "emulate_network",
             Capability::TestSetup => "test_setup",
             Capability::History => "history",
             Capability::Snapshot => "snapshot",

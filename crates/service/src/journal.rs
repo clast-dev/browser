@@ -733,6 +733,7 @@ impl Pending {
             Op::RemoveCertificateHosts { .. } => "remove_certificate_hosts",
             Op::RunPageScript { .. } => "run_page_script",
             Op::EmulateDevice { .. } => "emulate_device",
+            Op::EmulateNetwork { .. } => "emulate_network",
             // Its values and source can be credentials.
             Op::AddTestSetup { .. } => "add_test_setup",
             Op::RemoveTestSetup { .. } => "remove_test_setup",

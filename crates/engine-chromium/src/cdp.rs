@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak, mpsc as std_mpsc};
 use std::time::{Duration, Instant};
 
+use clast_browser_engine::NetworkConditions;
 use clast_browser_engine::passwords::{self, Passwords};
 use clast_browser_engine::request_rules::Rules;
 use clast_browser_engine::{CONTROL, Dialog, DialogKind, META, SHIFT, replace_lone_surrogates};
@@ -19,8 +20,8 @@ use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 use crate::evidence::Log;
 use crate::note_watch;
-use crate::request_rules;
 use crate::test_setup;
+use crate::{network_conditions, request_rules};
 
 #[derive(Debug, Clone)]
 pub struct Event {
@@ -242,6 +243,10 @@ struct Tracked {
     /// its script. Those of its frames' and workers' workers only while it holds
     /// its requests ([`follow_frames`]).
     workers: HashMap<String, String>,
+    /// The sessions of its service workers, only while it is on other
+    /// `network` conditions than the computer's: they send requests for it.
+    service_workers: HashSet<String>,
+    network: Arc<Mutex<NetworkConditions>>,
     rules: Arc<Mutex<Rules>>,
     /// The browser holds the page's requests for its rules, or is about to:
     /// a frame attached now does too.
@@ -266,6 +271,22 @@ struct Tracked {
     notes: Arc<note_watch::Heard>,
 }
 
+impl Tracked {
+    fn conditions(&self) -> NetworkConditions {
+        *lock(&self.network)
+    }
+
+    /// Has the browser attach to what the page's requests come from, and hold
+    /// each new one until it is told what applies to them, if anything does.
+    fn follow(&self) -> (&'static str, Value) {
+        match (self.conditions().is_online(), self.holding) {
+            (false, _) => attach_to(&["iframe", "worker", "worklet", "service_worker"], true),
+            (true, true) => follow_frames(true),
+            (true, false) => stop_holding(),
+        }
+    }
+}
+
 /// The page that `session` belongs to: its own session, or that of one of
 /// its frames or workers.
 fn page_of<'a>(
@@ -273,7 +294,9 @@ fn page_of<'a>(
     session: &str,
 ) -> Option<&'a mut Tracked> {
     let owns = |t: &Tracked| {
-        t.workers.contains_key(session) || t.frames.values().any(|frame| frame == session)
+        t.workers.contains_key(session)
+            || t.service_workers.contains(session)
+            || t.frames.values().any(|frame| frame == session)
     };
     let page = match revisions.contains_key(session) {
         true => session.to_owned(),
@@ -632,6 +655,45 @@ impl Cdp {
         }
     }
 
+    /// Puts the page of `session` on `conditions`: its frames and workers, and
+    /// each that comes later. The page's own session takes them from the
+    /// caller, whose call is answered once the browser has all of these.
+    pub fn change_network(&self, session: &str, conditions: NetworkConditions) {
+        let mut tracked = lock(&self.revisions);
+        let Some(page) = tracked.get_mut(session) else {
+            return;
+        };
+        *lock(&page.network) = conditions;
+        let online = conditions.is_online();
+        let send = |session: &str, commands: Vec<(&'static str, Value)>| {
+            for (method, params) in commands {
+                self.commands.send_and_forget(Some(session), method, params);
+            }
+        };
+        send(session, vec![page.follow()]);
+        for frame in page.frames.values() {
+            let mut commands = vec![
+                request_rules::report(),
+                network_conditions::requests(conditions),
+                page.follow(),
+            ];
+            if online && !page.holding {
+                commands.push(("Network.disable", json!({})));
+            }
+            send(frame, commands);
+        }
+        for worker in page.workers.keys().chain(&page.service_workers) {
+            let commands = vec![
+                request_rules::report(),
+                network_conditions::requests(conditions),
+            ];
+            send(worker, commands);
+        }
+        for worker in page.workers.keys() {
+            send(worker, vec![page.follow()]);
+        }
+    }
+
     /// The browser's pipe has closed: no call can succeed any more.
     pub fn exited(&self) -> bool {
         lock(&self.pending).is_none()
@@ -735,6 +797,7 @@ impl Cdp {
         let coming = Coming::default();
         let probed = Arc::<watch::Sender<bool>>::default();
         let rules = Arc::<Mutex<Rules>>::default();
+        let network = Arc::<Mutex<NetworkConditions>>::default();
         let notes = Arc::<note_watch::Heard>::default();
         let tracked = Tracked {
             session: session.to_owned(),
@@ -750,6 +813,8 @@ impl Cdp {
             frames: HashMap::new(),
             setup: setup.clone(),
             workers: HashMap::new(),
+            service_workers: HashSet::new(),
+            network: network.clone(),
             rules: rules.clone(),
             holding: false,
             adding: false,
@@ -772,6 +837,7 @@ impl Cdp {
             shown,
             setup,
             rules,
+            network,
             notes,
             session: session.to_owned(),
             revisions: self.revisions.clone(),
@@ -815,6 +881,7 @@ pub struct Revision {
     shown: watch::Receiver<Option<Shown>>,
     setup: Arc<Mutex<test_setup::Active>>,
     rules: Arc<Mutex<Rules>>,
+    network: Arc<Mutex<NetworkConditions>>,
     notes: Arc<note_watch::Heard>,
     session: String,
     revisions: Revisions,
@@ -860,6 +927,18 @@ impl Revision {
 
     pub fn shared_rules(&self) -> Arc<Mutex<Rules>> {
         self.rules.clone()
+    }
+
+    /// The conditions the page is on ([`Cdp::change_network`]).
+    pub fn network(&self) -> NetworkConditions {
+        *lock(&self.network)
+    }
+
+    /// [`Tracked::follow`] for the page as it is now.
+    pub fn follow(&self) -> (&'static str, Value) {
+        let revisions = lock(&self.revisions);
+        let tracked = revisions.get(&self.session);
+        tracked.map_or_else(|| follow_frames(true), Tracked::follow)
     }
 
     /// What waits for the tab's next documents. The reader takes out each
@@ -1829,15 +1908,17 @@ fn let_go(page: &mut Tracked, commands: &Commands) {
         return;
     }
     page.holding = false;
-    let frames = page.frames.values().map(|frame| (frame, false));
+    // Other conditions than the computer's need the domain that `hold` ends.
+    let reports = !page.conditions().is_online();
+    let frames = page.frames.values().map(|frame| (frame, reports));
     for (session, own) in [(&page.session, true)].into_iter().chain(frames) {
         let hold = request_rules::hold(false, own).into_iter();
-        for (method, params) in hold.chain([stop_holding()]) {
+        for (method, params) in hold.chain([page.follow()]) {
             commands.send_and_forget(Some(session), method, params);
         }
     }
     for worker in page.workers.keys() {
-        let (method, params) = stop_holding();
+        let (method, params) = page.follow();
         commands.send_and_forget(Some(worker), method, params);
     }
 }
@@ -2136,13 +2217,22 @@ fn frame_event(
                 commands.send_and_forget(Some(attached), go, json!({}));
                 return true;
             }
+            let conditions = page.conditions();
+            let online = conditions.is_online();
             let mut setup = Vec::new();
-            if params["targetInfo"]["type"] == "worker" {
+            if params["targetInfo"]["type"] == "service_worker" {
+                page.service_workers.insert(attached.to_owned());
+                setup.push(request_rules::report());
+                setup.push(network_conditions::requests(conditions));
+            } else if params["targetInfo"]["type"] == "worker" {
                 // A worker has the id of the request for its script.
                 page.workers.insert(attached.to_owned(), frame.to_owned());
                 lock(&page.log).worker_started(frame);
-                if page.holding {
-                    setup.extend([request_rules::report(), follow_frames(true)]);
+                if page.holding || !online {
+                    setup.extend([request_rules::report(), page.follow()]);
+                }
+                if !online {
+                    setup.push(network_conditions::requests(conditions));
                 }
                 if !lock(&page.rules).is_empty() {
                     setup.push(request_rules::bypass(true));
@@ -2151,6 +2241,12 @@ fn frame_event(
                 page.frames.insert(frame.to_owned(), attached.to_owned());
                 if page.holding {
                     setup.extend(request_rules::hold(true, false));
+                }
+                if !online {
+                    setup.extend([
+                        request_rules::report(),
+                        network_conditions::requests(conditions),
+                    ]);
                 }
                 if !lock(&page.rules).is_empty() {
                     setup.push(request_rules::bypass(true));
@@ -2163,7 +2259,10 @@ fn frame_event(
                 if page.intercept_picker {
                     setup.push(crate::file_activity::intercept_picker());
                 }
-                setup.push(follow_frames(page.holding));
+                setup.push(match online {
+                    true => follow_frames(page.holding),
+                    false => page.follow(),
+                });
             }
             // Also when the event says that it does not wait: the browser leaves
             // the hold before the page does ([`stop_holding`]).
@@ -2186,6 +2285,7 @@ fn frame_event(
             page.frames.retain(|_, frame| Some(frame.as_str()) != gone);
             if let Some(gone) = gone {
                 page.workers.remove(gone);
+                page.service_workers.remove(gone);
             }
             page.replaced
                 .retain(|_, r| Some(r.session.as_str()) != gone);

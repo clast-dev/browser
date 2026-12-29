@@ -5,9 +5,9 @@
 use std::collections::BTreeMap;
 
 use crate::{
-    CertificateHosts, Client, JournalCursor, JournalDay, JournalEvent, Op, PageScriptResult,
-    Receipt, Reply, RequestRule, RequestRules, Result, Screenshot, SecretValue, SetupItem,
-    Snapshot, Tab, TestSetup, TestSignIn, WorkflowReport, WorkflowStep, unexpected,
+    CertificateHosts, Client, JournalCursor, JournalDay, JournalEvent, NetworkConditions, Op,
+    PageScriptResult, Receipt, Reply, RequestRule, RequestRules, Result, Screenshot, SecretValue,
+    SetupItem, Snapshot, Tab, TestSetup, TestSignIn, WorkflowReport, WorkflowStep, unexpected,
 };
 
 impl Client {
@@ -198,6 +198,16 @@ impl Automation<'_> {
             Reply::TestSetup(setup) => Ok(setup),
             other => Err(unexpected(other)),
         }
+    }
+
+    /// Puts the tab offline, on a slow connection or back online, in place of
+    /// what it was on; this connection and other tabs keep theirs. Only in a
+    /// private test workspace
+    /// ([`WorkspaceOptions::private_test`](crate::WorkspaceOptions::private_test));
+    /// Chromium only.
+    pub async fn emulate_network(self, tab: &Tab, network: NetworkConditions) -> Result<()> {
+        let tab = tab.0.clone();
+        self.0.done(Op::EmulateNetwork { tab, network }).await
     }
 
     /// Answers, stops or changes the tab's requests that match `rule`, tried
