@@ -488,6 +488,8 @@ pub(crate) struct ServersView {
     // The window sets these before it draws the view.
     /// The server, session and tab the window shows live.
     pub watched: Option<(ServerId, String, Tab)>,
+    /// As [`SessionsView::watched_made`].
+    pub watched_made: Option<u64>,
     /// The tabs of that session, as [`SessionsView::watched_tabs`].
     pub watched_tabs: Vec<NamedTab>,
     /// The most the servers take, form included.
@@ -565,6 +567,7 @@ impl ServersView {
             reveal: Rc::default(),
             _servers: changed,
             watched: None,
+            watched_made: None,
             watched_tabs: Vec::new(),
             max_height: theme::ui(SECTION_HEIGHT),
             hint,
@@ -1440,6 +1443,7 @@ impl Render for ServersView {
                 view.watched = (self.watched.as_ref())
                     .filter(|(server, ..)| server.0 == section.id)
                     .map(|(_, session, tab)| (session.clone(), tab.clone()));
+                view.watched_made = self.watched_made;
                 view.watched_tabs = match view.watched {
                     Some(_) => self.watched_tabs.clone(),
                     None => Vec::new(),

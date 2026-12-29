@@ -108,6 +108,9 @@ pub(crate) struct SessionsView {
     pub acts: bool,
     /// The session and tab the window shows live.
     pub watched: Option<(String, Tab)>,
+    /// When that session was made, if the window knows: another one can have
+    /// its id since.
+    pub watched_made: Option<u64>,
     /// The tabs of that session, once the window knows their names: a page
     /// lists them in place of the numbered buttons.
     pub watched_tabs: Vec<NamedTab>,
@@ -153,6 +156,7 @@ impl SessionsView {
             open: false,
             acts: false,
             watched: None,
+            watched_made: None,
             watched_tabs: Vec::new(),
             backstage: |_, _| false,
             max_height: theme::ui(SECTION_HEIGHT),
@@ -878,9 +882,15 @@ impl SessionsView {
             .tab_stop(self.layout == Layout::Section)
     }
 
+    /// The tab on show, if it is one of this session.
+    fn watched_tab_of(&self, row: &Row) -> Option<&Tab> {
+        let (session, tab) = self.watched.as_ref()?;
+        let same = self.watched_made.is_none_or(|made| made == row.created_ms);
+        (same && *session == row.id).then_some(tab)
+    }
+
     fn names_tabs_of(&self, row: &Row) -> bool {
-        let watched = self.watched.as_ref();
-        watched.is_some_and(|(session, _)| *session == row.id) && !self.watched_tabs.is_empty()
+        self.watched_tab_of(row).is_some() && !self.watched_tabs.is_empty()
     }
 
     /// The tabs of the watched session, with the watched one marked.
@@ -957,10 +967,7 @@ impl SessionsView {
             .pl(theme::ui(left))
             .pb(theme::ui(bottom))
             .children(row.watchable.iter().enumerate().map(|(i, tab)| {
-                let selected = self
-                    .watched
-                    .as_ref()
-                    .is_some_and(|(session, shown)| *session == row.id && shown.0 == *tab);
+                let selected = (self.watched_tab_of(row)).is_some_and(|shown| shown.0 == *tab);
                 let id = format!("watch-{}-{tab}", row.id);
                 let hint = sessions::watch_tooltip(self.fresh_stats(), &row.id, tab);
                 let tab = tab.clone();

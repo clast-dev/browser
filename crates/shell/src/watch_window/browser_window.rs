@@ -1412,6 +1412,7 @@ impl BrowserWindow {
             Watched {
                 server: page.link.server.as_ref().map(|on| on.id),
                 session: page.link.session.clone(),
+                made: page.link.created_ms,
                 tab: Tab(sessions::canonical(&page.tab.0)),
                 tabs: named.collect(),
             }
@@ -2948,14 +2949,43 @@ mod tests {
         assert_eq!(says(&mut window), Some(CLOSED_MEANWHILE));
 
         window.change(|frame| arrive(frame, "t1", TWO));
-        let mut line = window.drive(&page, "http://agent.test/");
-        window.click("tab-t1");
-        close(&mut window);
-        hand_back(&mut window, &mut line);
-        window.asked.commands();
-        refused(&mut window);
-        assert_eq!(window.watched(), None);
-        assert_eq!(window.asked.commands(), [TabCommand::Select(t1.clone())]);
+        for stays in [true, false] {
+            let mut line = window.drive(&page, "http://agent.test/");
+            window.click("tab-t1");
+            close(&mut window);
+            hand_back(&mut window, &mut line);
+            window.asked.commands();
+            if stays {
+                // The person chooses the tab on show while the answer is out.
+                assert_eq!(window.watch("t1"), page);
+            }
+            refused(&mut window);
+            assert_eq!(window.watched().is_some(), stays);
+            let goes = [TabCommand::Select(t1.clone())];
+            assert_eq!(window.asked.commands(), if stays { &[][..] } else { &goes });
+        }
+    }
+
+    #[gpui::test]
+    fn a_session_that_got_the_id_since_never_has_the_tab_names_of_the_old_one(
+        cx: &mut TestAppContext,
+    ) {
+        let mut window = open(cx, &[]);
+        let page = window.watch("t1");
+        page.update(window.cx, |page, cx| {
+            page.tabs = Some(vec![SessionTab::new(
+                "t1",
+                "Accounts",
+                "http://agent.test/",
+            )]);
+            cx.notify();
+        });
+        let mut sessions = window.sessions("active");
+        window.list(sessions.clone());
+        assert!(window.cx.debug_bounds("watched-tab").is_some());
+        sessions[0].created_ms += 1;
+        window.list(sessions);
+        assert!(window.cx.debug_bounds("watched-tab").is_none());
     }
 
     #[gpui::test]

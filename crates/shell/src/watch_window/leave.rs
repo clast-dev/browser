@@ -120,6 +120,11 @@ impl WatchWindow {
         let here = within.is_some_and(|tab| canonical(&tab.0) == canonical(&self.tab.0));
         let (driving, pending) = (self.control.driving, self.pending.is_some());
         let leave = leave(here, driving, pending, self.ended.is_some());
+        // The newer choice counts, also one to stay, and not the one that still
+        // waits for a tab to close.
+        if !pending || leave == Leave::Stay {
+            self.after_hand_back = None;
+        }
         self.clear_stay_notice();
         self.stay_notice = match (&leave, within) {
             (Leave::Stay, _) => None,

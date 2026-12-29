@@ -71,6 +71,8 @@ pub(crate) struct Watched {
     /// `None` for this computer.
     pub server: Option<ServerId>,
     pub session: String,
+    /// When the session was made, once known.
+    pub made: Option<u64>,
     pub tab: Tab,
     /// All tabs of the session, once their names are known.
     pub tabs: Vec<NamedTab>,
@@ -228,9 +230,9 @@ impl SidebarView {
             starting_chromium: facts.opening,
         };
         self.tabs.update(cx, |view, _| view.set_facts(tabs));
-        let (mut here, mut there, mut named) = (None, None, Vec::new());
+        let (mut here, mut there, mut made, mut named) = (None, None, None, Vec::new());
         if let Some(on) = watched {
-            named = on.tabs;
+            (made, named) = (on.made, on.tabs);
             match on.server {
                 Some(server) => there = Some((server, on.session, on.tab)),
                 None => here = Some((on.session, on.tab)),
@@ -238,10 +240,12 @@ impl SidebarView {
         }
         self.sessions.update(cx, |view, _| {
             view.watched_tabs = named.clone();
+            view.watched_made = made;
             view.watched = here;
         });
         self.servers.update(cx, |view, _| {
             view.watched_tabs = named;
+            view.watched_made = made;
             view.watched = there;
         });
     }
