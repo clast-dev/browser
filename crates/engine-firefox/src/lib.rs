@@ -673,8 +673,8 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// The scheme of a `url` for another app, one Firefox loads no page of itself.
-fn other_app(url: &Value) -> Option<String> {
-    let url = url::Url::parse(url.as_str()?).ok()?;
+fn other_app(url: &str) -> Option<String> {
+    let url = url::Url::parse(url).ok()?;
     let own = matches!(
         url.scheme(),
         "about"
@@ -695,7 +695,7 @@ fn other_app(url: &Value) -> Option<String> {
 
 /// The scheme when `response` redirects to another app.
 fn redirect_to_other_app(response: &Value) -> Option<String> {
-    if !matches!(response["status"].as_u64(), Some(300..400)) {
+    if !matches!(response["status"].as_u64(), Some(301..=303 | 307 | 308)) {
         return None;
     }
     let headers = response["headers"].as_array()?;
@@ -703,7 +703,15 @@ fn redirect_to_other_app(response: &Value) -> Option<String> {
         let name = header["name"].as_str();
         name.is_some_and(|name| name.eq_ignore_ascii_case("location"))
     })?;
-    other_app(&location["value"]["value"])
+    let value = location["value"]["value"].as_str()?;
+    // BiDi encodes a header that is not UTF-8.
+    if location["value"]["type"] == "base64" {
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(value)
+            .ok()?;
+        return other_app(&String::from_utf8_lossy(&bytes));
+    }
+    other_app(value)
 }
 
 /// Applies one BiDi event to the tab it names; whether that changed its
@@ -806,7 +814,7 @@ fn record(tabs: &mut Tabs, method: &str, p: &Value) -> bool {
         }
         "browsingContext.navigationStarted" => {
             // No page comes and Firefox reports no end, so the tab does not wait.
-            if let Some(scheme) = other_app(&p["url"]) {
+            if let Some(scheme) = p["url"].as_str().and_then(other_app) {
                 page.log_unopened(&scheme);
                 return false;
             }
@@ -897,20 +905,22 @@ fn record(tabs: &mut Tabs, method: &str, p: &Value) -> bool {
         }
         "network.responseStarted" | "network.responseCompleted" | "network.fetchError" => {
             let id = p["request"]["request"].as_str().unwrap_or_default();
-            let Some(entry) = page.requests.iter_mut().rev().find(|r| r.id == id) else {
-                return false;
-            };
-            if method == "network.fetchError" {
-                entry.failure = Some(text(&p["errorText"]));
-            } else {
-                let response = &p["response"];
-                entry.status = response["status"].as_u64().map(|s| s as u16);
-                entry.mime_type = response["mimeType"].as_str().map(bounded);
+            let failed = method == "network.fetchError";
+            let status = p["response"]["status"].as_u64().map(|s| s as u16);
+            // The log drops an old entry, and the page may still wait for it.
+            let logged = page.requests.iter_mut().rev().find(|r| r.id == id);
+            if let Some(entry) = logged {
+                if failed {
+                    entry.failure = Some(text(&p["errorText"]));
+                } else {
+                    entry.status = status;
+                    entry.mime_type = p["response"]["mimeType"].as_str().map(bounded);
+                }
             }
             // A page stays when the server has none to show instead, which
             // Firefox reports only as this response, or when its request
             // ended. (A request that failed brings an error page.)
-            let none = matches!(entry.status, Some(204 | 205)) || entry.failure.is_some();
+            let none = failed || matches!(status, Some(204 | 205));
             // Nor is there one when it redirects to another app. Whether the
             // response then completes or fails depends on the app.
             let elsewhere = (method == "network.responseStarted" && p["navigation"].is_string())
@@ -2450,8 +2460,10 @@ mod tests {
             let (waits, logged) = navigate(page, 302, location);
             assert!(waits && logged.is_empty(), "{location}: {logged}");
         }
-        let (waits, logged) = navigate(page, 200, "myapp://x");
-        assert!(waits && logged.is_empty(), "no redirect: {logged}");
+        for status in [200, 304] {
+            let (waits, logged) = navigate(page, status, "myapp://x");
+            assert!(waits && logged.is_empty(), "{status}: {logged}");
+        }
 
         // An image of the page may redirect anywhere.
         let to = json!({ "type": "string", "value": "myapp://x" });
@@ -2462,6 +2474,21 @@ mod tests {
         record(&mut tabs, "network.beforeRequestSent", &image);
         record(&mut tabs, "network.responseStarted", &image);
         assert!(tabs.0["top"].console.is_empty());
+
+        // The header is not UTF-8, and the log no longer has the request.
+        let started = json!({ "context": "top", "navigation": "n2", "url": page });
+        record(&mut tabs, "browsingContext.navigationStarted", &started);
+        tabs.0.get_mut("top").unwrap().requests.clear();
+        let value =
+            base64::engine::general_purpose::STANDARD.encode(b"mailto:a@a.test?subject=\xfc");
+        let to = json!({ "type": "base64", "value": value });
+        let redirect = json!({ "context": "top", "navigation": "n2",
+            "request": { "request": "r2" },
+            "response": { "status": 302, "headers": [{ "name": "location", "value": to }] } });
+        assert!(record(&mut tabs, "network.responseStarted", &redirect));
+        let page = &tabs.0["top"];
+        assert!(page.opening.is_none());
+        assert!(page.console[0].text.contains("a mailto: link"));
     }
 
     #[test]

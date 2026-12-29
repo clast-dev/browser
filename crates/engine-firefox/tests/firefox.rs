@@ -2649,6 +2649,32 @@ async fn page_with_links(links: &[&str]) -> String {
 /// and the tab waited for a page that never came.
 #[tokio::test]
 async fn a_link_to_another_app_leaves_the_tab_its_input() {
+    // `mailto:` aside, Firefox asks only when there is an app for the link. So
+    // the test runs itself again with one for `tel:`.
+    const APPS: &str = "CLAST_TEST_APPS";
+    let Some(apps) = std::env::var_os(APPS) else {
+        let apps = tempfile::tempdir().unwrap();
+        std::fs::create_dir(apps.path().join("applications")).unwrap();
+        let called = apps.path().join("called");
+        let entry = format!(
+            "[Desktop Entry]\nType=Application\nName=Caller\nExec=touch {} %u\n\
+             MimeType=x-scheme-handler/tel;\n",
+            called.display()
+        );
+        std::fs::write(apps.path().join("applications/caller.desktop"), entry).unwrap();
+        let default = "[Default Applications]\nx-scheme-handler/tel=caller.desktop\n";
+        std::fs::write(apps.path().join("mimeapps.list"), default).unwrap();
+        let test = "a_link_to_another_app_leaves_the_tab_its_input";
+        let again = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([test, "--exact", "--nocapture"])
+            .env(APPS, apps.path())
+            .env("XDG_CONFIG_HOME", apps.path())
+            .env("XDG_DATA_HOME", apps.path())
+            .status()
+            .unwrap();
+        assert!(again.success());
+        return;
+    };
     let firefox = firefox().await;
     let context = firefox.create_context().await.unwrap();
     let links = [
@@ -2671,21 +2697,25 @@ async fn a_link_to_another_app_leaves_the_tab_its_input() {
         press(&context, &tab, [10.0, row as f64 * 40.0 + 20.0], 1).await;
         // A new tab stays empty, and has the message.
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        let told = loop {
+        let (last, told) = loop {
             let last = context.tab_ids().pop().unwrap();
             let console = context.console(&last).await.unwrap().entries;
             if let Some(told) = console.into_iter().find(|entry| entry.text == wanted) {
-                break told;
+                break (last, told);
             }
             assert!(std::time::Instant::now() < deadline, "{link} logs nothing");
             tokio::time::sleep(Duration::from_millis(20)).await;
         };
         assert_eq!(told.level, Level::Warning);
-        assert!(!context.loading(&tab).await.unwrap(), "{link}");
+        for tab in [&tab, &last] {
+            assert!(!context.loading(tab).await.unwrap(), "{link}");
+        }
         press(&context, &tab, [10.0, count], 1).await;
         title(&context, &tab, &(row + 1).to_string()).await;
     }
     assert_eq!(context.tab_ids().len(), 2);
+    let called = std::path::Path::new(&apps).join("called");
+    assert!(!called.exists(), "the app started");
 }
 
 /// The bar Firefox tells of a refused popup in would resize the page.
