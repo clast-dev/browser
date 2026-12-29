@@ -5606,8 +5606,8 @@ struct Opens {
     /// script, by target: the session it attached for, and when.
     paused: HashMap<String, (String, Instant)>,
     /// Sessions the browser attached for pages that are no popup, and
-    /// popups nobody decided on: they wait to be resumed and let go.
-    unwanted: Vec<String>,
+    /// popups nobody decided on, by target: they wait to be resumed.
+    unwanted: Vec<(String, String)>,
     /// Each link that asked for a new tab or window ([`cdp::LINK_OPENS`]) and
     /// got none yet: its page's session, whether a click or key allowed it, and
     /// then behind the shown tab, its number, and when.
@@ -5656,7 +5656,7 @@ impl Opens {
                     self.note_lone(target);
                     (self.lone_paused).insert(target.to_owned(), paused);
                 } else {
-                    self.unwanted.push(session.to_owned());
+                    (self.unwanted).push((target.to_owned(), session.to_owned()));
                 }
                 true
             }
@@ -5717,7 +5717,7 @@ impl Opens {
             .retain(|(_, target, _)| own.made.iter().all(|(made, _)| made != target));
         for (made, _) in &own.made {
             let paused = self.lone_paused.remove(made);
-            self.unwanted.extend(paused.map(|(session, _)| session));
+            (self.unwanted).extend(paused.map(|(session, _)| (made.clone(), session)));
         }
     }
 
@@ -5734,8 +5734,8 @@ impl Opens {
             .partition(|(session, ..)| known(session));
         self.links = links;
         if self.links.is_empty() {
-            let paused = std::mem::take(&mut self.lone_paused).into_values();
-            self.unwanted.extend(paused.map(|(session, _)| session));
+            let paused = std::mem::take(&mut self.lone_paused).into_iter();
+            (self.unwanted).extend(paused.map(|(target, (session, _))| (target, session)));
             return false;
         }
         if self.lone.is_empty() || own.making > 0 {
@@ -5921,17 +5921,17 @@ impl Opens {
         let fresh = |at: &Instant, within| now.duration_since(*at) < within;
         // A popup no decision came for must not wait for ever.
         let unwanted = &mut self.unwanted;
-        self.paused.retain(|_, (session, at)| {
+        self.paused.retain(|target, (session, at)| {
             let keep = fresh(at, POPUP_HEARD_FOR);
             if !keep {
-                unwanted.push(std::mem::take(session));
+                unwanted.push((target.clone(), std::mem::take(session)));
             }
             keep
         });
-        self.lone_paused.retain(|_, (session, at)| {
+        self.lone_paused.retain(|target, (session, at)| {
             let keep = fresh(at, POPUP_HEARD_FOR);
             if !keep {
-                unwanted.push(std::mem::take(session));
+                unwanted.push((target.clone(), std::mem::take(session)));
             }
             keep
         });
@@ -6122,7 +6122,7 @@ impl ChromiumContext {
         use tokio::sync::broadcast::error::TryRecvError;
         // A tab being opened waits for this before its first script.
         opens.leave_own(&self.own_pages());
-        self.let_go(opens);
+        self.let_go(opens).await;
         let reply = self
             .cdp
             .call(
@@ -6147,7 +6147,7 @@ impl ChromiumContext {
             again |= opens.hear(&e);
         }
         opens.leave_own(&self.own_pages());
-        self.let_go(opens);
+        self.let_go(opens).await;
         self.note_live(opens).await;
         again |= opens.match_links(&self.own_pages());
         let seen = &mut discovery.seen;
@@ -6212,8 +6212,8 @@ impl ChromiumContext {
             // opener may wait for it.
             if !registered {
                 opens.refuse(&target, &reply);
-                opens.unwanted.extend(paused);
-                self.let_go(opens);
+                (opens.unwanted).extend(paused.map(|session| (target.clone(), session)));
+                self.let_go(opens).await;
             }
             let closed = registered || self.close_page(&target).await.is_ok();
             if closed {
@@ -6230,7 +6230,7 @@ impl ChromiumContext {
             }
         }
         opens.forget_old();
-        self.let_go(opens);
+        self.let_go(opens).await;
         Ok(again)
     }
 
@@ -6271,11 +6271,21 @@ impl ChromiumContext {
     /// no tab is made of. None is waited for: it may answer only once its
     /// server does. Their sessions stay until the pages go: the end of one
     /// that set a location, here to none, would give the page the computer's.
-    fn let_go(&self, opens: &mut Opens) {
-        for session in std::mem::take(&mut opens.unwanted) {
+    async fn let_go(&self, opens: &mut Opens) {
+        for (target, session) in std::mem::take(&mut opens.unwanted) {
             let resume = "Runtime.runIfWaitingForDebugger";
-            let (method, nowhere) = test_setup::location(&Place::default());
-            (self.cdp).send_and_forget(Some(&session), method, nowhere);
+            // A tab's own session says where it is, and may have by now.
+            let tab = self.tab_of_target(&target).await.is_some();
+            if !tab
+                && self
+                    .own_pages()
+                    .made
+                    .iter()
+                    .all(|(made, _)| *made != target)
+            {
+                let (method, nowhere) = test_setup::location(&Place::default());
+                (self.cdp).send_and_forget(Some(&session), method, nowhere);
+            }
             (self.cdp).send_and_forget(Some(&session), resume, json!({}));
         }
     }
@@ -12923,7 +12933,7 @@ mod tests {
         opens.hear(&link("elsewhere", true));
         opens.hear(&attached("other"));
         assert!(!opens.match_links(&none));
-        assert_eq!(opens.unwanted, ["s-other"]);
+        assert_eq!(opens.unwanted, [("other".into(), "s-other".into())]);
         assert!(opens.links.is_empty() && !opens.heard("other"));
         opens.lone.clear();
 
@@ -13175,7 +13185,7 @@ mod tests {
         assert!(!opens.hear(&attached("s4", "own-session", "c", true, false)));
         assert_eq!(opens.paused["popup"].0, "s1");
         assert_eq!(opens.paused.len(), 1);
-        assert_eq!(opens.unwanted, ["s2"]);
+        assert_eq!(opens.unwanted, [("fresh-tab".into(), "s2".into())]);
 
         // A popup listed before its held session came waits for it; once
         // that wait is over, it is attached to as any page.
@@ -13194,7 +13204,7 @@ mod tests {
         opens.paused.get_mut("popup").unwrap().1 -= POPUP_HEARD_FOR * 2;
         opens.forget_old();
         assert!(opens.paused.is_empty());
-        assert_eq!(opens.unwanted, ["s2", "s1"]);
+        assert_eq!(opens.unwanted[1], ("popup".into(), "s1".into()));
     }
 
     /// #534: a tab is known to adoption from its attach on, so one that
@@ -14326,6 +14336,21 @@ mod tests {
         };
         let said = tokio::time::timeout(Duration::from_secs(10), said).await;
         assert_eq!(said.expect("the popup asks"), "error 2");
+
+        // The popup that does not close holds up the scan, which then finds a
+        // tab that has a location by now, and leaves it that.
+        let there = json!({ "location": { "latitude": 1, "longitude": 2 } });
+        let there = SetupChange::Add(serde_json::from_value(there).unwrap());
+        let other = context.open_tab(None).await.unwrap();
+        context.change_setup(&other, there).await.unwrap().unwrap();
+        // The page loads only once the scan let it go.
+        context.navigate(&other, &origin).await.unwrap();
+        let live = context.tab(&other).await.unwrap();
+        let ask = json!({ "awaitPromise": true, "expression":
+            "new Promise((done) => navigator.geolocation.getCurrentPosition(
+                (p) => done(p.coords.latitude), (e) => done('error ' + e.code)))" });
+        let said = context.call(&live, "Runtime.evaluate", ask).await.unwrap();
+        assert_eq!(said["result"]["value"], 1, "{said}");
         context.closes_fail.store(false, Ordering::Relaxed);
     }
 
