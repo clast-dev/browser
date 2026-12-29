@@ -215,7 +215,11 @@ async fn is_elsewhere(isolate_sites: bool) {
     };
     let heard = tokio::time::timeout(Duration::from_secs(5), hears).await;
     heard.expect("the frame has the new timezone");
+    let again = add(&context, &tab, json!({ "timezone": "America/New_York" })).await;
+    assert_ne!(again, zone);
+    let zone = again;
     let listed = change(&context, &tab, SetupChange::List).await.unwrap();
+    assert_eq!(listed.items[1].id, zone);
     let listed: Vec<_> = listed.items.iter().map(|i| i.value.as_deref()).collect();
     assert_eq!(listed, [Some("de-DE"), Some("America/New_York")]);
     remove(&context, &tab, &language).await;

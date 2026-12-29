@@ -56,9 +56,13 @@ impl Setup {
         place
     }
 
-    /// Takes the [`Place`] of `other` for its own. The rest stays.
+    /// Takes the items of the [`Place`] of `other` for its own. The rest stays.
     pub fn take_place(&mut self, other: &Self) {
-        if self.place() != other.place() {
+        let ids = |setup: &Self| -> Vec<String> {
+            let place = setup.items.iter().filter(|i| in_place(&i.item));
+            place.map(|i| i.id.clone()).collect()
+        };
+        if ids(self) != ids(other) {
             self.items.retain(|i| !in_place(&i.item));
             let place = other.items.iter().filter(|i| in_place(&i.item));
             self.items.extend(place.cloned());
@@ -213,11 +217,16 @@ mod tests {
         setup.take_place(&before);
         assert_eq!(setup.place(), before.place());
         assert_eq!(setup.items().len(), MAX_SETUP_ITEMS - 1);
+        // The same timezone again is an item of its own.
+        let mut again = setup.clone();
+        let id = again.add(zone("Asia/Tokyo")).unwrap();
+        setup.take_place(&again);
+        assert_eq!(setup.list().items.last().unwrap().id, id);
         setup.leave_place(Some("s2"));
         assert_eq!(setup.items().len(), MAX_SETUP_ITEMS - 1, "a script");
         setup.leave_place(None);
         assert_eq!(setup.place(), Place::default());
-        let next = format!("s{}", MAX_SETUP_ITEMS + 2);
+        let next = format!("s{}", MAX_SETUP_ITEMS + 3);
         assert_eq!(setup.add(zone("UTC")), Ok(next));
     }
 }

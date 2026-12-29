@@ -1430,9 +1430,9 @@ without the `test_setup` capability (every engine but Chromium) `unsupported`.
 - **Shared processes:** Chromium keeps the timezone and the language of `Intl` for
   a whole process, which a page can share with its popups. So those of the same
   site read their opener's, also when it changes later, and a tab that a page
-  opened is refused one of its own with `bad_request`. Frames of one other site in
-  two tabs can share a process too: what one tab sets or removes then shows in the
-  other's frame. Use a second workspace for a tab that must not notice. Service
+  opened is refused one of its own with `bad_request`. Where Chromium gives a
+  frame of another site a process of its own, a second tab with a page or frame of
+  that site can share it, and what one tab sets or removes then shows there. Use a second workspace for a tab that must not notice. Service
   workers and shared workers are not covered.
 - **Documents:** storage and scripts reach only the page itself. Nothing is written or run in its frames
   or in the tabs it opens. What those share by the browser's own rules they still
