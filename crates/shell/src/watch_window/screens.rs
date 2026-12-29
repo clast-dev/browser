@@ -38,7 +38,7 @@ pub(super) struct Open {
 }
 
 /// What the person typed for the address and did not send.
-pub(super) struct Typed {
+struct Typed {
     prefix: Option<Prefix>,
     text: SharedString,
     /// The tab it was for. Without one it was for the start page.
@@ -192,27 +192,21 @@ impl BrowserWindow {
         };
         let arrival = own.arrival().cloned();
         self.go_to(back, window, cx);
-        self.unsent = typed.map(|typed| match arrival {
-            // The tab it was for, unless that did not open.
-            Some(Some(tab)) if typed.expecting => Typed {
-                tab: Some(tab),
-                ..typed
-            },
-            _ => typed,
-        });
-        self.type_again(window, cx);
-    }
-
-    /// Puts the unsent address back once its tab is on show.
-    pub(super) fn type_again(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.wanted.is_some() {
+        let Some(typed) = typed else { return };
+        let tab = match arrival {
+            // The one it was for, unless that did not open.
+            Some(Some(tab)) if typed.expecting => Some(tab),
+            _ => typed.tab,
+        };
+        // Another tab has an address of its own.
+        let comes = match &self.wanted {
+            Some(wanted) => tab.as_ref() == Some(wanted),
+            None => self.expecting && typed.expecting || self.shown.is_none() || self.shown == tab,
+        };
+        if !comes {
             return;
         }
-        let typed = self.unsent.take().filter(|typed| {
-            // Another tab has an address of its own.
-            self.expecting || self.shown.is_none() || self.shown == typed.tab
-        });
-        let Some(typed) = typed else { return };
+        self.drafted = self.wanted.clone();
         if let Some(prefix) = typed.prefix {
             (self.address).update(cx, |view, cx| view.accept_prefix(prefix, window, cx));
         }

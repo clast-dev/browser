@@ -21,7 +21,7 @@ use super::composing::Place;
 use super::files::Files;
 use super::leave::{HandedBack, Target};
 use super::own::{self, OwnTabs};
-use super::screens::{Open, Typed};
+use super::screens::Open;
 use super::session_list::{self, Connection};
 use super::{Link, WatchWindow, content_size, hint, session_tabs};
 use crate::address_prefix::Prefix;
@@ -84,8 +84,9 @@ pub(super) struct BrowserWindow {
     pub(super) showing: Showing,
     /// Settings, History or Usage over the start page, which is on show then.
     pub(super) screen: Option<Open>,
-    /// What the person typed before a screen, until its tab is on show again.
-    pub(super) unsent: Option<Typed>,
+    /// A tab on its way back after a screen, for which the field has what the
+    /// person typed before.
+    pub(super) drafted: Option<Tab>,
     /// The person's tab on show, and its page once it has one to show.
     pub(super) shown: Option<Tab>,
     pub(super) page: Option<Entity<WatchWindow>>,
@@ -249,7 +250,7 @@ impl BrowserWindow {
             files,
             showing: Showing::Home,
             screen: None,
-            unsent: None,
+            drafted: None,
             shown: None,
             page: None,
             wanted: None,
@@ -388,7 +389,7 @@ impl BrowserWindow {
     /// Lets go of what the page area shows, for the start page. The person's
     /// tabs stay open, and the list marks the session they leave.
     pub(super) fn leave(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        (self.screen, self.unsent) = (None, None);
+        (self.screen, self.drafted) = (None, None);
         self.agent_events.clear();
         match std::mem::replace(&mut self.showing, Showing::Home) {
             Showing::Home => {}
@@ -595,11 +596,16 @@ impl BrowserWindow {
                 self.sidebar.read(cx).scroll_to_tab(at, cx);
             }
         }
+        let drafted = switched
+            && self
+                .drafted
+                .take()
+                .is_some_and(|tab| self.shown == Some(tab));
         let back = (self.shown.clone().filter(|_| switched && !self.expecting))
             .and_then(|tab| self.own.update(cx, |own, _| own.take_back(&tab)));
         if let Some((url, going)) = &back {
             self.address.update(cx, |view, cx| {
-                view.sync(url, true, true, window, cx);
+                view.sync(url, !drafted, true, window, cx);
             });
             if *going {
                 self.leaving = Leaving::Loading;
@@ -632,7 +638,7 @@ impl BrowserWindow {
             self.focus_address(false, window, cx);
         } else if first.is_none() && self.leaving == Leaving::No && !self.expecting {
             // What the person typed for the new tab meanwhile stays.
-            let replaces = switched && arrival.is_none();
+            let replaces = switched && arrival.is_none() && !drafted;
             self.address.update(cx, |view, cx| {
                 view.sync(url, replaces, true, window, cx);
             });
@@ -654,7 +660,7 @@ impl BrowserWindow {
                 self.focus_page(window, cx);
             }
         }
-        if switched && arrival.is_none() && !self.expecting {
+        if switched && arrival.is_none() && !self.expecting && !drafted {
             self.focus_page(window, cx);
         } else if self.shows_home(cx) && self.page_has_keys(window, cx) {
             // Back at the start page, which covers the tab's page.
@@ -665,7 +671,6 @@ impl BrowserWindow {
         self.refresh_suggestions(SuggestionUpdate::Refresh, cx);
         let shown = self.shown.clone().filter(|_| !self.expecting);
         self.files.update(cx, |files, cx| files.show(shown, cx));
-        self.type_again(window, cx);
         cx.notify();
     }
 
@@ -824,6 +829,7 @@ impl BrowserWindow {
     /// Opens a tab that goes to `address`, or to the start page. One is on its
     /// way at a time, and an address meanwhile is for that one.
     fn open_tab(&mut self, address: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        self.drafted = None;
         if address.is_none() && !self.expecting {
             self.address.update(cx, |view, cx| {
                 view.sync("", true, true, window, cx);
@@ -2798,8 +2804,22 @@ mod tests {
         window.cx.simulate_keystrokes("escape");
         let select = TabCommand::Select(Tab("t2".into()));
         assert_eq!(window.asked.commands(), [select]);
+        assert_eq!(window.address(), "three", "at once");
+        window.cx.simulate_input("+");
+        window.change(|_| {});
         window.change(|frame| assert!(frame.tabs.select(&Tab("t2".into()))));
-        assert_eq!(window.address(), "three");
+        window.cx.simulate_input("1");
+        assert_eq!(window.address(), "three+1", "also what comes meanwhile");
+
+        // Ctrl+T before that tab is there.
+        window.cx.simulate_keystrokes("ctrl-,");
+        window.change(|frame| assert!(frame.tabs.select(&Tab("t0".into()))));
+        window.cx.simulate_keystrokes("escape ctrl-t");
+        assert_eq!(window.address(), "");
+        window.open_arrives("t4");
+        assert_eq!(window.address(), "", "it is for another tab");
+        window.change(|frame| assert!(frame.tabs.select(&Tab("t2".into()))));
+        window.enter("three");
 
         // Without its tab it goes: another one has its own address.
         window.cx.simulate_keystrokes("ctrl-,");
