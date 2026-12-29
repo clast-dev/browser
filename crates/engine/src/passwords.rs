@@ -231,8 +231,9 @@ impl Passwords {
     fn trim(&mut self) {
         let mut bytes: usize = self.0.iter().map(|h| h.value.len()).sum();
         while self.0.len() > MAX_VALUES || (bytes > MAX_BYTES && self.0.len() > 1) {
-            let came = self.0.iter().filter(|h| !h.typed).count();
-            let typed = came <= MAX_VALUES / 2;
+            let came = || self.0.iter().filter(|h| !h.typed);
+            let came_bytes: usize = came().map(|h| h.value.len()).sum();
+            let typed = came().count() <= MAX_VALUES / 2 && came_bytes <= MAX_BYTES / 2;
             let oldest = self.0.iter().position(|h| h.typed == typed);
             bytes -= self.0.remove(oldest.unwrap_or(0)).value.len();
         }
@@ -311,6 +312,16 @@ mod tests {
             }
             assert_eq!(many.values().len(), MAX_VALUES);
             assert!(many.values().contains(&mine.to_owned()), "{mine}");
+            // The same for few, but long ones, that are there first.
+            let mut long = Passwords::default();
+            for i in 0..=MAX_BYTES / 65536 {
+                let value = format!("{i:02}{}", "x".repeat(65534));
+                long.record(&json!([format!("f{i}"), value, settled]).to_string());
+            }
+            long.record(&json!(["mine", mine, !settled]).to_string());
+            assert!(long.values().contains(&mine.to_owned()), "{mine}");
+            let bytes: usize = long.values().iter().map(String::len).sum();
+            assert!(bytes <= MAX_BYTES, "{bytes}");
         }
         // Typing on in such a field keeps what it came with.
         seen.seen(vec!["came".into()]);
