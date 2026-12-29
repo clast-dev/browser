@@ -36,6 +36,15 @@ const PASSWORD: &str = "Hunter22";
 /// two short values in fields, and a key that holds both. `/labelled` adds a
 /// button with the value in its label, its section's label and its text, which
 /// an anchor cuts off inside the value.
+///
+/// Those under `/came` put the value of a field that nobody touched in their
+/// address and title: one that came with the page, one that a script adds
+/// later, also in a shadow root or emptied at once, and one that a script fills,
+/// also when the page then only changes a text.
+/// The field of `/focused` is filled after the page loaded. Its own `focus`
+/// handler shows it as text, puts the value in the address only and empties it.
+/// `/moved` takes its field from a frame, shows it as text, and has it out of the
+/// page for a moment.
 async fn serve() -> u16 {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -118,6 +127,58 @@ async fn serve() -> u16 {
                          <button onclick=\"document.title = 'T ' + c.value; this.textContent = 'Named'\">Name</button>\
                          <button onclick=\"location = '/working?q=' + c.value\">Go</button>\
                          <button onclick=\"location = '/held?q=' + c.value\">Hold</button>"
+                    ),
+                    path if path.starts_with("/came") => {
+                        let field = format!("<input id=c type=password value={PASSWORD}>");
+                        let page = match path {
+                            "/came/parsed" => format!("{field}<script>tell(c.value)</script>"),
+                            "/came/emptied" => format!(
+                                "<p id=o></p><script>setTimeout(() => {{\
+                                 o.innerHTML = '{field}'; tell(c.value); c.value = '' }}, 300)</script>"
+                            ),
+                            "/came/restored" => format!(
+                                "<input id=c type=password><p id=o>Wait</p><script>\
+                                 onload = () => setTimeout(() => {{ c.value = '{PASSWORD}';\
+                                 const title = document.querySelector('title').firstChild;\
+                                 history.replaceState({{}}, '', '?p=' + c.value);\
+                                 title.data = 'T ' + c.value }}, 300)</script>"
+                            ),
+                            "/came/added" => format!(
+                                "<p id=o></p><script>setTimeout(() => {{\
+                                 o.innerHTML = '<b>{field}</b>'; tell(c.value) }}, 300)</script>"
+                            ),
+                            "/came/shadow" => format!(
+                                "<p id=o></p><script>setTimeout(() => {{\
+                                 const host = document.createElement('div');\
+                                 const root = host.attachShadow({{ mode: 'open' }});\
+                                 o.append(host); setTimeout(() => {{\
+                                 root.innerHTML = '<b>{field}</b>';\
+                                 tell(root.querySelector('input').value) }}, 50) }}, 300)</script>"
+                            ),
+                            _ => format!(
+                                "<input id=c type=password>\
+                                 <script>c.value = '{PASSWORD}'; tell(c.value)</script>"
+                            ),
+                        };
+                        format!(
+                            "<title>Login</title><script>function tell(v) {{\
+                             history.replaceState({{}}, '', '?p=' + v);\
+                             document.title = 'T ' + v; }}</script>{page}"
+                        )
+                    }
+                    "/moved" => "<title>Login</title><button onclick=\"document.title = 'T ' + f.value\">Show</button>\
+                         <p id=o></p><iframe id=t srcdoc='<input type=password aria-label=Code>'></iframe>\
+                         <script>let f; t.onload = () => {\
+                         f = t.contentDocument.querySelector('input'); document.body.append(f); t.remove();\
+                         setTimeout(() => { f.type = 'text'; f.remove(); setTimeout(() => {\
+                         document.body.append(f); o.textContent = 'Ready' }, 50) }, 50) }</script>"
+                        .to_owned(),
+                    "/focused" => format!(
+                        "<title>Login</title><input id=c type=password><script>\
+                         c.onfocus = () => {{ c.type = 'text';\
+                         history.replaceState({{}}, '', '?p=' + c.value); c.value = ''; }};\
+                         setTimeout(() => {{ c.value = '{PASSWORD}'; console.log('filled') }}, 300)\
+                         </script>"
                     ),
                     path if path.starts_with("/working") => "<title>Work</title>\
                          <button onclick=work()>Work</button><p id=o></p>\
@@ -929,6 +990,88 @@ async fn replies_about_a_tab_hide_a_password_the_page_copied() {
     assert_eq!(report.failed, None, "{report:?}");
     agent.reload(&tab).await.unwrap();
     agent.back(&tab).await.unwrap();
+}
+
+/// `tab_info`, once it contains `what`. It reads no field, as a snapshot does.
+async fn informs(agent: &mut Client, tab: &Tab, what: &str) -> String {
+    for _ in 0..200 {
+        let info = agent.tab_info(tab).await.unwrap();
+        let info = format!("{} {}", info.url, info.title.text);
+        if info.contains(what) {
+            return info;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("the tab never said {what}");
+}
+
+/// #810: no call reads the page or acts on it before the replies.
+#[tokio::test]
+async fn replies_about_a_tab_hide_a_password_that_nobody_typed() {
+    let (service, port) = (Service::start().await, serve().await);
+    let agent = &mut service.workspace().await;
+    for came in ["parsed", "emptied", "added", "shadow", "set", "restored"] {
+        let page = format!("http://a.localhost:{port}/came/{came}");
+        let tab = agent.open_tab(Some(&page)).await.unwrap();
+        let info = informs(agent, &tab, " T ").await;
+        assert_eq!(info, format!("{page}?p=[secret] T [secret]"));
+        let listed = format!("{:?}", agent.list_tabs().await.unwrap());
+        assert!(
+            listed.contains("?p=[secret]") && !listed.contains(PASSWORD),
+            "{listed}"
+        );
+        // In another tab, that no other call has asked about.
+        let other = agent.open_tab(Some(&page)).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let url = format!("http://127.0.0.1:1/?q={PASSWORD}");
+        let error = agent.navigate(&other, &url).await.unwrap_err().to_string();
+        assert!(error.contains("127.0.0.1:1/?q=[secret]"), "{came}: {error}");
+        agent.close_tab(&other).await.unwrap();
+        // Typing on in the field does not forget what it came with.
+        for key in ["Tab", "End", "x"] {
+            agent.press(&tab, None, key).await.unwrap();
+        }
+        let text = agent.snapshot(&tab).await.unwrap().content.text;
+        assert!(!text.contains(PASSWORD), "{text}");
+        let info = informs(agent, &tab, " T ").await;
+        assert_eq!(info, format!("{page}?p=[secret] T [secret]"));
+        agent.close_tab(&tab).await.unwrap();
+    }
+}
+
+/// #673: the keyboard focuses the field, so no pointer event comes first.
+#[tokio::test]
+async fn a_field_that_its_focus_handler_shows_as_text_hides_its_password() {
+    let (service, port) = (Service::start().await, serve().await);
+    let agent = &mut service.workspace().await;
+    let page = format!("http://a.localhost:{port}/focused");
+    let tab = agent.open_tab(Some(&page)).await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let console = agent.inspect().console(&tab, None).await.unwrap();
+        if format!("{console:?}").contains("filled") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the page never filled its field");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    agent.press(&tab, None, "Tab").await.unwrap();
+    let info = informs(agent, &tab, "?p=").await;
+    assert_eq!(info, format!("{page}?p=[secret] Login"));
+}
+
+#[tokio::test]
+async fn a_field_that_was_in_a_frame_and_out_of_the_page_hides_its_password() {
+    let (service, port) = (Service::start().await, serve().await);
+    let agent = &mut service.workspace().await;
+    let page = format!("http://a.localhost:{port}/moved");
+    let tab = agent.open_tab(Some(&page)).await.unwrap();
+    let text = shows(agent, &tab, "Ready").await;
+    let field = ref_of(&text, "textbox \"Code\"");
+    agent.fill(&tab, &field, PASSWORD).await.unwrap();
+    press(agent, &tab, "Show").await.unwrap();
+    let info = informs(agent, &tab, " T ").await;
+    assert_eq!(info, format!("{page} T [secret]"));
 }
 
 /// The browser encodes a host's letters outside ASCII.

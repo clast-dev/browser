@@ -184,7 +184,11 @@ pub async fn assert_inspects<C: Context>(context: &C, url: &str) {
     let marks = url.replace("inspect.html", "inspect-marks.html");
     context.navigate(&tab, &marks).await.unwrap();
     let json = inspect(context, &tab, "#text").await.to_json();
-    assert!(json.contains("\"[secret][secret]"));
+    // An app then looks for what the tab held too, and a password that reaches
+    // from one mark into the next makes them one.
+    let by_app = context.hidden_by_app(&tab, &[]).await.unwrap().is_some();
+    let marks = "[secret]".repeat(if by_app { 1 } else { 4096 });
+    assert!(json.contains(&format!("\"{marks}\"")), "{json}");
     assert!(json.len() < 40_000, "{}", json.len());
     context.close_tab(&tab).await.unwrap();
 }
