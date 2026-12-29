@@ -2,6 +2,7 @@
 //! does on Chromium, and tells the service only that something changed.
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use clast_browser_engine::{
     AnchorMatch, Context, Engine, InspectOptions, InspectTarget, ShownText, TabEventKind, TabId,
@@ -14,6 +15,7 @@ const PASSWORD: &str = "Hunter22";
 
 pub(super) async fn a_page_that_copies_a_password_shows_it_nowhere(engine: &WebKitEngine) {
     let context = Arc::new(engine.create_context().await.unwrap());
+    a_password_that_nobody_typed_is_known(&context).await;
     let url = fixture_url("passwords.html");
     let tab = context.open_tab(Some(&url)).await.unwrap();
     let before = context.snapshot(&tab).await.unwrap();
@@ -100,6 +102,24 @@ pub(super) async fn a_page_that_copies_a_password_shows_it_nowhere(engine: &WebK
     assert!(shown.contains("\"Typed [secret]\""), "{shown}");
     assert!(!shown.contains("Shadow33"), "{shown}");
     println!("a_page_that_copies_a_password_shows_it_nowhere passed");
+}
+
+/// #673, #810: no call reads the page or acts on it.
+async fn a_password_that_nobody_typed_is_known(context: &WebKitContext) {
+    let url = fixture_url("passwords-untouched.html");
+    let tab = context.open_tab(Some(&url)).await.unwrap();
+    let texts = ["Parsed55", "Added555", "Shown666", "Focus777"]
+        .map(|p| ShownText::Title(format!("Hello {p}")));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let shown = context.hidden_by_app(&tab, &texts).await.unwrap().unwrap();
+        if shown.iter().all(|text| text == "Hello [secret]") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{shown:?}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    context.close_tab(&tab).await.unwrap();
 }
 
 /// #919: what the service asks the app before it shows it, and an element that
