@@ -181,8 +181,8 @@ pub use clast_browser_protocol::{
 };
 pub use clast_browser_protocol::{PageScripts, Script, ScriptMatch, ScriptSource, ScriptsQuery};
 pub use clast_browser_protocol::{
-    SETUP_ITEM_FORM, SetupCookie, SetupInfo, SetupItem, SetupKind, SetupScript, SetupStorage,
-    TestSetup,
+    PermissionState, SETUP_ITEM_FORM, SetupCookie, SetupInfo, SetupItem, SetupKind, SetupLocation,
+    SetupPermission, SetupScript, SetupStorage, TestSetup,
 };
 pub use clast_browser_protocol::{
     VIEWPORT_PRESETS, ViewportPreset, parse_viewport, viewport_choice, viewport_preset,
@@ -2263,7 +2263,7 @@ pub fn describe_downloads(downloads: &[Download]) -> String {
 pub const MISSED_EVENTS: &str = "some events were missed; this list is incomplete";
 
 /// A tab's setup as text, in the order it applies: id, kind, origin, storage
-/// keys or size of the source, and the error it last ended with. The MCP
+/// keys, size of the source or value, and the error it last ended with. The MCP
 /// adapter and the CLI both print it.
 pub fn describe_test_setup(setup: &TestSetup) -> String {
     let mut out = String::new();
@@ -2278,9 +2278,16 @@ pub fn describe_test_setup(setup: &TestSetup) -> String {
             SetupKind::LocalStorage => "local_storage",
             SetupKind::SessionStorage => "session_storage",
             SetupKind::Script => "script",
+            SetupKind::Timezone => "timezone",
+            SetupKind::Language => "language",
+            SetupKind::Location => "location",
         };
-        let origin = item.origin.as_deref().unwrap_or("any origin");
-        out.push_str(&format!("{}  {kind}  {origin}", item.id));
+        let of = item.value.as_deref().or(item.origin.as_deref());
+        out.push_str(&format!(
+            "{}  {kind}  {}",
+            item.id,
+            of.unwrap_or("any origin")
+        ));
         if !item.keys.is_empty() {
             out.push_str(&format!("  keys: {}", item.keys.join(", ")));
         }

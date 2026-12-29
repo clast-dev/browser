@@ -40,8 +40,8 @@ pub use request_rules::{
 };
 pub use site_brief::*;
 pub use test_setup::{
-    MAX_SETUP_BYTES, MAX_SETUP_ITEMS, SETUP_ITEM_FORM, SetupCookie, SetupInfo, SetupItem,
-    SetupKind, SetupScript, SetupStorage, TestSetup,
+    MAX_SETUP_BYTES, MAX_SETUP_ITEMS, PermissionState, SETUP_ITEM_FORM, SetupCookie, SetupInfo,
+    SetupItem, SetupKind, SetupLocation, SetupPermission, SetupScript, SetupStorage, TestSetup,
 };
 
 /// Updates the tab's media preferences. An omitted feature keeps its

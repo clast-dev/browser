@@ -299,7 +299,7 @@ impl Values {
             SetupItem::LocalStorage(s) | SetupItem::SessionStorage(s) => {
                 self.remember_given(s.items.values())
             }
-            SetupItem::Script(_) => Kept::default(),
+            _ => Kept::default(),
         }
     }
 

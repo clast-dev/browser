@@ -869,7 +869,7 @@ sign-in to one site (see [Site sign-in for a headless
 workspace](#site-sign-in-for-a-headless-workspace)). `claim_shared_tab{code}`
 works in the one tab a person shared (see [An agent in a shared
 tab](#an-agent-in-a-shared-tab)). `test_setup` gives a tab cookies, web
-storage and scripts before its page starts, in a private test workspace (see
+storage, scripts, a timezone, a language and a location before its page starts, in a private test workspace (see
 [Test setup](#test-setup)). `request_rules` mocks, blocks or changes a
 tab's requests there too (see [Rules for requests](#rules-for-requests)), and
 `emulate_network` puts it offline or on a slow connection (see [Offline and slow
@@ -1382,14 +1382,15 @@ Journal events record the call, but `journal save` cannot replay it yet.
 ## Test setup
 
 In a [private test workspace](#unattended-runs), give a tab what its next page
-starts with. A cookie is there before the first request, storage and scripts
-before the page's first script:
+starts with. A cookie and a language are there before the first request, storage,
+scripts, a timezone and a location before the page's first script:
 
 ```sh
 t=$(clast-browser open)                          # blank: nothing has loaded yet
 clast-browser test-setup $t add - < cookie.json  # keeps a value off the command line
 clast-browser test-setup $t add '{"local_storage":{"origin":"http://127.0.0.1:3000","items":{"theme":"dark"}}}'
 clast-browser test-setup $t add '{"script":{"source":"Math.random = () => 0.5"}}'
+clast-browser test-setup $t add '{"timezone":"Europe/Berlin"}'
 clast-browser navigate $t http://127.0.0.1:3000/
 clast-browser test-setup $t                      # s2  script  any origin  source: 23 bytes
 clast-browser test-setup $t remove s2            # or: clear
@@ -1408,11 +1409,32 @@ without the `test_setup` capability (every engine but Chromium) `unsupported`.
 | `local_storage` | `origin`, `items` | The origin, in every tab of the workspace once written | Written once; then the page's own |
 | `session_storage` | `origin`, `items` | The origin in this tab | Written once; then the page's own |
 | `script` | `source`; optional `origin` | This tab's documents on `origin`, or all of them | Runs in each new document until removed |
+| `timezone` | An IANA name, such as `"Europe/Berlin"` | This tab: `Date` and `Intl` | At once, until removed or replaced |
+| `language` | One tag, such as `"de-DE"` | This tab: `navigator.language`, `Intl` and `Accept-Language`, which then says `de-DE,de;q=0.9` | At once, until removed or replaced |
+| `location` | `latitude`, `longitude`; optional `accuracy` in meters (default 10) | This tab: what `navigator.geolocation` answers a page that has the permission | At once, until removed or replaced |
+| `location_permission` | `origin`, `state` (`granted`, `denied`, `default`) | The origin, in every tab of the workspace | At once, until another `state` or the workspace ends. `default` is as before: a page that asks is denied, as nobody can answer it |
 
 - **Order:** waiting items apply in the order they were added. Storage waits for
   the tab's next document on its origin, however many others load before, and
   replaces the keys it names. A reload after that keeps what the page changed.
-- **Documents:** only the page itself. Nothing is written or run in its frames
+- **Place** (#624)**:** a timezone, a language and a location are independent, and
+  a tab has one of each. Adding another replaces it, and removing one ends only
+  that. They hold in the tab's page, its frames and their dedicated workers. Add
+  them before `navigate`: a page that is open already has made its first request,
+  and keeps `navigator.languages` until it loads again. With
+  [`emulate_device`](#touch-and-a-mobile-user-agent) both apply.
+- **Your real position** is never given. A page that has the permission in a tab
+  without a location gets the error `POSITION_UNAVAILABLE`; one without the
+  permission gets `PERMISSION_DENIED`, whatever the tab's location is. Browsers
+  let a page ask only over `https` or from a loopback host.
+- **Shared processes:** Chromium keeps the timezone and the language of `Intl` for
+  a whole process, which a page can share with its popups. So those of the same
+  site read their opener's, also when it changes later, and a tab that a page
+  opened is refused one of its own with `bad_request`. Where Chromium gives a
+  frame of another site a process of its own, a second tab with a page or frame of
+  that site can share it, and what one tab sets or removes then shows there. Use a second workspace for a tab that must not notice. Service
+  workers and shared workers are not covered.
+- **Documents:** storage and scripts reach only the page itself. Nothing is written or run in its frames
   or in the tabs it opens. What those share by the browser's own rules they still
   share: a frame of the same origin the page's storage, a `window.open` tab a copy
   of its sessionStorage.
@@ -1431,7 +1453,8 @@ without the `test_setup` capability (every engine but Chromium) `unsupported`.
   host that is not ASCII (write `xn--...`), a source that does not parse, a cookie
   no server at the origin could set (a foreign `domain` or a public suffix, a
   broken `__Host-` prefix, `same_site` `none` without `secure`, `secure` without
-  `https` or a loopback host), over 256 KiB in one item and more than 32 waiting
+  `https` or a loopback host), a timezone or language the browser does not know or a page's popup would get,
+  coordinates out of range, over 256 KiB in one item and more than 32 waiting
   items.
 - **Errors in the page:** a script that throws while it starts shows
   `failed: TypeError at line 2` in the list, until it next runs well, and its
@@ -1441,8 +1464,8 @@ without the `test_setup` capability (every engine but Chromium) `unsupported`.
   `failed: unknown`. Storage that does not fit shows `failed: QuotaExceededError`
   and is not tried again.
 
-Replies about setup show origins, storage keys and source sizes, never a value or
-a source; an error names only its kind and line. The journal records only that
+Replies about setup show origins, storage keys, source sizes, the timezone,
+language and location, never a stored value or a source; an error names only its kind and line. The journal records only that
 setup was added or removed, and hides cookie and storage values where a later
 event would show one whole; so does the browsing history, if it records agents.
 One shorter than four bytes, such as `2`, is hidden only where no letter or

@@ -103,6 +103,37 @@ async fn the_cli_and_mcp_set_up_the_same_tab() {
     let args = ["--action", "cli-2", "test-setup", &tab.0];
     assert_eq!(browser.run(&args, None).await.status.code(), Some(2));
 
+    // #624: where the tab is, and who may ask it.
+    let zone = json!({ "timezone": "Asia/Tokyo" }).to_string();
+    let (done, said) = cli(&browser, &["add", &zone], None).await;
+    assert_eq!(
+        (done, &*said),
+        (true, "added s4\ns4  timezone  Asia/Tokyo\n")
+    );
+    let at = json!({ "add": { "location": { "latitude": 52.5, "longitude": -1 } } });
+    let (done, said) = mcp(&browser, at).await;
+    let listed = "s4  timezone  Asia/Tokyo\ns5  location  52.5, -1 within 10 m\n";
+    assert_eq!((done, said), (true, format!("added s5\n{listed}")));
+    let asks = json!({ "location_permission": { "origin": base, "state": "granted" } });
+    let set = format!("location permission set in the workspace\n{listed}");
+    let text = asks.to_string();
+    let by_cli = cli(&browser, &["add", &text], None).await;
+    assert_eq!(by_cli, (true, set.clone()));
+    assert_eq!(mcp(&browser, json!({ "add": asks })).await, (true, set));
+    for bad in [
+        json!({ "timezone": "Mars/X" }),
+        json!({ "language": "de_DE" }),
+        json!({ "location": { "latitude": 91, "longitude": 0 } }),
+        json!({ "location_permission": { "origin": base, "state": "maybe" } }),
+    ] {
+        let (done, said) = cli(&browser, &["add", &bad.to_string()], None).await;
+        assert!(!done, "{bad}: {said}");
+        let (done, said) = mcp(&browser, json!({ "add": bad })).await;
+        assert!(!done && said.starts_with("bad_request: "), "{bad}: {said}");
+    }
+    let (_, said) = mcp(&browser, json!({ "remove": "s4" })).await;
+    assert_eq!(said, "s5  location  52.5, -1 within 10 m\n");
+
     // Refused without a word of what was sent.
     let secret = "fixture-key-4711";
     for bad in [

@@ -74,6 +74,12 @@ async fn serve_counting(visible: Arc<AtomicUsize>) -> u16 {
                          }
                          document.title = await (await fetch('/answer')).text();
                      })()</script>"
+                } else if head[..n].starts_with(b"GET /language") {
+                    let head = String::from_utf8_lossy(&head[..n]).to_lowercase();
+                    let language = head
+                        .lines()
+                        .find_map(|l| l.strip_prefix("accept-language: "));
+                    &format!("<title>{}</title>", language.unwrap_or_default())
                 } else if head[..n].starts_with(b"GET /shown-loading") {
                     "<img src=/never><script>(document.onvisibilitychange = () => document.hidden || fetch('/visible?' + Math.random()))()</script>"
                 } else if head[..n].starts_with(b"GET /shown") {
@@ -94,6 +100,10 @@ async fn serve_counting(visible: Arc<AtomicUsize>) -> u16 {
 
 /// Kills every renderer of `chromium`.
 fn kill_renderers(chromium: &Chromium) {
+    kill_renderers_of(chromium.pid());
+}
+
+fn kill_renderers_of(browser: u32) {
     let ps = Command::new("ps")
         .args(["-axo", "pid=,ppid=,args="])
         .output()
@@ -107,7 +117,7 @@ fn kill_renderers(chromium: &Chromium) {
             Some((pid, parent, line.contains("--type=renderer")))
         })
         .collect();
-    let browser = chromium.pid().to_string();
+    let browser = browser.to_string();
     let mut below = vec![browser.as_str()];
     let mut next = 0;
     while let Some(&parent) = below.get(next) {
@@ -442,6 +452,111 @@ async fn an_offline_tab_stays_so_after_a_crash() {
         context.navigate(&tab, &url).await.unwrap();
         context.close_tab(&tab).await.unwrap();
     }
+}
+
+/// #624: a page that crashes as its place changes leaves the next page in the
+/// one that the tab lists, in what the browser says and in what the page reads.
+#[tokio::test]
+async fn a_place_refused_by_a_crash_leaves_the_one_before() {
+    let chromium = launch().await;
+    let context = chromium.create_context().await.unwrap();
+    let origin = format!("http://127.0.0.1:{}", serve().await);
+    let url = format!("{origin}/language");
+    let tab = context.open_tab(Some(&url)).await.unwrap();
+    let change = async |item: serde_json::Value| {
+        let add = SetupChange::Add(serde_json::from_value(item).unwrap());
+        context.change_setup(&tab, add).await
+    };
+    let at = |latitude| serde_json::json!({ "location": { "latitude": latitude, "longitude": 2 } });
+    for item in [
+        serde_json::json!({ "location_permission": { "origin": origin, "state": "granted" } }),
+        serde_json::json!({ "language": "de-DE" }),
+        serde_json::json!({ "timezone": "Asia/Tokyo" }),
+        at(1),
+    ] {
+        change(item).await.unwrap().unwrap();
+    }
+    for item in [
+        serde_json::json!({ "language": "fr-FR" }),
+        serde_json::json!({ "timezone": "Europe/Paris" }),
+        at(5),
+    ] {
+        // Between the look at the page and the change: Chromium takes some of
+        // the change, and has yet to report the crash.
+        let (pid, kills) = (chromium.pid(), Arc::new(AtomicUsize::new(0)));
+        let killed = kills.clone();
+        let crash = move || {
+            killed.fetch_add(1, Ordering::Relaxed);
+            kill_renderers_of(pid);
+            Ok(())
+        };
+        let refused = clast_browser_engine::checking_start(crash, change(item.clone())).await;
+        assert_eq!(kills.load(Ordering::Relaxed), 1);
+        // Chromium takes a location without the page.
+        let latitude = match refused {
+            Ok(Ok(_)) if item.get("location").is_some() => 5,
+            Err(EngineError::PageCrashed) => 1,
+            other => panic!("{item}: {other:?}"),
+        };
+        past_the_crash(async || context.navigate(&tab, &url).await).await;
+        assert_eq!(
+            context.tab_info(&tab).await.unwrap().title,
+            "de-de,de;q=0.9"
+        );
+        let read = "new Promise((done) => navigator.geolocation.getCurrentPosition((p) =>
+            done([Intl.DateTimeFormat().resolvedOptions().timeZone,
+            Intl.DateTimeFormat().resolvedOptions().locale, navigator.language,
+            p.coords.latitude].join(' '))))";
+        let within = Duration::from_secs(5);
+        let (_, said) = context.run_page_script(&tab, read, within).await.unwrap();
+        assert!(
+            matches!(&said, PageScriptValue::Returned(v)
+                if *v == format!("Asia/Tokyo de-DE de-DE {latitude}")),
+            "{item}: {said:?}"
+        );
+    }
+}
+
+/// #624: what a crash keeps from being cleared is still listed, scripts too:
+/// the next page still runs them.
+#[tokio::test]
+async fn a_clear_refused_by_a_crash_keeps_every_item() {
+    let chromium = launch().await;
+    let context = chromium.create_context().await.unwrap();
+    let url = format!("http://127.0.0.1:{}/", serve().await);
+    let tab = context.open_tab(Some(&url)).await.unwrap();
+    for item in [
+        serde_json::json!({ "script": { "source": "window.marker = 'ran'" } }),
+        serde_json::json!({ "timezone": "Asia/Tokyo" }),
+    ] {
+        let add = SetupChange::Add(serde_json::from_value(item).unwrap());
+        context.change_setup(&tab, add).await.unwrap().unwrap();
+    }
+    let list = async || {
+        let listed = context.change_setup(&tab, SetupChange::List).await;
+        listed.unwrap().unwrap().items
+    };
+    let before = list().await;
+    let pid = chromium.pid();
+    let crash = move || {
+        kill_renderers_of(pid);
+        Ok(())
+    };
+    let clear = context.change_setup(&tab, SetupChange::Remove(None));
+    let refused = clast_browser_engine::checking_start(crash, clear).await;
+    assert!(
+        matches!(refused, Err(EngineError::PageCrashed)),
+        "{refused:?}"
+    );
+    assert_eq!(list().await, before);
+    past_the_crash(async || context.navigate(&tab, &url).await).await;
+    let read = "window.marker + ' ' + Intl.DateTimeFormat().resolvedOptions().timeZone";
+    let within = Duration::from_secs(5);
+    let (_, said) = context.run_page_script(&tab, read, within).await.unwrap();
+    assert!(
+        matches!(&said, PageScriptValue::Returned(v) if v == "ran Asia/Tokyo"),
+        "{said:?}"
+    );
 }
 
 /// #617: rules outlive a crash, and a crashed tab holds up no change of them
