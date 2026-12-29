@@ -16,6 +16,7 @@ use super::history::HistoryScreen;
 use super::leave::Target;
 use super::settings::SettingsScreen;
 use super::usage::UsageScreen;
+use crate::address_prefix::Prefix;
 use crate::ui::sidebar::OpenScreen;
 
 pub(super) enum Screen {
@@ -38,6 +39,7 @@ pub(super) struct Open {
 
 /// What the person typed for the address and did not send.
 struct Typed {
+    prefix: Option<Prefix>,
     text: SharedString,
     /// The tab it was for. Without one it was for the start page.
     tab: Option<Tab>,
@@ -145,6 +147,8 @@ impl BrowserWindow {
             None => (self.way_back(cx), self.typed(window, cx)),
         };
         self.leave(window, cx);
+        // A press on one of its suggestions can end before the next drawing.
+        self.address.update(cx, |address, cx| address.reset(cx));
         let (endpoint, tasks) = (self.endpoint.clone(), self.tasks.clone());
         let label = back_label(&way.0);
         let open = match target {
@@ -179,12 +183,21 @@ impl BrowserWindow {
             Target::OwnTabs if !self.own.read(cx).has_tabs() => Target::Home,
             back => back,
         };
+        let arrival = self.own.read(cx).arrival().cloned();
         self.go_to(back, window, cx);
         let typed = typed.filter(|typed| {
+            let meant = match arrival {
+                // The tab it was for, unless that did not open.
+                Some(Some(arrived)) if typed.expecting => Some(arrived),
+                _ => typed.tab.clone(),
+            };
             // Another tab has an address of its own.
-            typed.expecting || self.shown.is_none() || self.shown == typed.tab
+            self.expecting || self.shown.is_none() || self.shown == meant
         });
         if let Some(typed) = typed {
+            if let Some(prefix) = typed.prefix {
+                (self.address).update(cx, |view, cx| view.accept_prefix(prefix, window, cx));
+            }
             let input = self.address.read(cx).input().clone();
             input.update(cx, |input, cx| input.set_value(typed.text, window, cx));
             self.focus_address(false, window, cx);
@@ -206,10 +219,11 @@ impl BrowserWindow {
         // What an input method composes stays as it is.
         (self.address).update(cx, |address, cx| address.settle(window, cx));
         let address = self.address.read(cx);
-        let text = address.text(cx);
+        let (prefix, text) = (address.prefix().cloned(), address.text(cx));
         // For an agent's tab it goes as soon as the keys are elsewhere.
-        let kept = self.agent().is_none() && address.is_edited(cx) && !text.is_empty();
-        kept.then(|| Typed {
+        let kept = self.agent().is_none() && address.is_edited(cx);
+        (kept && (prefix.is_some() || !text.is_empty())).then(|| Typed {
+            prefix,
             text,
             tab: self.shown.clone(),
             expecting: self.expecting,
@@ -230,8 +244,10 @@ impl BrowserWindow {
             Some(Screen::Usage(view)) => view.clone().update(cx, |_, cx| {
                 UsageScreen::key_down(event, cx);
             }),
-            // Its keys are bound, for its search field has some of them.
-            Some(Screen::History(_)) | None => {}
+            Some(Screen::History(view)) => view.clone().update(cx, |_, cx| {
+                HistoryScreen::key_down(event, cx);
+            }),
+            None => {}
         }
     }
 }

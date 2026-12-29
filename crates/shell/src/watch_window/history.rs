@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use clast_browser_sdk::{Endpoint, HistoryEntry};
 use gpui::{
-    App, Context, Entity, EventEmitter, FocusHandle, Focusable, KeyBinding, SharedString,
-    Subscription, Task, Window, actions, div, prelude::*,
+    App, Context, Entity, EventEmitter, FocusHandle, Focusable, KeyBinding, KeyDownEvent,
+    Modifiers, SharedString, Subscription, Task, Window, actions, div, prelude::*,
 };
 use tokio::sync::mpsc;
 use tokio::time::timeout;
@@ -118,6 +118,15 @@ impl HistoryScreen {
             error: None,
             _events: events,
             _listener: listener,
+        }
+    }
+
+    /// The same key beside the screen, where the bound one does not reach.
+    pub fn key_down(event: &KeyDownEvent, cx: &mut Context<Self>) {
+        let stroke = &event.keystroke;
+        if stroke.key == "h" && stroke.modifiers == Modifiers::control() && !event.is_held {
+            cx.emit(Closed);
+            cx.stop_propagation();
         }
     }
 

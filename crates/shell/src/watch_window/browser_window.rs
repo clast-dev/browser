@@ -205,7 +205,8 @@ impl BrowserWindow {
                         let why = format!("Could not save the layout: {error}");
                         view.error = Some(why.into());
                     }
-                    view.focus_address(false, window, cx);
+                    // A press there can end after a screen opened.
+                    view.focus_page(window, cx);
                 }
             }),
             cx.observe(&files, |_, _, cx| cx.notify()),
@@ -292,6 +293,7 @@ impl BrowserWindow {
     /// while they have none.
     pub(super) fn shows_home(&self, cx: &gpui::App) -> bool {
         match self.showing {
+            _ if self.screen.is_some() => false,
             Showing::Home => true,
             Showing::Agent(_) => false,
             Showing::Own => {
@@ -1579,8 +1581,8 @@ mod tests {
     use super::super::tests::{asked, empty_page};
     use super::super::{Connection, Control, Feed};
     use super::*;
-    use crate::Frame;
     use crate::search_engines::{self, Fields};
+    use crate::{DevServers, Frame};
 
     struct Opened<'a> {
         view: Entity<BrowserWindow>,
@@ -2717,6 +2719,29 @@ mod tests {
         window.cx.simulate_keystrokes("escape");
         assert_eq!(window.address(), "three");
 
+        // It came, and another one is on show by then.
+        window.cx.simulate_keystrokes("ctrl-t");
+        window.cx.simulate_input("lost");
+        window.cx.simulate_keystrokes("ctrl-,");
+        window.open_arrives("t3");
+        window.change(|frame| assert!(frame.tabs.select(&Tab("t0".into()))));
+        window.cx.simulate_keystrokes("escape");
+        assert_eq!(window.address(), ONE);
+
+        // An accepted prefix belongs to the address.
+        window.enter("ch");
+        window.cx.simulate_keystrokes("tab");
+        window.cx.simulate_input("five.test");
+        window.cx.simulate_keystrokes("ctrl-, escape");
+        window.asked.commands();
+        window.cx.simulate_keystrokes("enter");
+        assert_eq!(window.asked.commands(), [TabCommand::Open(None)]);
+        window.answer(TabCommand::Open(None), Some("No room."));
+        assert_eq!(window.loads(), 0, "it is for a new tab");
+        window.change(|frame| assert!(frame.tabs.select(&Tab("t2".into()))));
+        window.cx.simulate_keystrokes("ctrl-l");
+        window.enter("three");
+
         // Another tab has its own address.
         window.cx.simulate_keystrokes("ctrl-,");
         window.change(|frame| assert!(frame.tabs.select(&Tab("t0".into()))));
@@ -2869,6 +2894,62 @@ mod tests {
         assert!(line.sent.try_recv().is_err(), "nobody handed it back");
         window.click("hand-back-and-watch");
         assert!(matches!(line.sent.try_recv(), Ok(Command::HandBack)));
+    }
+
+    #[gpui::test]
+    fn a_press_on_the_start_page_ends_nothing_in_a_screen(cx: &mut TestAppContext) {
+        let mut window = open(cx, &["about:blank"]);
+        window.change(|frame| {
+            let site = serde_json::json!([{
+                "project": null,
+                "servers": [{ "label": "Shop", "url": "http://localhost:3000/", "up": true }],
+            }]);
+            frame.dev_servers = DevServers::Available(serde_json::from_value(site).unwrap());
+        });
+        let typing = |window: &mut Opened| {
+            window.view.update_in(window.cx, |view, window, cx| {
+                view.address.read(cx).has_focus(window, cx)
+            })
+        };
+        click_undrawn(&mut window, "home-url-0", |view, window, cx| {
+            view.go_to(Target::Settings(None), window, cx);
+        });
+        assert!(window.has_screen());
+        assert_eq!(window.asked.commands(), []);
+        // The same for a press on Grid or List.
+        window.view.update(window.cx, |view, cx| {
+            view.home.update(cx, |_, cx| {
+                cx.emit(HomeEvent::Layout {
+                    layout: crate::ui::home::Layout::Grid,
+                    changed: false,
+                });
+            });
+        });
+        window.cx.run_until_parked();
+        assert!(!typing(&mut window), "nobody sees the address");
+        window.cx.simulate_keystrokes("escape");
+        assert!(window.shows_home() && typing(&mut window));
+        window.click("home-url-0");
+        assert_eq!(window.loads(), 1, "a whole click opens it");
+    }
+
+    #[gpui::test]
+    fn the_keys_of_a_screen_close_it_from_the_sidebar_too(cx: &mut TestAppContext) {
+        let mut window = open(cx, &[ONE]);
+        for (screen, keys) in [
+            ("history", "ctrl-h"),
+            ("usage", "ctrl-u"),
+            ("usage", "escape"),
+            ("settings", "escape"),
+        ] {
+            window.click(screen);
+            window.cx.update(|window, cx| {
+                window.focus_prev(cx);
+            });
+            window.cx.simulate_keystrokes(keys);
+            assert!(!window.has_screen(), "{screen}: {keys}");
+            assert!(window.page_has_keys());
+        }
     }
 
     /// A click on `selector` whose release comes after `change` and before the

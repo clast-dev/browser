@@ -268,7 +268,9 @@ impl<'a> Person<'a> {
     /// The frame, with no tab in it.
     fn home(&mut self) -> Entity<BrowserWindow> {
         let frame = self.frame();
-        let home = frame.read_with(self.cx, |view, _| matches!(view.showing, Showing::Home));
+        let home = frame.read_with(self.cx, |view, _| {
+            matches!(view.showing, Showing::Home) && view.screen.is_none()
+        });
         assert!(home, "no tab is on show");
         frame
     }

@@ -466,8 +466,9 @@ impl AddressView {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn prefix(&self) -> Option<&Prefix> {
+    /// The one the person accepted.
+    #[cfg(any(test, not(target_os = "macos")))]
+    pub fn prefix(&self) -> Option<&Prefix> {
         self.prefix.as_ref()
     }
 }
