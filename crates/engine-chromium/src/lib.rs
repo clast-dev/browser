@@ -3637,17 +3637,16 @@ impl Shared {
     /// Puts a loaded tab on `conditions`, whose turn the caller has.
     async fn change_network(&self, tab: &Tab, conditions: NetworkConditions) -> Result<()> {
         refuse_open(&tab.revision.dialog())?;
-        // Chromium drops the commands of a page that crashed, and holds back
-        // those of one that is stuck.
+        // Chromium drops the commands of a page that crashed.
         if self.found_crashed(tab).await {
             return Err(EngineError::PageCrashed);
         }
-        self.cdp.page_gone(&tab.session).map_err(engine)?;
         refuse_open(&tab.revision.dialog())?;
         clast_browser_engine::may_start()?;
         let before = tab.revision.network();
         // From here on a dialog that opens ends the wait, not the change.
         let told = self.cdp.change_network(&tab.session, conditions);
+        let told = told.map_err(engine)?;
         let own = told.own.into_iter().map(|asked| async {
             let method = asked.0;
             let answer = async {
@@ -3683,8 +3682,7 @@ impl Shared {
         let own = own.into_iter().map(|answer| answer.map(drop));
         match own.chain(parts).collect() {
             Err(EngineError::PageCrashed) => {
-                drop(self.cdp.change_network(&tab.session, before));
-                tab.revision.network_later();
+                self.cdp.take_back_network(&tab.session, before);
                 Err(EngineError::PageCrashed)
             }
             Err(EngineError::DialogOpen(dialog)) => Err(EngineError::DialogOpened(dialog)),

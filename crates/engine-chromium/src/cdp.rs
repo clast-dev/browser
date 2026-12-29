@@ -678,28 +678,62 @@ impl Cdp {
 
     /// Puts the page of `session` on `conditions`, with its frames and workers
     /// and each that comes later. Nothing comes between the commands, which
-    /// have all been sent when this returns.
-    pub fn change_network(&self, session: &str, conditions: NetworkConditions) -> Told<'_> {
+    /// have all been sent when this returns. Fails, and keeps what the page was
+    /// on, when that crashed or is stuck.
+    pub fn change_network(
+        &self,
+        session: &str,
+        conditions: NetworkConditions,
+    ) -> Result<Told<'_>, CdpError> {
         let mut tracked = lock(&self.revisions);
         let Some(page) = tracked.get_mut(session) else {
-            return Told::default();
+            return Ok(Told::default());
         };
-        *lock(&page.network) = conditions;
-        let forget = |session: &str, (method, params): (&'static str, Value)| {
-            self.commands.send_and_forget(Some(session), method, params);
-        };
-        let ask = |session: &str, (method, params): (&'static str, Value)| {
-            (method, self.begin(Some(session), method, params, None))
-        };
-        forget(session, page.follow());
         let own = [
-            ask(session, network_conditions::requests(conditions)),
-            ask(session, network_conditions::navigator(conditions)),
+            self.ask(session, network_conditions::requests(conditions)),
+            self.ask(session, network_conditions::navigator(conditions)),
         ];
+        if let Some(refused) = own.iter().find_map(|(_, asked)| asked.as_ref().err()) {
+            // The first may have been sent.
+            page.network_late = true;
+            return Err(refused.clone());
+        }
+        *lock(&page.network) = conditions;
+        Ok(Told {
+            own: own.into(),
+            parts: self.tell_parts(page),
+        })
+    }
+
+    /// Puts the page of `session` back on `before`, after a change that it
+    /// crashed in: now, or once a page is there again.
+    pub fn take_back_network(&self, session: &str, before: NetworkConditions) {
+        let mut tracked = lock(&self.revisions);
+        let Some(page) = tracked.get_mut(session) else {
+            return;
+        };
+        *lock(&page.network) = before;
+        page.network_late = true;
+        for (method, params) in [
+            network_conditions::requests(before),
+            network_conditions::navigator(before),
+        ] {
+            self.send_and_forget(Some(session), method, params);
+        }
+        drop(self.tell_parts(page));
+    }
+
+    /// Tells the frames and workers of `page` what it is on.
+    fn tell_parts(&self, page: &Tracked) -> Vec<(String, Asked<'_>)> {
+        let conditions = page.conditions();
+        let forget = |session: &str, (method, params): (&'static str, Value)| {
+            self.send_and_forget(Some(session), method, params);
+        };
+        forget(&page.session, page.follow());
         let mut parts = Vec::new();
         let mut tell = |session: &String| {
             forget(session, request_rules::report());
-            let asked = ask(session, network_conditions::requests(conditions));
+            let asked = self.ask(session, network_conditions::requests(conditions));
             parts.push((session.clone(), asked));
         };
         for frame in page.frames.values() {
@@ -714,10 +748,11 @@ impl Cdp {
             forget(worker, page.follow());
         }
         page.service_workers.iter().for_each(tell);
-        Told {
-            own: own.into(),
-            parts,
-        }
+        parts
+    }
+
+    fn ask(&self, session: &str, (method, params): (&'static str, Value)) -> Asked<'_> {
+        (method, self.begin(Some(session), method, params, None))
     }
 
     /// The browser's pipe has closed: no call can succeed any more.
@@ -959,14 +994,6 @@ impl Revision {
     /// The conditions the page is on ([`Cdp::change_network`]).
     pub fn network(&self) -> NetworkConditions {
         *lock(&self.network)
-    }
-
-    /// The page crashed before it took [`Self::network`]: the reader sends
-    /// that once a page is there again.
-    pub fn network_later(&self) {
-        if let Some(tracked) = lock(&self.revisions).get_mut(&self.session) {
-            tracked.network_late = true;
-        }
     }
 
     /// The sessions of the page's frames, workers and service workers.
@@ -2821,7 +2848,7 @@ pub(crate) mod tests {
         attach("S3", "worker");
         drop(look());
 
-        drop(cdp.change_network("S1", on(NetworkState::Offline)));
+        drop(cdp.change_network("S1", on(NetworkState::Offline)).unwrap());
         let got = look();
         assert_eq!(names(got(requests)), ["S1", "S2", "S3"]);
         assert!(
@@ -2851,7 +2878,7 @@ pub(crate) mod tests {
                 .all(|(_, p)| p["waitForDebuggerOnStart"] == true)
         );
 
-        drop(cdp.change_network("S1", on(NetworkState::Online)));
+        drop(cdp.change_network("S1", on(NetworkState::Online)).unwrap());
         let got = look();
         assert_eq!(names(got(requests)), ["S1", "S2", "S3", "S4", "S5", "S6"]);
         assert!(
@@ -2866,6 +2893,56 @@ pub(crate) mod tests {
                 .iter()
                 .all(|(_, p)| p["waitForDebuggerOnStart"] == false)
         );
+    }
+
+    /// #623: a page that crashes or gets stuck right before a change, or
+    /// crashes in it, stays on what it was on, also if it is back at once.
+    #[test]
+    fn a_page_that_cannot_take_a_change_of_network_stays_as_it_was() {
+        let (cdp, mut sent, _events) = detached_cdp(Duration::from_secs(1));
+        let tab = cdp.track_revision("S1", "F1", 1, Arc::default());
+        let commands = Arc::downgrade(&cdp.commands);
+        let offline = NetworkConditions {
+            state: NetworkState::Offline,
+            ..Default::default()
+        };
+        // Whether the page that is back hears that it is online.
+        let mut comes_back_online = || {
+            while sent.try_recv().is_ok() {}
+            let method = "Inspector.targetReloadedAfterCrash";
+            let (revisions, pending) = (&cdp.revisions, &cdp.pending);
+            frame_event(revisions, pending, &commands, "S1", method, &json!({}));
+            let told = std::iter::from_fn(|| sent.try_recv().ok());
+            let told: Vec<_> = told.map(|m| String::from_utf8(m).unwrap()).collect();
+            told.len() == 2
+                && told[0].contains(r#""matchedNetworkConditions":[]"#)
+                && told[1].contains(r#""offline":false"#)
+        };
+        let gone = |stuck: bool, is: bool| {
+            let mut pending = lock(&cdp.pending);
+            let calls = pending.as_mut().unwrap();
+            let sessions = match stuck {
+                true => &mut calls.stuck,
+                false => &mut calls.crashed,
+            };
+            match is {
+                true => sessions.insert("S1".to_owned()),
+                false => sessions.remove("S1"),
+            };
+        };
+        for stuck in [true, false] {
+            gone(stuck, true);
+            assert!(cdp.change_network("S1", offline).is_err());
+            assert!(tab.network().is_online(), "stuck: {stuck}");
+            gone(stuck, false);
+        }
+        assert!(comes_back_online());
+
+        lock(&cdp.revisions).get_mut("S1").unwrap().network_late = false;
+        drop(cdp.change_network("S1", offline).unwrap());
+        cdp.take_back_network("S1", NetworkConditions::default());
+        assert!(tab.network().is_online());
+        assert!(comes_back_online());
     }
 
     /// #617: a document gets its way to the network before it shows. The first

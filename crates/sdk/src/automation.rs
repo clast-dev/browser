@@ -202,7 +202,8 @@ impl Automation<'_> {
 
     /// Puts the tab offline, on a slow connection or back online, in place of
     /// what it was on. This connection and other tabs keep theirs, except that
-    /// tabs of one site share its service worker. Only in a private test
+    /// tabs of one site share its service worker, and the page's popup of the
+    /// same site its `navigator.onLine`. Only in a private test
     /// workspace
     /// ([`WorkspaceOptions::private_test`](crate::WorkspaceOptions::private_test));
     /// Chromium only.
