@@ -4,6 +4,8 @@
 use clast_browser_engine::{NetworkConditions, NetworkState};
 use serde_json::{Value, json};
 
+pub(crate) const REQUESTS: &str = "Network.emulateNetworkConditionsByRule";
+
 fn values(conditions: NetworkConditions) -> Value {
     // Chromium wants bytes, and -1 for no limit.
     let bytes = |kbps: Option<u32>| kbps.map_or(-1.0, |kbps| f64::from(kbps) * 125.0);
@@ -24,7 +26,7 @@ pub(crate) fn requests(conditions: NetworkConditions) -> (&'static str, Value) {
         false => json!([every]),
     };
     let params = json!({ "matchedNetworkConditions": matched });
-    ("Network.emulateNetworkConditionsByRule", params)
+    (REQUESTS, params)
 }
 
 /// Has `navigator` of the page say so, and that of what shares its process.

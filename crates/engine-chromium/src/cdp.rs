@@ -584,6 +584,18 @@ impl Cdp {
         {
             page.gesture.sent(method, &params);
         }
+        let waiting = self.begin(session, method, params, on_late)?;
+        waiting.reply(method, timeout).await
+    }
+
+    /// Sends a command at once. Its reply waits for [`Waiting::reply`].
+    fn begin(
+        &self,
+        session: Option<&str>,
+        method: &str,
+        params: Value,
+        on_late: Option<Late>,
+    ) -> Result<Waiting<'_>, CdpError> {
         let id = self.commands.next_id.fetch_add(1, Ordering::Relaxed);
         let mut msg = json!({ "id": id, "method": method, "params": params });
         if let Some(s) = session {
@@ -615,7 +627,7 @@ impl Cdp {
                 ));
             }
         };
-        let mut waiting = Waiting {
+        let waiting = Waiting {
             pending: &self.pending,
             id,
             rx,
@@ -625,22 +637,7 @@ impl Cdp {
         if self.commands.out.send(bytes).is_err() {
             return Err(CdpError::exited("browser pipe closed"));
         }
-        if let Ok(reply) = tokio::time::timeout(timeout, &mut waiting.rx).await {
-            return reply
-                .unwrap_or_else(|_| Err(CdpError::exited("browser pipe closed")))
-                .map_err(|mut e| {
-                    if e.detached {
-                        e.message = format!("{method}: {}", e.message);
-                    }
-                    e
-                });
-        }
-        waiting.settle().unwrap_or_else(|| {
-            Err(CdpError {
-                timed_out: true,
-                ..CdpError::new(format!("{method}: no reply within {timeout:?}"))
-            })
-        })
+        Ok(waiting)
     }
 
     /// Sends a command whose reply nobody waits for (cleanup from a late
@@ -659,45 +656,46 @@ impl Cdp {
     }
 
     /// Puts the page of `session` on `conditions`, with its frames and workers
-    /// and each that comes later. Nothing comes between the commands.
-    pub fn change_network(&self, session: &str, conditions: NetworkConditions) {
+    /// and each that comes later. Nothing comes between the commands, which
+    /// have all been sent when this returns.
+    pub fn change_network(&self, session: &str, conditions: NetworkConditions) -> Told<'_> {
         let mut tracked = lock(&self.revisions);
         let Some(page) = tracked.get_mut(session) else {
-            return;
+            return Told::default();
         };
         *lock(&page.network) = conditions;
-        let online = conditions.is_online();
-        let send = |session: &str, commands: Vec<(&'static str, Value)>| {
-            for (method, params) in commands {
-                self.commands.send_and_forget(Some(session), method, params);
-            }
+        let forget = |session: &str, (method, params): (&'static str, Value)| {
+            self.commands.send_and_forget(Some(session), method, params);
         };
-        let own = vec![
-            page.follow(),
-            network_conditions::requests(conditions),
-            network_conditions::navigator(conditions),
+        let ask = |session: &str, (method, params): (&'static str, Value)| {
+            (method, self.begin(Some(session), method, params, None))
+        };
+        forget(session, page.follow());
+        let own = [
+            ask(session, network_conditions::requests(conditions)),
+            ask(session, network_conditions::navigator(conditions)),
         ];
-        send(session, own);
+        let mut parts = Vec::new();
+        let mut tell = |session: &String| {
+            forget(session, request_rules::report());
+            let asked = ask(session, network_conditions::requests(conditions));
+            parts.push((session.clone(), asked));
+        };
         for frame in page.frames.values() {
-            let mut commands = vec![
-                request_rules::report(),
-                network_conditions::requests(conditions),
-                page.follow(),
-            ];
-            if online && !page.holding {
-                commands.push(("Network.disable", json!({})));
+            tell(frame);
+            forget(frame, page.follow());
+            if conditions.is_online() && !page.holding {
+                forget(frame, ("Network.disable", json!({})));
             }
-            send(frame, commands);
-        }
-        for worker in page.workers.keys().chain(&page.service_workers) {
-            let commands = vec![
-                request_rules::report(),
-                network_conditions::requests(conditions),
-            ];
-            send(worker, commands);
         }
         for worker in page.workers.keys() {
-            send(worker, vec![page.follow()]);
+            tell(worker);
+            forget(worker, page.follow());
+        }
+        page.service_workers.iter().for_each(tell);
+        Told {
+            own: own.into(),
+            parts,
         }
     }
 
@@ -1188,9 +1186,25 @@ impl Drop for Routed {
     }
 }
 
+/// What [`Cdp::change_network`] sent, each with its method.
+#[derive(Default)]
+pub struct Told<'a> {
+    /// To the page's own session.
+    pub own: Vec<Asked<'a>>,
+    /// To its frames and workers, by session.
+    pub parts: Vec<(String, Asked<'a>)>,
+}
+
+type Asked<'a> = (&'static str, Result<Waiting<'a>, CdpError>);
+
+/// The reply to what [`Told`] has.
+pub async fn answer((method, asked): Asked<'_>, timeout: Duration) -> Reply {
+    asked?.reply(method, timeout).await
+}
+
 /// A call waiting for its reply. Settled on the deadline, or when dropped
 /// with the call: the late handler then takes over the reply.
-struct Waiting<'a> {
+pub struct Waiting<'a> {
     pending: &'a Pending,
     id: u64,
     rx: oneshot::Receiver<Reply>,
@@ -1199,6 +1213,25 @@ struct Waiting<'a> {
 }
 
 impl Waiting<'_> {
+    async fn reply(mut self, method: &str, timeout: Duration) -> Reply {
+        if let Ok(reply) = tokio::time::timeout(timeout, &mut self.rx).await {
+            return reply
+                .unwrap_or_else(|_| Err(CdpError::exited("browser pipe closed")))
+                .map_err(|mut e| {
+                    if e.detached {
+                        e.message = format!("{method}: {}", e.message);
+                    }
+                    e
+                });
+        }
+        self.settle().unwrap_or_else(|| {
+            Err(CdpError {
+                timed_out: true,
+                ..CdpError::new(format!("{method}: no reply within {timeout:?}"))
+            })
+        })
+    }
+
     /// Hands a reply still to come to the late handler (or drops it) and
     /// returns `None`; returns the reply when it came just now.
     fn settle(&mut self) -> Option<Reply> {
@@ -2326,14 +2359,18 @@ fn frame_event(
             }
             true
         }
-        "Inspector.targetReloadedAfterCrash" if own && (page.bypass_late || page.network_late) => {
+        // The renderer that comes back for the same page has forgotten what
+        // `navigator` said.
+        "Inspector.targetReloadedAfterCrash"
+            if own && (page.bypass_late || page.network_late || !page.conditions().is_online()) =>
+        {
             // Every time: this renderer may die too before it hears it.
             if let Some(commands) = commands.upgrade() {
                 let conditions = page.conditions();
                 let bypass = page
                     .bypass_late
                     .then(|| request_rules::bypass(!lock(&page.rules).is_empty()));
-                let network = page.network_late.then(|| {
+                let network = (page.network_late || !conditions.is_online()).then(|| {
                     [
                         network_conditions::requests(conditions),
                         network_conditions::navigator(conditions),
@@ -2747,7 +2784,7 @@ pub(crate) mod tests {
         attach("S3", "worker");
         drop(look());
 
-        cdp.change_network("S1", on(NetworkState::Offline));
+        drop(cdp.change_network("S1", on(NetworkState::Offline)));
         let got = look();
         assert_eq!(names(got(requests)), ["S1", "S2", "S3"]);
         assert!(
@@ -2777,7 +2814,7 @@ pub(crate) mod tests {
                 .all(|(_, p)| p["waitForDebuggerOnStart"] == true)
         );
 
-        cdp.change_network("S1", on(NetworkState::Online));
+        drop(cdp.change_network("S1", on(NetworkState::Online)));
         let got = look();
         assert_eq!(names(got(requests)), ["S1", "S2", "S3", "S4", "S5", "S6"]);
         assert!(

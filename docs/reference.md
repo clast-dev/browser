@@ -1355,12 +1355,17 @@ back.
   crashed or shows a dialog takes no change: load a page or answer the dialog
   first.
 - **Reach:** the page, its frames, their dedicated workers and the page's service
-  workers, from the first request of each. Not shared workers, nor WebSockets that
-  were open before. A frame of another site can still read `navigator.onLine` as
+  workers, from the first request of each. Not shared workers. A WebSocket that
+  was open before stays open, but carries nothing while the tab is offline, and
+  has no `latency_ms`. A frame of another site can still read `navigator.onLine` as
   true while its requests fail.
 - **Service workers:** the tabs of a site in one workspace share its service
-  worker, so its own requests fail or slow down for all of them. When two of these
-  tabs are slow, the limits that were set first apply to it.
+  worker, so its own requests fail or slow down for all of them. The tab that
+  changed first decides for it: when that one is slow, a second tab that goes
+  offline still gets answers through the worker. And a worker that already runs
+  takes a tab's conditions only once the tab shows a page of its site: until then
+  it can answer the tab's navigation to that site from the network. So to test a
+  page offline, use one tab for its site, and go offline while it shows the page.
 - **Other tabs** keep their network otherwise, but Chromium keeps
   `navigator.onLine` for each process. A page's popup of the same site shares the
   page's, unless it opened with `noopener`. It can read false as well, and when it
@@ -1369,8 +1374,8 @@ back.
   second workspace for a tab that must not notice.
 - **Lifetime:** until the next change or until the tab closes, through navigations,
   a crash and an idle unload. A change to an unloaded tab does not load it. An
-  unloaded tab that is offline comes back as the browser's error page: go online,
-  then navigate. A tab the page opens starts online.
+  unloaded tab that is offline comes back as the browser's error page, unless a
+  service worker answers for it: go online, then navigate. A tab the page opens starts online.
 
 Journal events record the call, but `journal save` cannot replay it yet.
 

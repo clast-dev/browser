@@ -3637,58 +3637,61 @@ impl Shared {
     /// Puts a loaded tab on `conditions`, whose turn the caller has.
     async fn change_network(&self, tab: &Tab, conditions: NetworkConditions) -> Result<()> {
         refuse_open(&tab.revision.dialog())?;
-        // Chromium drops the commands of a page that crashed.
+        // Chromium drops the commands of a page that crashed, and holds back
+        // those of one that is stuck.
         if self.found_crashed(tab).await {
             return Err(EngineError::PageCrashed);
         }
+        self.cdp.page_gone(&tab.session).map_err(engine)?;
         refuse_open(&tab.revision.dialog())?;
         clast_browser_engine::may_start()?;
         let before = tab.revision.network();
-        self.cdp.change_network(&tab.session, conditions);
-        let tell = |(method, params): (&'static str, Value)| async move {
-            // Also when a navigation swaps the page's renderer meanwhile.
-            let send = || self.call(tab, method, params.clone());
-            past_swap(ARRIVAL_TIMEOUT, send).await
-        };
-        // Told again for the answers. A dialog that opens meanwhile ends the
-        // wait for them, not the change.
-        let (requests, navigator, parts) = tokio::join!(
-            tell(network_conditions::requests(conditions)),
-            tell(network_conditions::navigator(conditions)),
-            self.parts_changed(tab, conditions),
-        );
-        let changed = requests.and(navigator).and(parts);
-        match changed {
+        // From here on a dialog that opens ends the wait, not the change.
+        let told = self.cdp.change_network(&tab.session, conditions);
+        let own = told.own.into_iter().map(|asked| async {
+            let method = asked.0;
+            let answer = async {
+                let answer = cdp::answer(asked, self.cdp.timeout()).await;
+                answer.map_err(engine)
+            };
+            match self.unless_dialog(tab, answer).await {
+                // A navigation swapped the page's renderer meanwhile.
+                Err(EngineError::Engine(m)) if m.contains("Not attached") => {
+                    let (method, params) = match method {
+                        network_conditions::REQUESTS => network_conditions::requests(conditions),
+                        _ => network_conditions::navigator(conditions),
+                    };
+                    let send = || self.call(tab, method, params.clone());
+                    past_swap(ARRIVAL_TIMEOUT, send).await
+                }
+                answer => answer,
+            }
+        });
+        // A frame that hangs answers late, and a crashed one asks for nothing.
+        let parts = told.parts.into_iter().map(|(session, asked)| async move {
+            match cdp::answer(asked, FRAME_ANSWER).await {
+                Err(e)
+                    if !(e.timed_out || e.crashed || e.detached)
+                        && tab.revision.part_sessions().contains(&session) =>
+                {
+                    Err(engine(e))
+                }
+                _ => Ok(()),
+            }
+        });
+        let (own, parts) = tokio::join!(join_all(own), join_all(parts));
+        let own = own.into_iter().map(|answer| answer.map(drop));
+        match own.chain(parts).collect() {
             Err(EngineError::PageCrashed) => {
-                self.cdp.change_network(&tab.session, before);
+                drop(self.cdp.change_network(&tab.session, before));
                 tab.revision.network_later();
                 Err(EngineError::PageCrashed)
             }
             Err(EngineError::DialogOpen(dialog)) => Err(EngineError::DialogOpened(dialog)),
             // One that failed otherwise may have changed all the same, and the
             // same call again settles it.
-            changed => changed.map(drop),
+            changed => changed,
         }
-    }
-
-    /// Fails if a frame or worker of the tab did not take `conditions`, told
-    /// again. A frame that hangs answers late, and a crashed one asks for
-    /// nothing.
-    async fn parts_changed(&self, tab: &Tab, conditions: NetworkConditions) -> Result<()> {
-        let (method, params) = network_conditions::requests(conditions);
-        let told = tab.revision.part_sessions().into_iter().map(|session| {
-            let params = params.clone();
-            async move {
-                let answer = self.cdp.call(Some(&session), method, params);
-                match tokio::time::timeout(FRAME_ANSWER, answer).await {
-                    Ok(Err(e)) if !e.crashed && tab.revision.part_sessions().contains(&session) => {
-                        Err(engine(e))
-                    }
-                    _ => Ok(()),
-                }
-            }
-        });
-        join_all(told).await.into_iter().collect()
     }
 
     /// Waits until the browser knows as shown every document that may be about to
