@@ -268,8 +268,6 @@ impl Composer {
 pub enum Field {
     /// The prompt of the page dialog with this id.
     Prompt(u64),
-    /// The address, in the edit with this number.
-    Address(u64),
     Page,
     /// A field of a tab the window no longer watches. Typing never goes there.
     OtherTab,
@@ -794,28 +792,24 @@ mod tests {
     use super::*;
     use clast_browser_sdk::ErrorBody;
 
-    /// #496: a commit the input method sends after the person moved from
-    /// the address to a prompt goes nowhere, and the next composition
-    /// starts in the prompt.
+    /// #496: a commit the input method sends after one prompt took the place of
+    /// another goes nowhere, and the next composition starts in the new one.
     #[test]
     fn an_input_method_edit_reaches_only_the_field_it_started_in() {
-        let (address, prompt) = (Some(Field::Address(1)), Some(Field::Prompt(7)));
+        let (first, prompt) = (Some(Field::Prompt(6)), Some(Field::Prompt(7)));
         let mut composition = Composition::default();
-        assert!(composition.admits(address, false));
-        composition.composed(address, true);
-        assert!(composition.admits(address, false), "it goes on there");
-        // The person moved on: the marks for the address go nowhere, and
-        // so does the commit, which ends that composition.
-        assert!(!composition.left_behind(address) && composition.left_behind(prompt));
+        assert!(composition.admits(first, false));
+        composition.composed(first, true);
+        assert!(composition.admits(first, false), "it goes on there");
+        // The marks for the first go nowhere, and so does the commit, which
+        // ends that composition.
+        assert!(!composition.left_behind(first) && composition.left_behind(prompt));
         assert!(!composition.admits(prompt, false));
         assert!(!composition.admits(prompt, true));
         assert!(!composition.left_behind(prompt), "its end arrived");
         assert!(composition.admits(prompt, false));
         composition.composed(prompt, true);
         assert!(!composition.admits(Some(Field::Page), true));
-        // A new edit of the address is another field.
-        composition.composed(address, true);
-        assert!(!composition.admits(Some(Field::Address(2)), true));
         // A commit without a composition goes where typing goes.
         assert!(composition.admits(Some(Field::Page), true));
         composition.composed(Some(Field::Page), false);

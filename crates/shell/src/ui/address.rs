@@ -4,8 +4,8 @@ use std::path::Path;
 
 use clast_browser_sdk::{HistoryEntry, Tab};
 use gpui::{
-    AnyView, App, Context, Entity, EntityInputHandler as _, EventEmitter, Focusable as _,
-    SharedString, Subscription, Task, Window, div, prelude::*,
+    AnyView, App, Context, Entity, EntityInputHandler as _, EventEmitter, FocusHandle,
+    Focusable as _, SharedString, Subscription, Task, Window, div, prelude::*,
 };
 use gpui_component::{
     Icon, Sizable as _,
@@ -168,8 +168,12 @@ impl AddressView {
         self.input.read(cx).value()
     }
 
+    pub fn focus_handle(&self, cx: &App) -> FocusHandle {
+        self.input.read(cx).focus_handle(cx)
+    }
+
     pub fn has_focus(&self, window: &Window, cx: &App) -> bool {
-        self.input.read(cx).focus_handle(cx).is_focused(window)
+        self.focus_handle(cx).is_focused(window)
     }
 
     pub fn focus(&mut self, select_all: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -443,9 +447,23 @@ impl AddressView {
             .is_some_and(|edit| self.text(cx).as_ref() == edit.text && edit.rows.contains(row))
     }
 
-    #[cfg(test)]
-    pub(crate) fn input(&self) -> &Entity<InputState> {
+    pub fn input(&self) -> &Entity<InputState> {
         &self.input
+    }
+
+    /// Whether an input method has text here that it can still change.
+    pub fn composes(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        (self.input).update(cx, |state, cx| {
+            state.marked_text_range(window, cx).is_some()
+        })
+    }
+
+    /// Keeps the text of an input method as it is once the keys are elsewhere.
+    pub fn settle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.composes(window, cx) {
+            // Setting the text again would forget what Undo takes back.
+            (self.input).update(cx, |state, cx| state.unmark_text(window, cx));
+        }
     }
 
     #[cfg(test)]

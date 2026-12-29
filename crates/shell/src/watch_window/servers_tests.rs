@@ -19,11 +19,13 @@ use tokio::sync::Notify;
 use tokio::task::JoinSet;
 
 use super::background::Background;
-use super::home::{HomeWindow, Selected};
-use super::{Command, Link, Notice, Target, WatchWindow, shown};
+use super::browser_window::{BrowserWindow, Showing};
+use super::leave::Target;
+use super::{Command, Link, Notice, WatchWindow, shown};
 use crate::alerts::{self, Alerts, Permission, Step};
 use crate::servers::Server;
 use crate::ui::servers::{Servers, set_app_servers};
+use crate::ui::sidebar::Selected;
 
 const CLICK: DriveInput = DriveInput::Click {
     x: 10.,
@@ -233,8 +235,8 @@ impl<'a> Person<'a> {
         cx.update(|cx| set_app_servers(servers.clone(), cx));
         let svg = cx.update(|cx| cx.svg_renderer());
         let (_, cx) = cx.add_window_view(|window, cx| {
-            let home = cx.new(|cx| HomeWindow::new(here, tasks, svg, None, window, cx));
-            Root::new(home, window, cx)
+            let view = cx.new(|cx| BrowserWindow::new(here, tasks, svg, None, None, window, cx));
+            Root::new(view, window, cx)
         });
         Self {
             runtime,
@@ -259,19 +261,34 @@ impl<'a> Person<'a> {
         }
     }
 
-    fn view<V: gpui::Render>(&mut self) -> Option<Entity<V>> {
-        self.cx.update(|window, cx| {
-            let root = window.root::<Root>().flatten().unwrap();
-            shown::<V>(root.into(), cx)
-        })
+    fn frame(&mut self) -> Entity<BrowserWindow> {
+        super::tests::frame(self.cx)
     }
 
-    fn home(&mut self) -> Entity<HomeWindow> {
-        self.view().expect("the list of sessions")
+    /// The frame, with no tab in it.
+    fn home(&mut self) -> Entity<BrowserWindow> {
+        let frame = self.frame();
+        let home = frame.read_with(self.cx, |view, _| matches!(view.showing, Showing::Home));
+        assert!(home, "no tab is on show");
+        frame
     }
 
     fn watched(&mut self) -> Entity<WatchWindow> {
-        self.view().expect("a watched tab")
+        let watched = self
+            .frame()
+            .read_with(self.cx, |view, _| view.agent().cloned());
+        watched.expect("a watched tab")
+    }
+
+    fn selected(&mut self) -> Option<Selected> {
+        let frame = self.frame();
+        frame.read_with(self.cx, |view, cx| view.sidebar.read(cx).selected(cx))
+    }
+
+    fn go_to(&mut self, target: Target) {
+        let frame = self.frame();
+        frame.update_in(self.cx, |view, window, cx| view.go_to(target, window, cx));
+        self.cx.run_until_parked();
     }
 
     fn press(&mut self, keys: &'static str) {
@@ -287,13 +304,15 @@ impl<'a> Person<'a> {
             _ => None,
         };
         self.until("the server lists its session", |person| {
-            let stops = home.read_with(person.cx, |home, cx| home.stops(cx));
+            let stops = home.read_with(person.cx, |home, cx| home.sidebar.read(cx).stops(cx));
             stops.into_iter().filter_map(there).any(|at| Some(at) == id)
+        });
+        home.update_in(self.cx, |home, window, cx| {
+            home.sidebar.update(cx, |view, cx| view.enter(window, cx));
         });
         for _ in 0..8 {
             self.press("down");
-            let chosen = home.read_with(self.cx, |home, cx| home.selected(cx));
-            if chosen.and_then(there) == id {
+            if self.selected().and_then(there) == id {
                 return;
             }
         }
@@ -339,24 +358,22 @@ fn the_person_helps_on_the_server_they_picked(cx: &mut TestAppContext) {
     assert!(ids(&one) == ids(&two) && ids(&two) == ids(&here));
     let mut person = Person::new(&[&one, &two], here.browser.endpoint.clone(), cx);
     person.choose(&two);
-    let left = {
-        let home = person.home();
-        home.read_with(person.cx, |home, cx| home.selected(cx))
-    };
+    let left = person.selected();
     person.press("enter");
 
     let watched = person.watched();
-    person.until("the strip lists the tab", |person| {
+    person.until("the sidebar lists the tab", |person| {
         watched.read_with(person.cx, |view, _| view.tabs.is_some())
     });
+    assert!(person.cx.debug_bounds("watched-tab").is_some());
     person.cx.simulate_resize(size(px(420.), px(260.)));
     person.cx.run_until_parked();
     let mark = person.cx.debug_bounds("server-mark").expect("its name");
-    let tab = person.cx.debug_bounds("watched-tab").expect("its tab");
-    assert!(mark.right() <= tab.left() && tab.left() < px(420.));
+    let status = person.cx.debug_bounds("status-words").expect("who has it");
+    assert!(mark.right() <= status.left() && status.left() < px(420.));
     let title = person.cx.window_title().unwrap();
     assert!(title.ends_with(&two.name), "{title}");
-    for here_only in ["annotate", "toggle-notes"] {
+    for here_only in ["pick-clip", "annotate", "toggle-notes"] {
         assert!(person.cx.debug_bounds(here_only).is_none(), "{here_only}");
     }
     watched.update_in(person.cx, |view, window, cx| {
@@ -376,11 +393,9 @@ fn the_person_helps_on_the_server_they_picked(cx: &mut TestAppContext) {
     assert!(!one.held_by_the_person() && !here.held_by_the_person());
     assert!(one.browser.driven().is_empty() && here.browser.driven().is_empty());
 
-    watched.update_in(person.cx, |view, window, cx| {
-        view.leave_for(None, window, cx)
-    });
+    person.go_to(Target::Home);
     let why = "Hand back control before you leave this tab.";
-    assert_eq!(person.notice(), Some((Notice::Strip, why.into())));
+    assert_eq!(person.notice(), Some((Notice::Stay, why.into())));
     watched.update_in(person.cx, |view, window, cx| {
         view.change_control(window, cx)
     });
@@ -399,28 +414,19 @@ fn the_person_helps_on_the_server_they_picked(cx: &mut TestAppContext) {
         tasks: person.runtime.handle().clone(),
         svg: person.cx.update(|_, cx| cx.svg_renderer()),
     };
-    let same = Target::Tab(link.into(), two.browser.tab.clone());
-    watched.update_in(person.cx, |view, window, cx| {
-        view.leave_for(Some(same), window, cx);
-    });
+    person.go_to(Target::Tab(link.into(), two.browser.tab.clone()));
     let on_here = person.watched();
     assert!(on_here.read_with(person.cx, |view, _| view.link.server.is_none()));
     assert!(person.cx.debug_bounds("server-mark").is_none());
     assert_ne!(on_here, watched);
-    on_here.update_in(person.cx, |view, window, cx| {
-        view.leave_for(None, window, cx)
-    });
-    person.home();
+    person.go_to(Target::Home);
 
     person.choose(&two);
     person.press("enter");
-    let watched = person.watched();
-    watched.update_in(person.cx, |view, window, cx| {
-        view.leave_for(None, window, cx)
-    });
-    let home = person.home();
-    let selected = home.read_with(person.cx, |home, cx| home.selected(cx));
-    assert_eq!(selected, left, "the row they came from is marked");
+    person.watched();
+    person.go_to(Target::Home);
+    person.home();
+    assert_eq!(person.selected(), left, "the row they came from is marked");
 
     let asked = two.asked();
     // `get_browser_app` only keeps the connection alive.
@@ -459,10 +465,7 @@ fn keys_alone_take_control_hand_it_back_and_leave(cx: &mut TestAppContext) {
                 tasks: person.runtime.handle().clone(),
                 svg: person.cx.update(|_, cx| cx.svg_renderer()),
             };
-            let target = Target::Tab(link.into(), machine.browser.tab.clone());
-            person.watched().update_in(person.cx, |view, window, cx| {
-                view.leave_for(Some(target), window, cx);
-            });
+            person.go_to(Target::Tab(link.into(), machine.browser.tab.clone()));
         }
         let watched = person.watched();
         let driving = |person: &mut Person, driving: bool| {
@@ -483,7 +486,7 @@ fn keys_alone_take_control_hand_it_back_and_leave(cx: &mut TestAppContext) {
             });
             cx.notify();
         });
-        person.press("tab tab enter");
+        person.press("tab enter");
         driving(&mut person, true);
         assert!(machine.held_by_the_person(), "{on_server}");
         person.press("tab enter");
@@ -498,7 +501,8 @@ fn keys_alone_take_control_hand_it_back_and_leave(cx: &mut TestAppContext) {
         person.press("ctrl-alt-h");
         driving(&mut person, false);
         assert!(!machine.held_by_the_person(), "{on_server}");
-        person.press("tab enter");
+        // Past the control, to the first of the sidebar.
+        person.press("tab tab enter");
         person.home();
     }
 }
@@ -591,8 +595,8 @@ fn each_alert_opens_the_tab_on_its_own_server(cx: &mut TestAppContext) {
         person.cx.run_until_parked();
         let window = person.cx.windows()[0];
         let shown = window.update(person.cx, |root, _, cx| {
-            let view = shown::<WatchWindow>(root, cx).expect("a watched tab");
-            let view = view.read(cx);
+            let view = shown::<BrowserWindow>(root, cx).expect("the frame");
+            let view = view.read(cx).agent().expect("a watched tab").read(cx);
             let server = view.link.server.as_ref().map(|on| on.name.clone());
             (server, view.tab.clone())
         });
@@ -644,8 +648,8 @@ fn the_agent_has_its_tab_when_the_connection_is_lost_or_the_server_goes(cx: &mut
     let home = person.home();
     // The server's answer can come before this computer's.
     person.until("this computer's service is not running", |person| {
-        let why = home.read_with(person.cx, |home, _| home.message.clone());
-        why.as_deref() == Some(super::home::NOT_RUNNING)
+        let why = home.read_with(person.cx, |home, cx| home.sidebar.read(cx).message.clone());
+        why.as_deref() == Some(super::session_list::NOT_RUNNING)
     });
     person.press("enter");
     person.take_control();
@@ -658,10 +662,7 @@ fn the_agent_has_its_tab_when_the_connection_is_lost_or_the_server_goes(cx: &mut
     assert!(why.starts_with(&format!("{}: ", one.name)), "{why}");
     person.until("the agent has its tab back", |_| !one.held_by_the_person());
 
-    let watched = person.watched();
-    watched.update_in(person.cx, |view, window, cx| {
-        view.leave_for(None, window, cx)
-    });
+    person.go_to(Target::Home);
     person.choose(&two);
     person.press("enter");
     person.take_control();
@@ -678,6 +679,82 @@ fn the_agent_has_its_tab_when_the_connection_is_lost_or_the_server_goes(cx: &mut
     let tabs = watched.read_with(person.cx, |view, _| view.tabs.clone());
     assert_eq!(tabs, None, "there is no way back to it");
     person.until("the agent has its tab back", |_| !two.held_by_the_person());
+}
+
+/// The way back, an offer and an alert were there before the server went.
+#[gpui::test]
+fn no_way_leads_to_a_server_that_is_off_the_list(cx: &mut TestAppContext) {
+    let one = Machine::new("one");
+    let dir = tempfile::tempdir().unwrap();
+    let mut person = Person::new(&[&one], stopped(&dir), cx);
+    person.choose(&one);
+    person.press("enter");
+    person.take_control();
+    let watched = person.watched();
+    watched.update_in(person.cx, |view, window, cx| {
+        view.change_control(window, cx)
+    });
+    person.until("the agent has its tab back", |person| {
+        watched.read_with(person.cx, |view, _| !view.control.driving)
+    });
+    let link = watched.read_with(person.cx, |view, _| view.link.clone());
+    let frame = person.frame();
+    person.press("ctrl-,");
+    let gone = frame.downgrade();
+    drop((frame, watched));
+    person.servers.update(person.cx, |servers, cx| {
+        let id = servers.id_of(&one.name).unwrap();
+        servers.take_off(id, cx);
+    });
+    person.cx.run_until_parked();
+    one.line.lock().unwrap().asked.clear();
+    person.press("escape");
+    let home = person.home();
+    assert_ne!(gone.upgrade().as_ref(), Some(&home));
+    person.go_to(Target::Tab(link.into(), one.browser.tab.clone()));
+    person.home();
+    let until = Instant::now() + Duration::from_millis(300);
+    person.until("a connection had the time", |_| Instant::now() > until);
+    assert_eq!(one.asked(), BTreeSet::new());
+}
+
+/// A restarted service on this computer gives the id to another session.
+#[gpui::test]
+fn a_session_here_that_got_the_id_since_is_never_driven(cx: &mut TestAppContext) {
+    let mut here = Machine::new("here");
+    let mut person = Person::new(&[], here.browser.endpoint.clone(), cx);
+    let listed = here.runtime.block_on(here.browser.endpoint.list_sessions());
+    let made = listed.unwrap()[0].created_ms;
+    let link = |created_ms, person: &mut Person| Link {
+        home: here.browser.endpoint.clone(),
+        server: None,
+        session: here.browser.session.clone(),
+        created_ms: Some(created_ms),
+        own: None,
+        tasks: person.runtime.handle().clone(),
+        svg: person.cx.update(|_, cx| cx.svg_renderer()),
+    };
+    let (earlier, same) = (link(made - 1, &mut person), link(made, &mut person));
+    let tab = here.browser.tab.clone();
+    person.go_to(Target::Tab(earlier.into(), tab.clone()));
+    let watched = person.watched();
+    // Keys can ask before anything shows.
+    watched.update_in(person.cx, |view, window, cx| {
+        view.change_control(window, cx);
+        assert!(view.pending.is_some());
+    });
+    person.until("the watch ends", |person| {
+        person.notice() == Some((Notice::Ended, super::SESSION_ENDED.to_owned()))
+    });
+    watched.read_with(person.cx, |view, _| {
+        assert!(view.frame.is_none(), "nor does the person see it");
+        assert_eq!(view.link.created_ms, Some(made - 1));
+    });
+    assert!(!here.held_by_the_person());
+
+    person.go_to(Target::Tab(same.into(), tab));
+    person.take_control();
+    assert!(here.held_by_the_person());
 }
 
 /// The person sees nothing any more, while the connection they drive over
@@ -728,21 +805,23 @@ fn a_session_that_got_the_id_since_is_never_touched(cx: &mut TestAppContext) {
     person.press("enter");
     person.take_control();
     let watched = person.watched();
-    person.until("the strip lists the tab", |person| {
+    person.until("the sidebar lists the tab", |person| {
         watched.read_with(person.cx, |view, _| view.tabs.is_some())
     });
-    let strip = watched.read_with(person.cx, |view, _| view.tabs.clone().unwrap());
+    let tabs = watched.read_with(person.cx, |view, _| view.tabs.clone().unwrap());
     one.line.lock().unwrap().asked.clear();
     one.lead(Some(other.browser.endpoint.clone()));
     person.until("the window says that it is lost", |person| {
         watched.read_with(person.cx, |view, _| view.ended.is_some())
     });
-    person.until("the strip goes", |person| {
+    person.until("its tabs go from the list", |person| {
         watched.read_with(person.cx, |view, _| view.tabs.is_none())
     });
     // As with a click just before that.
-    watched.update_in(person.cx, |view, window, cx| {
-        view.switch_to(&strip[0], window, cx);
+    let link = watched.read_with(person.cx, |view, _| view.link.clone());
+    person.go_to(Target::Tab(link.into(), Tab(tabs[0].id.clone())));
+    assert_eq!(person.watched(), watched, "a tab of the same session");
+    watched.update(person.cx, |view, _| {
         view.send.send(Command::TakeControl).unwrap();
         view.send.send(Command::Input(CLICK)).unwrap();
     });

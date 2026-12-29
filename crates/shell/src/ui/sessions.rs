@@ -50,10 +50,20 @@ pub(crate) enum SessionsEvent {
 pub(crate) enum Layout {
     /// A section of a sidebar that opens under its header.
     Section,
-    /// A part of a screen that the window scrolls. It says what an agent asks
-    /// for, and a click on a row or a key watches its tab. The window draws
-    /// [`SessionsView::waiting`] where it stays in view.
+    /// A part of a page that scrolls as a whole, as in [`super::sidebar`]. It
+    /// says what an agent asks for, and a click on a row or a key watches its
+    /// tab. Who draws the page draws [`SessionsView::waiting`] where it stays
+    /// in view.
     Page,
+}
+
+/// A tab of the watched session, by the name of its page.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct NamedTab {
+    pub tab: Tab,
+    pub label: SharedString,
+    /// Its page waits for the person's answer.
+    pub asks: bool,
 }
 
 /// An avatar's shapes and its session's color, drawn beside a hint.
@@ -87,6 +97,9 @@ pub(crate) struct SessionsView {
     pub selected: Option<SessionKey>,
     /// Keeps the chosen session in view.
     reveal: Rc<InView>,
+    /// Keeps the watched tab in view on a page, and which one that is.
+    watched_reveal: Rc<InView>,
+    named: Option<(String, Tab)>,
 
     // The window sets these before it draws the view.
     /// Whether the section is open; a page always is.
@@ -95,6 +108,12 @@ pub(crate) struct SessionsView {
     pub acts: bool,
     /// The session and tab the window shows live.
     pub watched: Option<(String, Tab)>,
+    /// When that session was made, if the window knows: another one can have
+    /// its id since.
+    pub watched_made: Option<u64>,
+    /// The tabs of that session, once the window knows their names: a page
+    /// lists them in place of the numbered buttons.
+    pub watched_tabs: Vec<NamedTab>,
     /// Whether the app hosts this session out of sight, so that its tabs can
     /// be shown too.
     pub backstage: fn(&App, &str) -> bool,
@@ -132,9 +151,13 @@ impl SessionsView {
             marked: Vec::new(),
             selected: None,
             reveal: Rc::default(),
+            watched_reveal: Rc::default(),
+            named: None,
             open: false,
             acts: false,
             watched: None,
+            watched_made: None,
+            watched_tabs: Vec::new(),
             backstage: |_, _| false,
             max_height: theme::ui(SECTION_HEIGHT),
             scroll: ScrollHandle::new(),
@@ -431,6 +454,11 @@ impl SessionsView {
         });
     }
 
+    /// Whether an agent waits for the person.
+    pub fn needs_you(&self, cx: &App) -> bool {
+        self.groups(cx).active.iter().any(|row| row.needs_you)
+    }
+
     /// How many sessions there are, in words.
     pub fn summary(&self, cx: &App) -> String {
         sessions::summary(&self.groups(cx))
@@ -487,6 +515,14 @@ impl SessionsView {
     pub fn ending(&self) -> usize {
         let ending = |s: &&SessionInfo| s.state == SessionState::Ending;
         self.listed().iter().filter(ending).count()
+    }
+
+    /// Whether this one is, or the person just ended it here and did not take
+    /// that back.
+    pub fn ends(&self, id: &str) -> bool {
+        let ending = |s: &SessionInfo| s.id == id && s.state == SessionState::Ending;
+        let undone = self.undoing.iter().any(|(undone, _)| undone == id);
+        !undone && (self.listed().iter().any(ending) || self.ended.hidden().iter().any(|e| e == id))
     }
 
     /// Whether the chosen session is one of them.
@@ -791,8 +827,9 @@ impl SessionsView {
         std::iter::once(heading.into_any_element())
             .chain(rows.iter().enumerate().map(|(place, row)| {
                 let page = self.layout == Layout::Page;
+                let named = page && self.names_tabs_of(row);
                 // On a page the row itself watches a session's only tab.
-                let tabs = row.watchable.len() > usize::from(page);
+                let tabs = !named && row.watchable.len() > usize::from(page);
                 div()
                     // A press on a row whose id goes to another session before
                     // the release clicks nothing.
@@ -803,6 +840,7 @@ impl SessionsView {
                     .when(page, |card| self.card(card, row, place == 0))
                     .child(self.row(row, settled, cx))
                     .when(tabs, |group| group.child(self.watch_buttons(row, cx)))
+                    .when(named, |group| group.child(self.named_tabs(row, cx)))
                     .into_any_element()
             }))
             .collect()
@@ -836,20 +874,90 @@ impl SessionsView {
             })
     }
 
-    /// A row's button, larger where there is room.
+    /// A row's button. On a page the keys act on the chosen session instead.
     fn button(&self, id: String) -> Button {
-        let button = Button::new(SharedString::from(id)).ghost();
-        match self.layout {
-            Layout::Page => button.small(),
-            Layout::Section => button.xsmall(),
-        }
+        Button::new(SharedString::from(id))
+            .ghost()
+            .xsmall()
+            .tab_stop(self.layout == Layout::Section)
+    }
+
+    /// The tab on show, if it is one of this session.
+    fn watched_tab_of(&self, row: &Row) -> Option<&Tab> {
+        let (session, tab) = self.watched.as_ref()?;
+        let same = self.watched_made.is_none_or(|made| made == row.created_ms);
+        (same && *session == row.id).then_some(tab)
+    }
+
+    fn names_tabs_of(&self, row: &Row) -> bool {
+        self.watched_tab_of(row).is_some() && !self.watched_tabs.is_empty()
+    }
+
+    /// The tabs of the watched session, with the watched one marked.
+    fn named_tabs(&self, row: &Row, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let shown = self.watched.as_ref().map(|(_, tab)| tab);
+        let tabs = self.watched_tabs.iter().map(|named| {
+            let watched = shown == Some(&named.tab);
+            let id = format!("watch-{}-{}", row.id, named.tab.0);
+            let tab = named.tab.0.clone();
+            let watch = Self::click(row, move |_, row, cx| Self::watch(row, &tab, cx), cx);
+            let (hint, title) = (self.hint.clone(), named.label.clone());
+            div()
+                // By its tab, not its place: a press stays with the tab it
+                // began on when the list changes under it.
+                .id(SharedString::from(id.clone()))
+                .debug_selector(move || id)
+                .relative()
+                .h(theme::ui(24.))
+                .px(theme::ui(6.))
+                .flex()
+                .items_center()
+                .gap_1()
+                .rounded(theme::RADIUS_XS)
+                .text_color(if watched { theme::FG } else { theme::FG_2 })
+                .when(watched, |tab| {
+                    let (page, kept) = (self.scroll.clone(), self.watched_reveal.clone());
+                    // On the card of a watched session.
+                    tab.bg(theme::LINE_STRONG)
+                        .child(reveal(page, kept, theme::ui(6.)))
+                        .child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .debug_selector(|| "watched-tab".to_owned()),
+                        )
+                })
+                .when(!watched, |tab| tab.hover(|tab| tab.text_color(theme::FG)))
+                .cursor_pointer()
+                .role(gpui::Role::Button)
+                .aria_label(format!("Watch {}", named.label))
+                .tooltip(move |window, cx| hint(&title, None, window, cx))
+                .on_click(watch)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .child(named.label.clone()),
+                )
+                .when(named.asks, |tab| tab.child(asks_mark()))
+        });
+        div()
+            .flex()
+            .flex_col()
+            .gap(theme::ui(1.))
+            .pl(theme::ui(PAGE_TEXT))
+            .pr(theme::ui(4.))
+            .pb(theme::ui(4.))
+            .text_size(theme::ui(theme::TEXT_XS))
+            .children(tabs)
     }
 
     /// One button per tab of the session that can be watched (#9).
     fn watch_buttons(&self, row: &Row, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let (left, bottom) = match self.layout {
             // Under the label, beside the avatar.
-            Layout::Page => (44., 8.),
+            Layout::Page => (PAGE_TEXT, 6.),
             Layout::Section => (30., 2.),
         };
         div()
@@ -859,17 +967,14 @@ impl SessionsView {
             .pl(theme::ui(left))
             .pb(theme::ui(bottom))
             .children(row.watchable.iter().enumerate().map(|(i, tab)| {
-                let selected = self
-                    .watched
-                    .as_ref()
-                    .is_some_and(|(session, shown)| *session == row.id && shown.0 == *tab);
+                let selected = (self.watched_tab_of(row)).is_some_and(|shown| shown.0 == *tab);
                 let id = format!("watch-{}-{tab}", row.id);
                 let hint = sessions::watch_tooltip(self.fresh_stats(), &row.id, tab);
                 let tab = tab.clone();
                 let watch = Self::click(row, move |_, row, cx| Self::watch(row, &tab, cx), cx);
                 let button = match self.layout {
-                    Layout::Page => Button::new(SharedString::from(id.clone()))
-                        .small()
+                    Layout::Page => self
+                        .button(id.clone())
                         .outline()
                         // The usual outline is lost on a chosen card.
                         .when(self.is_selected(row), |button| {
@@ -889,10 +994,6 @@ impl SessionsView {
 
     fn row(&self, row: &Row, settled: bool, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let page = self.layout == Layout::Page;
-        let (face, label, detail) = match self.layout {
-            Layout::Page => (28., 15., 13.),
-            Layout::Section => (ROW_AVATAR, theme::TEXT_SM, theme::TEXT_XS),
-        };
         let (hint, card) = (self.hint.clone(), row.card.join("\n"));
         let (avatar, color) = (row.avatar.clone(), row.color);
         let (end_tooltip, end_label) = if row.space {
@@ -929,7 +1030,7 @@ impl SessionsView {
                     .child(
                         div()
                             .truncate()
-                            .text_size(theme::ui(label))
+                            .text_size(theme::ui(theme::TEXT_SM))
                             .text_color(theme::FG)
                             .child(row.label.clone()),
                     ),
@@ -937,20 +1038,17 @@ impl SessionsView {
             .child(
                 div()
                     .truncate()
-                    .text_size(theme::ui(detail))
+                    .text_size(theme::ui(theme::TEXT_XS))
                     .text_color(if page { theme::FG_2 } else { theme::FG_3 })
-                    .child(match (page, row.watchable.is_empty()) {
-                        (false, _) => row.detail(),
-                        (true, false) => format!("{} · {}", row.engine, row.detail()),
-                        (true, true) => {
-                            format!("{} · {} · nothing to watch", row.engine, row.detail())
-                        }
+                    .child(match page {
+                        true => state_first(row),
+                        false => row.detail(),
                     }),
             )
             .when(page, |text| {
                 text.children(row.needs.iter().map(|needs| {
                     div()
-                        .text_size(theme::ui(detail))
+                        .text_size(theme::ui(theme::TEXT_XS))
                         .text_color(theme::WARNING)
                         .child(needs.clone())
                 }))
@@ -971,13 +1069,15 @@ impl SessionsView {
             .items_center()
             .gap_2()
             // To the card's edge, so that a click there watches too.
-            .when(page, |about| about.pl(theme::ui(10.)).py(theme::ui(8.)))
+            .when(page, |about| {
+                about.pl(theme::ui(PAGE_LEFT)).py(theme::ui(5.))
+            })
             .when_some(target, |about, tab| {
                 let watch = Self::click(row, move |_, row, cx| Self::watch(row, &tab, cx), cx);
                 about.cursor_pointer().on_click(watch)
             })
             .child(match &row.avatar {
-                Some(shapes) => avatar_view(shapes, face, row.color),
+                Some(shapes) => avatar_view(shapes, ROW_AVATAR, row.color),
                 None => glyph_chip(row.color, &row.glyph).size(theme::ui(18.)),
             })
             .child(text);
@@ -993,7 +1093,7 @@ impl SessionsView {
             .gap_2()
             .map(|line| match page {
                 // Its card has the rest.
-                true => line.pr(theme::ui(10.)),
+                true => line.pr(theme::ui(4.)),
                 false => line
                     .px(theme::ui(4.))
                     .py(theme::ui(3.))
@@ -1075,6 +1175,11 @@ impl SessionsView {
 impl Render for SessionsView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let page = self.layout == Layout::Page;
+        let named = (self.watched.clone()).filter(|_| !self.watched_tabs.is_empty());
+        if self.named != named {
+            self.watched_reveal.want(named.is_some());
+            self.named = named;
+        }
         let groups = self.groups(cx);
         let header = (!page && self.server.is_none()).then(|| self.header(&groups, cx));
         let section = div()
@@ -1129,7 +1234,7 @@ impl Render for SessionsView {
                     .children(self.group("Settled", &groups.settled, true, cx))
             });
         let list = match page {
-            true => list.p(theme::ui(8.)).into_any_element(),
+            true => list.p(theme::ui(6.)).into_any_element(),
             false => list
                 .overflow_y_scroll()
                 .track_scroll(&self.scroll)
@@ -1164,6 +1269,40 @@ pub(crate) fn neighbor(len: usize, at: Option<usize>, forward: bool) -> Option<u
 
 /// Avatar sizes; smaller places keep the color and glyph chip (#20).
 const ROW_AVATAR: f32 = 24.;
+
+/// Where a page's row begins in its card, and its text beside the avatar.
+const PAGE_LEFT: f32 = 6.;
+const PAGE_TEXT: f32 = PAGE_LEFT + ROW_AVATAR + 8.;
+
+/// The line under a page's label. A narrow page cuts its end, so what the
+/// person has to know of the session is first.
+fn state_first(row: &Row) -> String {
+    let about = [
+        row.ending.then_some("ending"),
+        row.idle.then_some("idle"),
+        row.space.then_some("space"),
+        row.keeps.as_deref().filter(|_| !row.space),
+        row.watchable.is_empty().then_some("nothing to watch"),
+    ];
+    let tabs = match row.tabs {
+        1 => "1 tab".to_owned(),
+        tabs => format!("{tabs} tabs"),
+    };
+    let rest = [tabs.as_str(), &row.engine].map(Some);
+    let parts: Vec<_> = about.into_iter().chain(rest).flatten().collect();
+    parts.join(" · ")
+}
+
+/// Marks a tab whose question waits for the person.
+fn asks_mark() -> impl IntoElement {
+    div()
+        .id("asks")
+        .debug_selector(|| "asks-mark".into())
+        .flex_none()
+        .role(gpui::Role::Image)
+        .aria_label("Waiting for your answer")
+        .child(Icon::new(IconName::Download).size(theme::ui(12.)))
+}
 
 /// The width of [`agent_chip`].
 pub(crate) const AGENT_CHIP: f32 = 20.;
@@ -1222,7 +1361,7 @@ fn avatar_view(shapes: &[Shape], size: f32, color: u32) -> Div {
 mod tests {
     use std::cell::RefCell;
 
-    use gpui::{Entity, Modifiers, TestAppContext, VisualTestContext};
+    use gpui::{Entity, Modifiers, TestAppContext, VisualTestContext, px};
     use gpui_component::Root;
 
     use super::*;
@@ -1338,6 +1477,120 @@ mod tests {
     fn pairs(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
         let owned = |(id, tab): &(&str, &str)| (id.to_string(), tab.to_string());
         pairs.iter().map(owned).collect()
+    }
+
+    /// Watches `t1` of `w1`, whose tabs are these.
+    fn watch(view: &Entity<SessionsView>, tabs: &[&str], window: &mut VisualTestContext) {
+        view.update(window, |view, cx| watches(view, tabs, cx));
+        window.run_until_parked();
+    }
+
+    fn watches(view: &mut SessionsView, tabs: &[&str], cx: &mut Context<SessionsView>) {
+        view.watched = Some(("w1".into(), Tab("t1".into())));
+        let named = tabs.iter().map(|tab| NamedTab {
+            tab: Tab((*tab).into()),
+            label: "A page with a title".into(),
+            asks: false,
+        });
+        view.watched_tabs = named.collect();
+        view.set_list(Some(vec![session("w1", "active", tabs, &[])]), cx);
+        cx.notify();
+    }
+
+    /// The sidebar has room for about 20 letters.
+    #[test]
+    fn a_page_says_what_a_session_is_in_before_the_room_ends() {
+        let row = |state, tabs: &[&str]| {
+            let groups = sessions::groups(&[session("w1", state, tabs, &[])], 0, &[]);
+            state_first(rows(&groups).next().unwrap())
+        };
+        assert_eq!(row("active", &["t1"]), "1 tab · Chromium");
+        let ending = row("ending", &["t1", "t2", "t3"]);
+        assert!(ending.starts_with("ending · "), "{ending}");
+        assert_eq!(row("active", &[]), "nothing to watch · 0 tabs · Chromium");
+        let settled = row("settled", &["t1"]);
+        assert!(settled.starts_with("kept until you end it"), "{settled}");
+    }
+
+    #[gpui::test]
+    fn a_press_stays_with_the_tab_it_began_on_when_the_list_changes(cx: &mut TestAppContext) {
+        let list = vec![session("w1", "active", &["t1", "t2", "t3"], &[])];
+        let (view, events, window) = open(Layout::Page, list, cx);
+        watch(&view, &["t2", "t3", "t1"], window);
+        let at = window.debug_bounds("watch-w1-t2").unwrap().center();
+        window.simulate_mouse_down(at, gpui::MouseButton::Left, Modifiers::none());
+        watch(&view, &["t3", "t1"], window);
+        let now = window.debug_bounds("watch-w1-t3").unwrap();
+        assert!(now.contains(&at), "another tab came under the pointer");
+        window.simulate_mouse_up(at, gpui::MouseButton::Left, Modifiers::none());
+        assert!(events.take().is_empty());
+        window.simulate_click(at, Modifiers::none());
+        assert!(matches!(
+            &events.take()[..],
+            [SessionsEvent::Watch { tab, .. }] if tab.0 == "t3"
+        ));
+        // It is the same one in another place, and no other is.
+        let press = |released: &'static str, window: &mut VisualTestContext| {
+            watch(&view, &["t1", "t2", "t3"], window);
+            let from = window.debug_bounds("watch-w1-t2").unwrap().center();
+            window.simulate_mouse_down(from, gpui::MouseButton::Left, Modifiers::none());
+            watch(&view, &["t2", "t3", "t1"], window);
+            let to = window.debug_bounds(released).unwrap().center();
+            window.simulate_mouse_up(to, gpui::MouseButton::Left, Modifiers::none());
+            events.take()
+        };
+        assert!(matches!(
+            &press("watch-w1-t2", window)[..],
+            [SessionsEvent::Watch { tab, .. }] if tab.0 == "t2"
+        ));
+        assert!(press("watch-w1-t3", window).is_empty());
+    }
+
+    #[gpui::test]
+    fn the_list_opens_and_resizes_with_the_watched_tab_in_sight(cx: &mut TestAppContext) {
+        let (view, _, window) = open(Layout::Page, Vec::new(), cx);
+        let resize = |window: &mut VisualTestContext, height: f32| {
+            window.simulate_resize(gpui::size(px(200.), px(height)));
+            window.run_until_parked();
+        };
+        let in_sight = |window: &mut VisualTestContext, height: f32| {
+            let tab = window.debug_bounds("watched-tab").unwrap();
+            tab.top() >= px(0.) && tab.bottom() <= px(height)
+        };
+        resize(window, 120.);
+        // Tabs can close before the window draws the first list.
+        let tabs = ["t2", "t3", "t4", "t5", "t6", "t1"];
+        window.update(|_, cx| {
+            for tabs in [&["t0", "t2", "t3", "t4", "t5", "t6", "t1"][..], &tabs] {
+                view.update(cx, |view, cx| watches(view, tabs, cx));
+            }
+        });
+        window.run_until_parked();
+        assert!(in_sight(window, 120.));
+        // A window can open high and get its real size after the list.
+        for height in [900., 120.] {
+            resize(window, height);
+            assert!(in_sight(window, height), "{height}");
+        }
+        // A later list leaves the person where they scrolled to, also with
+        // other tabs of the same session.
+        let scroll_up = |window: &mut VisualTestContext| {
+            view.update(window, |view, cx| {
+                view.scroll.set_offset(gpui::point(px(0.), px(0.)));
+                cx.notify();
+            });
+        };
+        scroll_up(window);
+        watch(&view, &["t3", "t4", "t5", "t6", "t1", "t7"], window);
+        assert!(!in_sight(window, 120.));
+        scroll_up(window);
+        let sessions = vec![
+            session("w1", "active", &tabs, &[]),
+            session("w2", "active", &["t1"], &[]),
+        ];
+        view.update(window, |view, cx| view.set_list(Some(sessions), cx));
+        window.run_until_parked();
+        assert!(!in_sight(window, 120.));
     }
 
     #[gpui::test]

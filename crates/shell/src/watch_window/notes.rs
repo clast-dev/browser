@@ -19,7 +19,7 @@ use gpui_component::{
 use gpui_kit_assets::IconName;
 use tokio::sync::{mpsc, watch};
 
-use super::{WatchWindow, content_size, hint};
+use super::{WatchWindow, hint};
 use crate::drive::view_rect;
 use crate::notes::{TargetBox, composer_header};
 use crate::ui::notes::{HandoverWay, NotesEvent, NotesFacts, NotesView, OpenCapture};
@@ -39,10 +39,10 @@ const GAP: f32 = 10.;
 const PAGE: f32 = 60.;
 const RIGHT_SHARE: f32 = 0.62;
 
-/// The panel beside the page, and a window too narrow for both.
+/// The panel beside the page, and a page area too narrow for both.
 const PANEL: f32 = 320.;
 const NARROW_BELOW: f32 = 600.;
-/// A window lower than this gives notes the room of the tabs and the address.
+/// A window lower than this gives notes the room of the address.
 const LOW_BELOW: f32 = 320.;
 
 /// Leaving the tab drops its notes' view, and these words with it.
@@ -239,7 +239,7 @@ impl WatchWindow {
         self.notes.shown && (!self.is_narrow(window) || self.notes_cover_page(window))
     }
 
-    /// The notes need the room of the tabs and the address.
+    /// The notes need the room of the address.
     pub(super) fn notes_need_room(&self, window: &Window) -> bool {
         self.is_low(window) && (self.annotating() || self.notes_cover_page(window))
     }
@@ -359,10 +359,10 @@ impl WatchWindow {
     }
 
     fn clear_unsent_notice(&mut self, cx: &App) {
-        if [Some(UNSENT), Some(LOST)].contains(&self.strip_notice)
-            && self.strip_notice != self.notes.unsent(cx)
+        if [Some(UNSENT), Some(LOST)].contains(&self.stay_notice)
+            && self.stay_notice != self.notes.unsent(cx)
         {
-            self.clear_strip_notice();
+            self.clear_stay_notice();
         }
     }
 
@@ -708,7 +708,7 @@ impl WatchWindow {
         }
     }
 
-    pub(super) fn annotate_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn annotate_button(&self, cx: &mut Context<Self>) -> Button {
         let picking = self.picker().is_some();
         let blocked = self.annotate_blocked(cx).filter(|_| !picking);
         let (label, tooltip) = match blocked {
@@ -716,7 +716,9 @@ impl WatchWindow {
             Some(why) => ("Annotate", why),
             None => ("Annotate", "Pick an element and write a note on it"),
         };
-        Button::new("annotate")
+        // By what it does and in which tab, as the button for control.
+        let id = if picking { "cancel-pick" } else { "annotate" };
+        Button::new(self.id_here(id, cx.entity_id()))
             .debug_selector(|| "annotate".into())
             .ghost()
             .small()
@@ -735,13 +737,13 @@ impl WatchWindow {
             }))
     }
 
-    pub(super) fn notes_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn notes_button(&self, cx: &mut Context<Self>) -> Button {
         let label = if self.notes.shown {
             "Hide notes"
         } else {
             "Show notes"
         };
-        Button::new("toggle-notes")
+        Button::new(self.id_here("toggle-notes", cx.entity_id()))
             .debug_selector(|| "toggle-notes".into())
             .ghost()
             .small()
@@ -799,7 +801,7 @@ impl WatchWindow {
                 .h_full()
                 .map(|panel| match covers {
                     true => panel.w_full(),
-                    false => panel.w(theme::ui(PANEL).min(content_size(window).width * 0.42)),
+                    false => panel.w(theme::ui(PANEL).min(self.room(window).width * 0.42)),
                 })
                 .child(self.notes.view.clone())
         });
@@ -854,11 +856,11 @@ impl WatchWindow {
     }
 
     pub(super) fn is_low(&self, window: &Window) -> bool {
-        content_size(window).height < theme::ui(LOW_BELOW)
+        self.room(window).height < theme::ui(LOW_BELOW)
     }
 
     fn is_narrow(&self, window: &Window) -> bool {
-        content_size(window).width < theme::ui(NARROW_BELOW)
+        self.room(window).width < theme::ui(NARROW_BELOW)
     }
 
     fn editor_place(&self) -> Place {
@@ -1121,6 +1123,7 @@ impl WatchWindow {
         }
     }
 
+    /// For the frame, whose whole room it takes.
     pub(super) fn capture_viewer(&self) -> Option<AnyElement> {
         let viewer = self.notes.viewer.as_ref()?;
         Some(viewer.view.clone().into_any_element())
@@ -1159,11 +1162,15 @@ mod tests {
     use clast_browser_sdk::{Note, NoteStatus, Tab, Untrusted};
     use gpui::{Modifiers, MouseButton, Point, TestAppContext, VisualTestContext, point};
 
-    use super::super::tests::{asked, empty_page, watching};
+    use super::super::leave::Target;
+    use super::super::tests::{
+        asked, beside as beside_it, empty_page, frame as window_frame, watching,
+    };
     use super::super::{Command as PageCommand, Frame as Shot};
     use super::*;
     use crate::NotesFrame;
     use crate::ui::press_keys;
+    use crate::ui::sidebar::SidebarView;
 
     struct Sent {
         notes: mpsc::UnboundedReceiver<Command>,
@@ -1307,12 +1314,15 @@ mod tests {
         })
     }
 
-    /// Leaves for the session list; true when that dropped the tab's view.
+    fn go_to(target: Target, cx: &mut VisualTestContext) {
+        let browser = window_frame(cx);
+        browser.update_in(cx, |browser, window, cx| browser.go_to(target, window, cx));
+    }
+
+    /// Leaves for the start page; true when that dropped the tab's view.
     fn leaves(view: &Entity<WatchWindow>, cx: &mut VisualTestContext) -> bool {
-        view.update_in(cx, |view, window, cx| {
-            view.leave_for(None, window, cx);
-            view.frame.is_none()
-        })
+        go_to(Target::Home, cx);
+        view.read_with(cx, |view, _| view.frame.is_none())
     }
 
     #[test]
@@ -1468,11 +1478,13 @@ mod tests {
         update(&view, &frame, None, Done::Annotate, cx);
         cx.simulate_input("Make it green");
         assert!(!leaves(&view, cx));
-        let other = super::super::StripTab::new("t2", "Another tab", "");
+        let other = view.update(cx, |view, _| {
+            assert_eq!(view.stay_notice.take(), Some(UNSENT));
+            beside_it(view, "t2")
+        });
+        go_to(other, cx);
         view.update_in(cx, |view, window, cx| {
-            assert_eq!(view.strip_notice.take(), Some(UNSENT));
-            view.switch_to(&other, window, cx);
-            assert_eq!(view.strip_notice, Some(UNSENT));
+            assert_eq!(view.stay_notice, Some(UNSENT));
             assert_eq!(view.tab.0, "t1");
             assert!(view.notes.has_keys(window, cx), "the words lost the keys");
         });
@@ -1485,7 +1497,7 @@ mod tests {
         assert!(!leaves(&view, cx));
         click(cx, "cancel-note");
         assert!(matches!(sent.act(), Some(NotesAction::Discard(_))));
-        view.read_with(cx, |view, _| assert_eq!(view.strip_notice, None));
+        view.read_with(cx, |view, _| assert_eq!(view.stay_notice, None));
         assert!(leaves(&view, cx));
     }
 
@@ -1748,7 +1760,7 @@ mod tests {
         assert!(matches!(sent.act(), Some(NotesAction::Discard(_))));
         update(&view, &answered(false), None, Done::Annotate, cx);
         let list = view.read_with(cx, |view, _| {
-            assert_eq!(view.strip_notice, Some(UNSENT));
+            assert_eq!(view.stay_notice, Some(UNSENT));
             view.notes.scroll.bounds()
         });
         let field = cx.debug_bounds("note-field").expect("the reply is hidden");
@@ -2167,7 +2179,8 @@ mod tests {
         inside(cx, "send-notes");
         inside(cx, "toggle-notes");
         let panel = inside(cx, "notes");
-        assert!(panel.size.width >= px(width - 2.), "{panel:?}, {case}");
+        let room = px(width) - SidebarView::width(true);
+        assert!(panel.size.width >= room - px(2.), "{panel:?}, {case}");
         let scrolled_to = |cx: &mut VisualTestContext, selector: &'static str| {
             let by = panel.center().y - cx.debug_bounds(selector).expect(selector).center().y;
             view.update(cx, |view, cx| {
@@ -2272,9 +2285,10 @@ mod tests {
             let (mut stops, others) = around(&view, "tab", cx);
             let order = ["go", "before", "after", "status", "reply"];
             assert_eq!(stops, order.map(|stop| format!("note-{stop}-n1")));
-            // Sessions, the control and the panel's button; and what waits for
-            // the agent's control, to record and to annotate.
-            assert_eq!(others, if driving { 3 } else { 5 });
+            // The control, the panel's button, and on the rail the start page,
+            // a new tab and the sessions; and what waits for the agent's
+            // control, to record and to annotate.
+            assert_eq!(others, if driving { 5 } else { 7 });
             stops.reverse();
             assert_eq!(around(&view, "shift-tab", cx), (stops, others));
         }
@@ -2317,7 +2331,7 @@ mod tests {
         click(cx, "toggle-notes");
         drive(&view, cx);
         view.update_in(cx, |view, window, cx| view.notes.focus[0].focus(window, cx));
-        press_keys(cx, "shift-tab delete ctrl-v left");
+        press_keys(cx, "tab delete ctrl-v left");
         assert_eq!(page_keys(&mut sent), [""; 0], "a button has the keys");
         tab_until(&view, cx, |view, window, _| view.focus.is_focused(window));
         press_keys(cx, "tab delete ctrl-v");
@@ -2404,11 +2418,13 @@ mod tests {
         click(cx, "toggle-notes");
         drive(&view, cx);
         view.update_in(cx, |view, window, cx| view.notes.focus[0].focus(window, cx));
-        press_keys(cx, "shift-tab");
+        press_keys(cx, "tab");
         assert!(!view.update_in(cx, |view, window, _| view.focus.is_focused(window)));
         press_keys(cx, "ctrl-l");
-        assert!(view.update_in(cx, |view, window, _| view.focus.is_focused(window)));
-        assert!(view.read_with(cx, |view, _| view.address_bar.edit().is_some()));
+        let browser = window_frame(cx);
+        assert!(browser.update_in(cx, |browser, window, cx| {
+            browser.address.read(cx).has_focus(window, cx)
+        }));
     }
 
     #[gpui::test]
@@ -2461,7 +2477,7 @@ mod tests {
             view.focus.focus(window, cx);
         });
         cx.run_until_parked();
-        press_keys(cx, "tab enter");
+        press_keys(cx, "ctrl-t");
         shows(cx, "note-field");
     }
 

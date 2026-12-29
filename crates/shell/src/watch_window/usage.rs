@@ -12,8 +12,8 @@ use gpui::{
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 
-use super::home::{HomeWindow, NO_ANSWER, Selected, failure};
-use super::replace_view;
+use super::browser_window::Back;
+use super::session_list::{NO_ANSWER, failure};
 use crate::sessions::POLL_EVERY;
 use crate::ui::theme;
 use crate::ui::usage::{UsageEvent, UsageView};
@@ -66,8 +66,7 @@ pub(super) struct UsageWindow {
     endpoint: Endpoint,
     tasks: tokio::runtime::Handle,
     svg: SvgRenderer,
-    /// The session marked in the list the person came from.
-    selected: Option<Selected>,
+    back: Back,
     /// Why the last read failed.
     error: Option<SharedString>,
     /// Why the gauge's options are not kept.
@@ -81,7 +80,7 @@ impl UsageWindow {
         endpoint: Endpoint,
         tasks: tokio::runtime::Handle,
         svg: SvgRenderer,
-        selected: Option<Selected>,
+        back: Back,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -122,7 +121,7 @@ impl UsageWindow {
             endpoint,
             tasks,
             svg,
-            selected,
+            back,
             error: None,
             unsaved: None,
             _events: events,
@@ -147,10 +146,7 @@ impl UsageWindow {
 
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (endpoint, tasks) = (self.endpoint.clone(), self.tasks.clone());
-        let (svg, selected) = (self.svg.clone(), self.selected.clone());
-        replace_view(window, cx, |window, cx| {
-            HomeWindow::new(endpoint, tasks, svg, selected, window, cx)
-        });
+        (self.back).open(endpoint, tasks, self.svg.clone(), window, cx);
     }
 }
 
@@ -221,6 +217,7 @@ mod tests {
     use gpui::{Keystroke, TestAppContext, VisualTestContext};
     use gpui_component::Root;
 
+    use super::super::leave::Target;
     use super::super::shown;
     use super::*;
 
@@ -244,7 +241,11 @@ mod tests {
         let mut opened = None;
         let window = cx.add_window(|window, cx| {
             let tasks = runtime.handle().clone();
-            let view = cx.new(|cx| UsageWindow::new(endpoint, tasks, svg, None, window, cx));
+            let back = Back {
+                to: Target::Home,
+                selected: None,
+            };
+            let view = cx.new(|cx| UsageWindow::new(endpoint, tasks, svg, back, window, cx));
             opened = Some(view.clone());
             Root::new(view, window, cx)
         });

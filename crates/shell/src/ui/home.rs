@@ -110,6 +110,26 @@ impl HomeView {
         }
     }
 
+    /// The same for a window that hears of the servers only once the person
+    /// opened a tab.
+    pub fn wait_for_tab(&mut self, cx: &mut Context<Self>) {
+        self.clear_selected(cx);
+        if self.listing != Listing::Message(AFTER_A_TAB) {
+            self.listing = Listing::Message(AFTER_A_TAB);
+            self.acts = false;
+            cx.notify();
+        }
+    }
+
+    /// What stands in place of the sites.
+    #[cfg(test)]
+    pub fn message(&self) -> Option<&'static str> {
+        match self.listing {
+            Listing::Message(message) => Some(message),
+            Listing::Sites(_) => None,
+        }
+    }
+
     pub fn layout(&self) -> Layout {
         self.layout
     }
@@ -303,6 +323,7 @@ pub(crate) fn page_title<'a>(
 }
 
 const LOOKING: &str = "Looking for local dev servers…";
+const AFTER_A_TAB: &str = "Local dev servers show here once you open a tab.";
 
 fn listing<'a>(
     servers: &DevServers,

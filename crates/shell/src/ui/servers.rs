@@ -24,7 +24,7 @@ use tokio::runtime::Handle;
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 
 use super::sessions::{
-    GIVES_WAY, Hint, Layout, SECTION_HEIGHT, SessionsEvent, SessionsView, neighbor,
+    GIVES_WAY, Hint, Layout, NamedTab, SECTION_HEIGHT, SessionsEvent, SessionsView, neighbor,
 };
 use super::{InView, reveal, theme};
 use crate::alerts;
@@ -103,6 +103,17 @@ impl Servers {
     pub(crate) fn answer(&mut self, place: usize, answer: Answer, cx: &mut Context<Self>) {
         self.entries[place].answer = Some(answer);
         cx.notify();
+    }
+
+    /// Which of them were to be asked at once since the last call.
+    #[cfg(test)]
+    pub(crate) fn asked_at_once(&self) -> Vec<bool> {
+        let mut waker = std::task::Context::from_waker(std::task::Waker::noop());
+        let asked = |entry: &Entry| {
+            let asked = std::pin::pin!(entry.again.notified());
+            asked.poll(&mut waker).is_ready()
+        };
+        self.entries.iter().map(asked).collect()
     }
 
     #[cfg(test)]
@@ -477,6 +488,10 @@ pub(crate) struct ServersView {
     // The window sets these before it draws the view.
     /// The server, session and tab the window shows live.
     pub watched: Option<(ServerId, String, Tab)>,
+    /// As [`SessionsView::watched_made`].
+    pub watched_made: Option<u64>,
+    /// The tabs of that session, as [`SessionsView::watched_tabs`].
+    pub watched_tabs: Vec<NamedTab>,
     /// The most the servers take, form included.
     pub max_height: Pixels,
     pub hint: Hint,
@@ -515,15 +530,14 @@ struct Form {
 impl EventEmitter<ServersEvent> for ServersView {}
 
 impl ServersView {
-    /// For a window that an agent can open too, out of the person's sight, so
-    /// it asks no server that failed.
+    /// It asks no server that failed: an agent can open this window too, out
+    /// of the person's sight. [`Servers::try_failed`] does once they look.
     pub fn new(servers: Entity<Servers>, hint: Hint, cx: &mut Context<Self>) -> Self {
         let scroll = ScrollHandle::new();
         Self::laid_out(Layout::Section, servers, hint, scroll, None, cx)
     }
 
-    /// For a page that `scroll` scrolls, with `chosen` marked. The person
-    /// opened it: servers that failed are asked at once.
+    /// The same for a page that `scroll` scrolls, with `chosen` marked.
     pub fn for_page(
         servers: Entity<Servers>,
         hint: Hint,
@@ -531,7 +545,6 @@ impl ServersView {
         chosen: Option<Chosen>,
         cx: &mut Context<Self>,
     ) -> Self {
-        servers.read(cx).try_failed();
         Self::laid_out(Layout::Page, servers, hint, scroll, chosen, cx)
     }
 
@@ -554,6 +567,8 @@ impl ServersView {
             reveal: Rc::default(),
             _servers: changed,
             watched: None,
+            watched_made: None,
+            watched_tabs: Vec::new(),
             max_height: theme::ui(SECTION_HEIGHT),
             hint,
         };
@@ -886,6 +901,12 @@ impl ServersView {
         let servers = self.servers.read(cx);
         let view = |section: &'a Section| (&section.sessions, !servers.is_open(section.id));
         self.sections.iter().map(view)
+    }
+
+    /// Whether this session on `server` is about to end.
+    pub fn ends(&self, server: ServerId, session: &str, cx: &App) -> bool {
+        let section = self.sections.iter().find(|section| section.id == server.0);
+        section.is_some_and(|section| section.sessions.read(cx).ends(session))
     }
 
     fn toggle(&mut self, id: u64, cx: &mut Context<Self>) {
@@ -1253,7 +1274,7 @@ impl ServersView {
         let (id, open) = (section.id, server.open);
         let name = SharedString::from(server.name.clone());
         let sessions = section.sessions.read(cx);
-        let asks = sessions.groups(cx).active.iter().any(|row| row.needs_you);
+        let asks = sessions.needs_you(cx);
         let (summary, color) = match answer {
             None => ("connecting…".to_owned(), theme::FG_3),
             Some(Answer::Failed(failure)) => (failure.short.to_owned(), theme::WARNING),
@@ -1261,15 +1282,9 @@ impl ServersView {
             Some(Answer::Sessions { .. }) if asks && !open => ("needs you".into(), theme::INFO),
             Some(Answer::Sessions { .. }) => {
                 let summary = match self.layout {
-                    Layout::Section => sessions.summary(cx),
-                    // There is room for words, and the groups under the name
-                    // say how many they are.
+                    // The groups under the name say how many they are.
                     Layout::Page if open => String::new(),
-                    Layout::Page => {
-                        let groups = sessions.groups(cx);
-                        let (active, settled) = (groups.active.len(), groups.settled.len());
-                        format!("{active} active · {settled} settled")
-                    }
+                    Layout::Section | Layout::Page => sessions.summary(cx),
                 };
                 (summary, theme::FG_3)
             }
@@ -1337,6 +1352,8 @@ impl ServersView {
                             Button::new("remove-server")
                                 .ghost()
                                 .xsmall()
+                                // On a page Delete does it.
+                                .tab_stop(!page)
                                 // An × ends a session.
                                 .icon(IconName::Minus)
                                 .accessibility_label(format!("Remove {name}"))
@@ -1365,10 +1382,7 @@ impl ServersView {
             .gap(theme::ui(4.))
             .px(theme::ui(10.))
             .pb(theme::ui(6.))
-            .text_size(theme::ui(match self.layout {
-                Layout::Page => theme::TEXT_SM,
-                Layout::Section => theme::TEXT_XS,
-            }))
+            .text_size(theme::ui(theme::TEXT_XS))
             .text_color(theme::FG_2)
             .child(failure.message.clone())
             .child(
@@ -1429,6 +1443,11 @@ impl Render for ServersView {
                 view.watched = (self.watched.as_ref())
                     .filter(|(server, ..)| server.0 == section.id)
                     .map(|(_, session, tab)| (session.clone(), tab.clone()));
+                view.watched_made = self.watched_made;
+                view.watched_tabs = match view.watched {
+                    Some(_) => self.watched_tabs.clone(),
+                    None => Vec::new(),
+                };
             });
             let form = self
                 .form
@@ -1810,18 +1829,7 @@ mod tests {
         answer(&view, 1, sessions(session(0)), window);
         let servers = view.read_with(window, |view, _| view.servers.clone());
         let asked = |window: &mut VisualTestContext| {
-            servers.read_with(window, |servers, _| {
-                let asked = |entry: &Entry| {
-                    runtime.block_on(async {
-                        tokio::select! {
-                            biased;
-                            () = entry.again.notified() => true,
-                            () = std::future::ready(()) => false,
-                        }
-                    })
-                };
-                servers.entries.iter().map(asked).collect::<Vec<_>>()
-            })
+            servers.read_with(window, |servers, _| servers.asked_at_once())
         };
         assert_eq!(asked(window), [false, false]);
         let hint: Hint = Rc::new(|_, _, _, _| unreachable!("nothing is pointed at"));
@@ -1834,6 +1842,8 @@ mod tests {
             ServersView::for_page(servers.clone(), hint.clone(), scroll, None, cx)
         };
         window.new(page);
+        assert_eq!(asked(window), [false, false], "the window made it again");
+        servers.read_with(window, |servers, _| servers.try_failed());
         assert_eq!(asked(window), [true, false]);
         // What it said last shows until it answers.
         servers.read_with(window, |servers, _| {

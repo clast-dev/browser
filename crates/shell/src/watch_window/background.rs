@@ -2,8 +2,8 @@
 //! notifications, and requests from later launches.
 //!
 //! With the item, closing the window keeps the app running. Without one, as
-//! on a Linux desktop that shows none, closing the window quits, and the start
-//! screen is where an agent's request shows.
+//! on a Linux desktop that shows none, closing the window quits, and the
+//! sidebar is where an agent's request shows.
 
 use std::time::Duration;
 
@@ -14,9 +14,9 @@ use gpui::{
 use tokio::sync::{mpsc, watch};
 use tokio::time::timeout;
 
-use super::home::HomeWindow;
-use super::home::Selected;
-use super::{Link, Target, WatchWindow, replace_view, rooted, shown, window_options};
+use super::browser_window::BrowserWindow;
+use super::leave::Target;
+use super::{Link, replace_view, rooted, shown, window_options};
 use crate::alerts::{
     self, About, Alert, Alerts, Permission, Step, open_requests, server_of, server_requests,
 };
@@ -120,10 +120,10 @@ async fn read_sessions(endpoint: Endpoint, events: mpsc::UnboundedSender<Event>)
             .await
             .ok()
             .and_then(Result::ok);
-        let sessions = sessions.map(|mut sessions| {
-            sessions.retain(|session| !super::own::is_own(session));
-            sessions
-        });
+        let sessions = match sessions {
+            Some(sessions) => Some(super::own::agents_only(sessions).await),
+            None => None,
+        };
         if events.send(Event::Sessions(sessions)).is_err() {
             return;
         }
@@ -188,7 +188,7 @@ impl Background {
                 .ok();
         });
         // The desktop needs no permission. Without a notification service
-        // the start screen and the item still show each request.
+        // the sidebar and the item still show each request.
         let mut alerts = Alerts::new(Permission::Granted);
         let (mut here, mut there) = (None, Vec::new());
         cx.spawn(async move |cx| {
@@ -237,27 +237,17 @@ impl Background {
     pub(super) fn show(&mut self, request: Option<&str>, cx: &mut App) {
         self.waiting = None;
         let mut target = request.and_then(|request| self.target(request, cx));
-        let (endpoint, tasks) = (self.endpoint.clone(), self.tasks.clone());
-        let svg = self.svg.clone();
-        let home = |chosen: Option<Chosen>, window: &mut Window, cx: &mut Context<HomeWindow>| {
-            let (endpoint, tasks) = (endpoint.clone(), tasks.clone());
-            let chosen = chosen.map(Selected::There);
-            HomeWindow::new(endpoint, tasks, svg.clone(), chosen, window, cx)
+        let build = |target, window: &mut Window, cx: &mut Context<BrowserWindow>| {
+            let (endpoint, tasks) = (self.endpoint.clone(), self.tasks.clone());
+            BrowserWindow::new(endpoint, tasks, self.svg.clone(), target, None, window, cx)
         };
         let shown = self.window.update(cx, |root, window, cx| {
-            let view = shown::<WatchWindow>(root, cx);
-            match (target.take(), view) {
-                (None, _) => {}
-                (target, Some(view)) => {
-                    view.update(cx, |view, cx| view.leave_for(target, window, cx));
-                }
-                (Some(Target::Tab(link, tab)), None) => {
-                    replace_view(window, cx, |window, cx| {
-                        WatchWindow::new(*link, tab, window, cx)
-                    });
-                }
-                (Some(Target::Server(chosen)), None) => {
-                    replace_view(window, cx, |window, cx| home(Some(chosen), window, cx));
+            let view = shown::<BrowserWindow>(root, cx);
+            if let Some(target) = target.take() {
+                match view {
+                    Some(view) => view.update(cx, |view, cx| view.go_to(target, window, cx)),
+                    // Settings, History or Usage.
+                    None => replace_view(window, cx, |window, cx| build(Some(target), window, cx)),
                 }
             }
             window.activate_window();
@@ -266,27 +256,13 @@ impl Background {
             return;
         }
         let options = window_options(cx);
-        let opened = match target {
-            Some(Target::Tab(link, tab)) => cx
-                .open_window(options, |window, cx| {
-                    rooted(window, cx, |window, cx| {
-                        WatchWindow::new(*link, tab, window, cx)
-                    })
-                })
-                .map(Into::into),
-            target => {
-                let chosen = match target {
-                    Some(Target::Server(chosen)) => Some(chosen),
-                    _ => None,
-                };
-                cx.open_window(options, |window, cx| {
-                    rooted(window, cx, |window, cx| home(chosen, window, cx))
-                })
-                .map(Into::into)
-            }
-        };
+        let opened = cx.open_window(options, |window, cx| {
+            rooted(window, cx, |window, cx| {
+                build(target, window, cx).opened(cx)
+            })
+        });
         match opened {
-            Ok(window) => self.window = window,
+            Ok(window) => self.window = window.into(),
             Err(error) => eprintln!("could not open the window: {error}"),
         }
     }
@@ -301,8 +277,8 @@ impl Background {
             Some(AskedOn::Unknown(_)) => self.waiting = Some((id, server)),
             Some(AskedOn::Tab(_)) => {
                 let rests = self.window.update(cx, |root, _, cx| {
-                    let home = shown::<HomeWindow>(root, cx);
-                    home.is_some_and(|home| home.read(cx).rests_on(&server, cx))
+                    let view = shown::<BrowserWindow>(root, cx);
+                    view.is_some_and(|view| view.read(cx).rests_on(&server, cx))
                 });
                 if rests.unwrap_or(false) {
                     self.show(Some(&id), cx);
