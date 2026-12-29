@@ -100,14 +100,18 @@ enum Waiter {
     Answered(Box<dyn FnOnce() + Send>),
 }
 
-const SIZES: &str = "Emulation.setDeviceMetricsOverride";
+/// Set the page's size, or end that.
+const SIZES: [&str; 2] = [
+    "Emulation.setDeviceMetricsOverride",
+    "Emulation.clearDeviceMetricsOverride",
+];
 
 /// A call waiting for its reply, with the session it was sent on.
 struct Entry {
     session: Option<String>,
     /// Only the page's renderer can answer it ([`needs_renderer`]).
     in_renderer: bool,
-    /// Sets the page's size. Chromium answers that at once without a renderer,
+    /// One of [`SIZES`]. Chromium answers those at once without a renderer,
     /// but not at all if the renderer dies before it has the size.
     sizes: bool,
     waiter: Waiter,
@@ -641,7 +645,7 @@ impl Cdp {
                 let entry = Entry {
                     session: session.map(str::to_owned),
                     in_renderer,
-                    sizes: method == SIZES,
+                    sizes: SIZES.contains(&method),
                     waiter: Waiter::Caller(tx),
                 };
                 calls.waiting.insert(id, entry);
@@ -780,7 +784,8 @@ impl Cdp {
         }
     }
 
-    fn ask(&self, session: &str, (method, params): (&'static str, Value)) -> Asked<'_> {
+    /// Sends a command to `session` at once, for [`answer`] to wait on.
+    pub fn ask(&self, session: &str, (method, params): (&'static str, Value)) -> Asked<'_> {
         (method, self.begin(Some(session), method, params, None))
     }
 
@@ -2127,7 +2132,7 @@ fn send_from_reader(
         let entry = Entry {
             session: Some(session.to_owned()),
             in_renderer: needs_renderer(method),
-            sizes: method == SIZES,
+            sizes: SIZES.contains(&method),
             waiter,
         };
         calls.waiting.insert(id, entry);
