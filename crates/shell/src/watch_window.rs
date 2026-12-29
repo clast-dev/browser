@@ -44,6 +44,7 @@ mod leave;
 mod notes;
 mod own;
 mod popup;
+mod screens;
 #[cfg(all(test, target_os = "linux"))]
 mod servers_tests;
 mod session_list;
@@ -175,7 +176,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 let first = Some(Target::Tab(link.into(), tab));
                 cx.open_window(options, move |window, cx| {
                     rooted(window, cx, |window, cx| {
-                        BrowserWindow::new(endpoint, tasks, svg, first, None, window, cx)
+                        BrowserWindow::new(endpoint, tasks, svg, first, window, cx)
                     })
                 })
                 .map(drop)
@@ -185,7 +186,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 cx.open_window(options, move |window, cx| {
                     let (endpoint, tasks, svg) = app;
                     rooted(window, cx, |window, cx| {
-                        BrowserWindow::new(endpoint, tasks, svg, None, None, window, cx).opened(cx)
+                        BrowserWindow::new(endpoint, tasks, svg, None, window, cx).opened(cx)
                     })
                 })
                 .map(|window| {
@@ -246,30 +247,18 @@ fn window_options(cx: &App) -> WindowOptions {
     }
 }
 
-/// A view in the root the shared components need.
-fn rooted<V: Render>(
+/// The window's one view, in the root the shared components need.
+fn rooted(
     window: &mut Window,
     cx: &mut App,
-    build: impl FnOnce(&mut Window, &mut Context<V>) -> V,
+    build: impl FnOnce(&mut Window, &mut Context<BrowserWindow>) -> BrowserWindow,
 ) -> Entity<Root> {
     let view = cx.new(|cx| build(window, cx));
     cx.new(|cx| Root::new(view, window, cx))
 }
 
-/// Shows another view in the window.
-fn replace_view<V: Render>(
-    window: &mut Window,
-    cx: &mut App,
-    build: impl FnOnce(&mut Window, &mut Context<V>) -> V,
-) {
-    window.replace_root(cx, |window, cx| {
-        let view = cx.new(|cx| build(window, cx));
-        Root::new(view, window, cx)
-    });
-}
-
-/// The view `root` shows, if it is a `V`.
-fn shown<V: Render>(root: AnyView, cx: &App) -> Option<Entity<V>> {
+/// The view in that root.
+fn shown(root: AnyView, cx: &App) -> Option<Entity<BrowserWindow>> {
     let root = root.downcast::<Root>().ok()?;
     root.read(cx).view().clone().downcast().ok()
 }
@@ -2829,8 +2818,7 @@ mod tests {
         let (endpoint, tasks, svg) = (link.home.clone(), link.tasks.clone(), link.svg.clone());
         let first = Some(Target::Tab(link.into(), Tab("t1".into())));
         let (_, window) = cx.add_window_view(|window, cx| {
-            let view =
-                cx.new(|cx| BrowserWindow::new(endpoint, tasks, svg, first, None, window, cx));
+            let view = cx.new(|cx| BrowserWindow::new(endpoint, tasks, svg, first, window, cx));
             Root::new(view, window, cx)
         });
         // Dropping it here would end tasks of the window still open.
@@ -2844,7 +2832,7 @@ mod tests {
     pub(super) fn frame(cx: &mut VisualTestContext) -> Entity<BrowserWindow> {
         cx.update(|window, cx| {
             let root = window.root::<Root>().flatten().unwrap();
-            shown(root.into(), cx).expect("another screen")
+            shown(root.into(), cx).expect("the frame")
         })
     }
 

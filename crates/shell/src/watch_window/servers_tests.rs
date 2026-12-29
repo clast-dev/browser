@@ -235,7 +235,7 @@ impl<'a> Person<'a> {
         cx.update(|cx| set_app_servers(servers.clone(), cx));
         let svg = cx.update(|cx| cx.svg_renderer());
         let (_, cx) = cx.add_window_view(|window, cx| {
-            let view = cx.new(|cx| BrowserWindow::new(here, tasks, svg, None, None, window, cx));
+            let view = cx.new(|cx| BrowserWindow::new(here, tasks, svg, None, window, cx));
             Root::new(view, window, cx)
         });
         Self {
@@ -268,7 +268,9 @@ impl<'a> Person<'a> {
     /// The frame, with no tab in it.
     fn home(&mut self) -> Entity<BrowserWindow> {
         let frame = self.frame();
-        let home = frame.read_with(self.cx, |view, _| matches!(view.showing, Showing::Home));
+        let home = frame.read_with(self.cx, |view, _| {
+            matches!(view.showing, Showing::Home) && view.screen.is_none()
+        });
         assert!(home, "no tab is on show");
         frame
     }
@@ -595,7 +597,7 @@ fn each_alert_opens_the_tab_on_its_own_server(cx: &mut TestAppContext) {
         person.cx.run_until_parked();
         let window = person.cx.windows()[0];
         let shown = window.update(person.cx, |root, _, cx| {
-            let view = shown::<BrowserWindow>(root, cx).expect("the frame");
+            let view = shown(root, cx).expect("the frame");
             let view = view.read(cx).agent().expect("a watched tab").read(cx);
             let server = view.link.server.as_ref().map(|on| on.name.clone());
             (server, view.tab.clone())
@@ -698,10 +700,10 @@ fn no_way_leads_to_a_server_that_is_off_the_list(cx: &mut TestAppContext) {
         watched.read_with(person.cx, |view, _| !view.control.driving)
     });
     let link = watched.read_with(person.cx, |view, _| view.link.clone());
-    let frame = person.frame();
     person.press("ctrl-,");
-    let gone = frame.downgrade();
-    drop((frame, watched));
+    let settings = (person.frame()).read_with(person.cx, |view, _| view.screen.is_some());
+    assert!(settings);
+    drop(watched);
     person.servers.update(person.cx, |servers, cx| {
         let id = servers.id_of(&one.name).unwrap();
         servers.take_off(id, cx);
@@ -709,8 +711,7 @@ fn no_way_leads_to_a_server_that_is_off_the_list(cx: &mut TestAppContext) {
     person.cx.run_until_parked();
     one.line.lock().unwrap().asked.clear();
     person.press("escape");
-    let home = person.home();
-    assert_ne!(gone.upgrade().as_ref(), Some(&home));
+    person.home();
     person.go_to(Target::Tab(link.into(), one.browser.tab.clone()));
     person.home();
     let until = Instant::now() + Duration::from_millis(300);

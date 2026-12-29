@@ -7,8 +7,8 @@ use std::time::Duration;
 use clast_browser_sdk::settings::{Key, Setting};
 use clast_browser_sdk::{Endpoint, Error, ErrorCode};
 use gpui::{
-    Context, Entity, FocusHandle, KeyDownEvent, Modifiers, SharedString, SvgRenderer, Task, Window,
-    div, prelude::*,
+    App, Context, Entity, EventEmitter, FocusHandle, Focusable, KeyDownEvent, SharedString, Task,
+    WeakEntity, Window, div, prelude::*,
 };
 use gpui_component::{
     Placement, Sizable as _,
@@ -18,8 +18,9 @@ use gpui_kit_assets::IconName;
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 
-use super::browser_window::Back;
+use super::browser_window::NARROW_BELOW;
 use super::content_size;
+use super::screens::Closed;
 use super::session_list::{NO_ANSWER, NOT_RUNNING, OTHER_STATE_DIR, failure};
 use crate::sessions::POLL_EVERY;
 use crate::settings::Section;
@@ -29,9 +30,6 @@ use crate::ui::theme;
 
 /// How long the service may take to say what it runs with.
 const ANSWER_WITHIN: Duration = Duration::from_secs(5);
-
-/// A narrower window lists the sections as icons.
-const NAMES_SECTIONS: f32 = 640.;
 
 /// The settings that do something without a window that hosts personal tabs.
 const OFFER: Offer = Offer {
@@ -143,18 +141,16 @@ async fn read_running(
     }
 }
 
-pub(super) struct SettingsWindow {
+pub(super) struct SettingsScreen {
     /// `None` before the first read, and while the service that answers
     /// would not use what is saved.
     view: Option<Entity<SettingsView>>,
     focus: FocusHandle,
-    endpoint: Endpoint,
     state_dir: PathBuf,
     /// Asks for a new read of what the service runs with.
     ask: mpsc::UnboundedSender<()>,
-    tasks: tokio::runtime::Handle,
-    svg: SvgRenderer,
-    back: Back,
+    /// Where closing it leads, for the person.
+    back: &'static str,
     /// The setting it opens at.
     entry: Option<&'static Entry>,
     /// Why nobody knows which saved values the service uses, or why there
@@ -163,14 +159,23 @@ pub(super) struct SettingsWindow {
     _listener: Task<()>,
 }
 
-impl SettingsWindow {
-    /// `state_dir` is the folder with the service's `settings.toml`.
+impl EventEmitter<Closed> for SettingsScreen {}
+
+impl Focusable for SettingsScreen {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl SettingsScreen {
+    /// `state_dir` is the folder with the service's `settings.toml`. It opens
+    /// at `entry`.
     pub fn new(
         endpoint: Endpoint,
         state_dir: PathBuf,
-        tasks: tokio::runtime::Handle,
-        svg: SvgRenderer,
-        back: Back,
+        tasks: &tokio::runtime::Handle,
+        back: &'static str,
+        entry: Option<&'static Entry>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -180,7 +185,7 @@ impl SettingsWindow {
         focus.focus(window, cx);
         let (ask, asks) = mpsc::unbounded_channel();
         let (reads, mut answers) = mpsc::unbounded_channel();
-        tasks.spawn(read_running(endpoint.clone(), asks, reads));
+        tasks.spawn(read_running(endpoint, asks, reads));
         let listener = cx.spawn_in(window, async move |this, cx| {
             while let Some(read) = answers.recv().await {
                 let shown = this.update_in(cx, |host, window, cx| host.take(read, window, cx));
@@ -192,22 +197,13 @@ impl SettingsWindow {
         Self {
             view: None,
             focus,
-            endpoint,
             state_dir,
             ask,
-            tasks,
-            svg,
             back,
-            entry: None,
+            entry,
             message: None,
             _listener: listener,
         }
-    }
-
-    /// Opens it at `entry`.
-    pub fn at(mut self, entry: Option<&'static Entry>) -> Self {
-        self.entry = entry;
-        self
     }
 
     fn take(&mut self, read: Read, window: &mut Window, cx: &mut Context<Self>) {
@@ -222,7 +218,7 @@ impl SettingsWindow {
             Read::Unknown(why) => (None, Some(why.into())),
             Read::Elsewhere => {
                 // What was typed goes with the view, unsaved.
-                if self.view.take().is_some() {
+                if self.view.take().is_some() && self.focus.contains_focused(window, cx) {
                     self.focus.focus(window, cx);
                 }
                 self.message = Some(OTHER_STATE_DIR.into());
@@ -257,70 +253,57 @@ impl SettingsWindow {
         view
     }
 
-    /// Closes unless what was typed is refused: the person reads why first,
-    /// and leaves with the same again.
-    fn save_and_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Saves what was typed. If that is refused, `false`: the person reads why
+    /// first, and leaves with the same again.
+    pub fn save_typed(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let view = self.view.clone();
-        if view.is_none_or(|view| view.update(cx, |view, cx| view.save_typed(window, cx))) {
-            self.close(window, cx);
-        }
+        view.is_none_or(|view| view.update(cx, |view, cx| view.save_typed(window, cx)))
     }
 
-    fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (endpoint, tasks) = (self.endpoint.clone(), self.tasks.clone());
-        (self.back).open(endpoint, tasks, self.svg.clone(), window, cx);
+    /// The view with the list of sections, for the sidebar.
+    pub fn sections(&self) -> Option<WeakEntity<SettingsView>> {
+        self.view.as_ref().map(Entity::downgrade)
+    }
+
+    pub fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let stroke = &event.keystroke;
+        if stroke.modifiers.modified() {
+            return;
+        }
+        match stroke.key.as_str() {
+            // A focused control keeps its arrows.
+            "up" | "down" if self.focus.is_focused(window) => {
+                if let Some(view) = self.view.clone() {
+                    view.update(cx, |view, cx| view.step(stroke.key == "down", window, cx));
+                }
+            }
+            // It drops what is being typed.
+            "escape" if !event.is_held => cx.emit(Closed),
+            _ => return,
+        }
+        cx.stop_propagation();
     }
 }
 
-impl Render for SettingsWindow {
+impl Render for SettingsScreen {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let collapsed = content_size(window).width < theme::ui(NAMES_SECTIONS);
         let parts = self.view.clone().map(|view| {
             view.update(cx, |view, cx| {
-                (
-                    view.nav(collapsed, cx).into_any_element(),
-                    view.search_field(),
-                    view.page(Own::default(), window.viewport_size().height, cx),
-                )
+                let height = window.viewport_size().height;
+                let page = view.page(Own::default(), height, cx);
+                ((view.section().label(), view.search_field()), page)
             })
         });
-        let (search, sections) = match parts {
-            Some((nav, search, page)) => (Some(search), Some((nav, page))),
-            None => (None, None),
-        };
+        let (header, page) = parts.unzip();
+        let (section, search) = header.unzip();
+        // With the room for one of the two, it is the section's name.
+        let narrow = content_size(window).width < theme::ui(NARROW_BELOW);
+        let title = |text: &'static str| div().flex_none().text_color(theme::FG_3).child(text);
         div()
             .size_full()
             .flex()
             .flex_col()
-            .bg(theme::BG)
-            .text_color(theme::FG)
-            .text_size(theme::ui(theme::TEXT_SM))
             .track_focus(&self.focus)
-            .on_key_down(cx.listener(|host, event: &KeyDownEvent, window, cx| {
-                let stroke = &event.keystroke;
-                let arrow = matches!(stroke.key.as_str(), "up" | "down");
-                // A focused control keeps its arrows.
-                if arrow && !stroke.modifiers.modified() && host.focus.is_focused(window) {
-                    if let Some(view) = host.view.clone() {
-                        view.update(cx, |view, cx| view.step(stroke.key == "down", window, cx));
-                    }
-                    cx.stop_propagation();
-                    return;
-                }
-                // The keys that opened the screen may still be down.
-                if event.is_held {
-                    return;
-                }
-                match stroke.key.as_str() {
-                    // Escape drops what is being typed.
-                    "escape" if !stroke.modifiers.modified() => host.close(window, cx),
-                    "," if stroke.modifiers == Modifiers::control() => {
-                        host.save_and_close(window, cx);
-                    }
-                    _ => return,
-                }
-                cx.stop_propagation();
-            }))
             .child(
                 div()
                     .flex_none()
@@ -331,18 +314,26 @@ impl Render for SettingsWindow {
                     .gap(theme::ui(8.))
                     .border_b_1()
                     .border_color(theme::LINE)
-                    .child(div().flex_1().text_color(theme::FG_3).child("Settings"))
+                    .when(!narrow || section.is_none(), |header| {
+                        header.child(title("Settings"))
+                    })
+                    .when(!narrow && section.is_some(), |header| {
+                        header.child(title("/"))
+                    })
+                    .child(div().flex_1().flex_shrink_0().children(section))
                     .children(search)
                     .child(
                         Button::new("close-settings")
                             .ghost()
                             .small()
                             .icon(IconName::Close)
-                            .tooltip(format!("{} (Ctrl+,)", self.back.label()))
+                            .tooltip(format!("{} (Ctrl+,)", self.back))
                             .tooltip_placement(Placement::Bottom)
                             .accessibility_label("Close settings")
                             .on_click(cx.listener(|host, _, window, cx| {
-                                host.save_and_close(window, cx);
+                                if host.save_typed(window, cx) {
+                                    cx.emit(Closed);
+                                }
                             })),
                     ),
             )
@@ -354,99 +345,43 @@ impl Render for SettingsWindow {
                     .text_color(theme::FG_3)
                     .child(why)
             }))
-            .children(sections.map(|(nav, page)| {
+            .children(page.map(|page| {
                 div()
                     .flex_1()
                     .min_h_0()
-                    .flex()
-                    .child(
-                        div()
-                            .flex_none()
-                            .w(theme::ui(if collapsed { 52. } else { 180. }))
-                            .flex()
-                            .flex_col()
-                            .py(theme::ui(8.))
-                            .border_r_1()
-                            .border_color(theme::LINE)
-                            .child(nav),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .p(theme::ui(8.))
-                            .child(div().relative().size_full().child(page)),
-                    )
+                    .p(theme::ui(8.))
+                    .child(div().relative().size_full().child(page))
             }))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
-
     use clast_browser_os::local;
-    use gpui::{Keystroke, TestAppContext, VisualTestContext, point, px};
-    use gpui_component::Root;
+    use gpui::{Modifiers, TestAppContext, VisualTestContext, point, px};
     use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 
-    use super::super::browser_window::BrowserWindow;
-    use super::super::shown;
+    use super::super::screens::Screen;
+    use super::super::screens::tests::{endpoint, press, start_page};
+    use super::super::tests::frame;
     use super::*;
 
-    fn endpoint(state: &Path) -> Endpoint {
-        Endpoint {
-            socket: state.join("none"),
-            state_dir: Some(state.to_owned()),
-            token: None,
-            host_token: None,
-        }
-    }
-
-    /// The start page of a window whose service never answers: nothing
-    /// drives the runtime.
-    fn home(cx: &mut TestAppContext, state: &Path) -> gpui::AnyWindowHandle {
-        cx.update(crate::ui::init);
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .build()
-            .unwrap();
-        let endpoint = endpoint(state);
-        let svg = cx.update(|cx| cx.svg_renderer());
-        let window = cx.add_window(|window, cx| {
-            let tasks = runtime.handle().clone();
-            let view =
-                cx.new(|cx| BrowserWindow::new(endpoint, tasks, svg, None, None, window, cx));
-            Root::new(view, window, cx)
-        });
-        // Its handle outlives this function.
-        std::mem::forget(runtime);
-        window.into()
-    }
-
-    fn press(cx: &mut VisualTestContext, keys: &'static str, is_held: bool) {
-        cx.simulate_event(KeyDownEvent {
-            keystroke: Keystroke::parse(keys).unwrap(),
-            is_held,
-            prefer_character_input: false,
-        });
-        cx.run_until_parked();
-    }
-
-    fn settings(cx: &mut VisualTestContext) -> Option<Entity<SettingsWindow>> {
-        cx.update(|window, cx| {
-            let root = window.root::<Root>().flatten().unwrap();
-            shown::<SettingsWindow>(root.into(), cx)
+    fn settings(cx: &mut VisualTestContext) -> Option<Entity<SettingsScreen>> {
+        let frame = frame(cx);
+        frame.read_with(cx, |frame, _| match &frame.screen.as_ref()?.screen {
+            Screen::Settings(view) => Some(view.clone()),
+            _ => None,
         })
     }
 
-    fn open_without_a_service(cx: &mut VisualTestContext) -> Entity<SettingsWindow> {
+    fn open_without_a_service(cx: &mut VisualTestContext) -> Entity<SettingsScreen> {
         press(cx, "ctrl-,", false);
         let host = settings(cx).unwrap();
         take(&host, Read::Unknown(NOT_RUNNING.into()), cx);
         host
     }
 
-    fn take(host: &Entity<SettingsWindow>, read: Read, cx: &mut VisualTestContext) {
+    fn take(host: &Entity<SettingsScreen>, read: Read, cx: &mut VisualTestContext) {
         host.update_in(cx, |host, window, cx| host.take(read, window, cx));
         cx.run_until_parked();
     }
@@ -511,7 +446,7 @@ mod tests {
     #[gpui::test]
     fn a_setting_is_saved_without_a_service_but_not_for_another_one(cx: &mut TestAppContext) {
         let state = tempfile::tempdir().unwrap();
-        let window = home(cx, state.path());
+        let window = start_page(cx, state.path());
         let cx = &mut VisualTestContext::from_window(window, cx);
         let file = state.path().join("settings.toml");
         let type_in_last_field = |cx: &mut VisualTestContext| {
@@ -519,8 +454,11 @@ mod tests {
             for _ in OFFER.sections {
                 press(cx, "down", false);
             }
-            // Back from the screen itself is its last control.
-            cx.update(|window, cx| window.focus_prev(cx));
+            // Back from the screen itself are the sidebar's four buttons, and
+            // then its last control.
+            for _ in 0..5 {
+                cx.update(|window, cx| window.focus_prev(cx));
+            }
             press(cx, "ctrl-a", false);
             cx.simulate_input("7m");
             host
@@ -548,6 +486,36 @@ mod tests {
         assert!(settings(cx).is_none());
         let saved = std::fs::read_to_string(&file).unwrap();
         assert!(saved.contains("7m"), "{saved}");
+
+        // The ways out beside the screen, and with a value nobody can save.
+        let click = |button: &'static str, cx: &mut VisualTestContext| {
+            let at = cx.debug_bounds(button).expect(button).center();
+            cx.simulate_click(at, Modifiers::none());
+            cx.run_until_parked();
+        };
+        type_in_last_field(cx);
+        press(cx, "ctrl-a", false);
+        cx.simulate_input("8m");
+        press(cx, "escape", false);
+        assert!(settings(cx).is_none());
+        let saved = std::fs::read_to_string(&file).unwrap();
+        assert!(saved.contains("7m"), "Escape drops it: {saved}");
+        type_in_last_field(cx);
+        press(cx, "ctrl-a", false);
+        cx.simulate_input("9m");
+        click("home-entry", cx);
+        assert!(settings(cx).is_none());
+        let saved = std::fs::read_to_string(&file).unwrap();
+        assert!(saved.contains("9m"), "{saved}");
+        type_in_last_field(cx);
+        press(cx, "ctrl-a", false);
+        cx.simulate_input("soon");
+        press(cx, "ctrl-t", false);
+        assert!(settings(cx).is_some(), "the person reads why first");
+        press(cx, "ctrl-t", false);
+        assert!(settings(cx).is_none());
+        let saved = std::fs::read_to_string(&file).unwrap();
+        assert!(saved.contains("9m"), "{saved}");
     }
 
     /// Connect registers the program beside the window, through the agent's
@@ -588,7 +556,7 @@ esac
         };
         let link = env.link.clone();
 
-        let window = home(cx, state.path());
+        let window = start_page(cx, state.path());
         let cx = &mut VisualTestContext::from_window(window, cx);
         let host = open_without_a_service(cx);
         let view = host.read_with(cx, |host, _| host.view.clone().unwrap());
@@ -625,7 +593,7 @@ esac
     fn no_row_shows_before_the_first_read(cx: &mut TestAppContext) {
         let state = tempfile::tempdir().unwrap();
         std::fs::write(state.path().join("owner-token"), "t").unwrap();
-        let window = home(cx, state.path());
+        let window = start_page(cx, state.path());
         let cx = &mut VisualTestContext::from_window(window, cx);
         press(cx, "ctrl-,", false);
         assert!(cx.debug_bounds("settings-Service").is_none());
@@ -637,7 +605,7 @@ esac
     #[gpui::test]
     fn the_keys_that_open_the_screen_close_it_only_when_pressed_again(cx: &mut TestAppContext) {
         let state = tempfile::tempdir().unwrap();
-        let window = home(cx, state.path());
+        let window = start_page(cx, state.path());
         let cx = &mut VisualTestContext::from_window(window, cx);
         for keys in ["ctrl-,", "escape"] {
             press(cx, "ctrl-,", false);
@@ -653,7 +621,7 @@ esac
     #[gpui::test]
     fn the_arrows_walk_the_sections_but_not_from_a_field(cx: &mut TestAppContext) {
         let state = tempfile::tempdir().unwrap();
-        let window = home(cx, state.path());
+        let window = start_page(cx, state.path());
         let cx = &mut VisualTestContext::from_window(window, cx);
         let host = open_without_a_service(cx);
         let view = host.read_with(cx, |host, _| host.view.clone().unwrap());
@@ -672,12 +640,39 @@ esac
         cx.update(|window, cx| window.focus_prev(cx));
         press(cx, "up", false);
         assert_eq!(section(cx), Section::Journal, "back from the search");
+        // The list is beside the screen.
+        cx.update(|window, _| window.activate_window());
+        let row = cx.debug_bounds("settings-Tabs").unwrap().center();
+        cx.simulate_click(row, Modifiers::none());
+        cx.run_until_parked();
+        press(cx, "down", false);
+        assert_eq!(section(cx), Section::Appearance, "after a click there");
+    }
+
+    #[gpui::test]
+    fn the_arrows_keep_the_section_in_view_in_the_smallest_window(cx: &mut TestAppContext) {
+        let state = tempfile::tempdir().unwrap();
+        let window = start_page(cx, state.path());
+        let cx = &mut VisualTestContext::from_window(window, cx);
+        cx.simulate_resize(gpui::size(px(420.), px(260.)));
+        open_without_a_service(cx);
+        let foot = cx.debug_bounds("settings").unwrap();
+        for (key, last) in [("down", "settings-Service"), ("up", "settings-Tabs")] {
+            for _ in OFFER.sections {
+                press(cx, key, false);
+            }
+            let row = cx.debug_bounds(last).unwrap();
+            assert!(
+                row.top() >= px(44.) && row.bottom() <= foot.top(),
+                "{row:?}"
+            );
+        }
     }
 
     #[gpui::test]
     fn each_section_opens_at_every_width(cx: &mut TestAppContext) {
         let state = tempfile::tempdir().unwrap();
-        let window = home(cx, state.path());
+        let window = start_page(cx, state.path());
         let cx = &mut VisualTestContext::from_window(window, cx);
         let host = open_without_a_service(cx);
         let view = host.read_with(cx, |host, _| host.view.clone().unwrap());
@@ -704,7 +699,7 @@ esac
     #[gpui::test]
     fn the_largest_interface_size_fits_the_narrowest_window(cx: &mut TestAppContext) {
         let state = tempfile::tempdir().unwrap();
-        let window = home(cx, state.path());
+        let window = start_page(cx, state.path());
         let cx = &mut VisualTestContext::from_window(window, cx);
         // A lower window scrolls to the sizes, and a click needs them in view.
         cx.simulate_resize(gpui::size(px(420.), px(650.)));
