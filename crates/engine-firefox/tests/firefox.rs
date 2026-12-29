@@ -1791,8 +1791,7 @@ async fn a_link_in_a_frame_opens_one_tab_for_a_click_with_keys() {
     }
 }
 
-/// A link's own `referrerpolicy` holds for a click with keys. A frame's link that
-/// has one sends no address.
+/// A link with a `referrerpolicy` of its own sends no address at all.
 #[tokio::test]
 async fn a_click_with_keys_tells_the_new_page_no_more_than_the_link_does() {
     let firefox = firefox().await;
@@ -1805,10 +1804,11 @@ async fn a_click_with_keys_tells_the_new_page_no_more_than_the_link_does() {
     let page = format!("{links}<iframe></iframe>");
     let page = serve_framed(&page, links).await;
     let framed = page.replace("127.0.0.1", "localhost");
+    let page = format!("{page}secret?code=1");
     let tab = context.open_tab(Some(&page)).await.unwrap();
     for (y, from) in [
         (20.0, &*page),
-        (60.0, &page),
+        (60.0, ""),
         (100.0, ""),
         (140.0, &format!("{framed}frame")),
         (180.0, ""),

@@ -262,20 +262,12 @@ pub(crate) const LINKS: &str = "(() => {
             if (!url || url.protocol === 'javascript:') return;
             // The click opened a page already.
             if (!navigator.userActivation.isActive) return void now.preventDefault();
-            const rel = link.relList?.contains('noreferrer') ? 'noreferrer' : 'noopener';
-            const policy = link.referrerPolicy;
-            if (policy && window === top && window.origin !== 'null') {
-                now.preventDefault();
-                const open = document.createElementNS('http://www.w3.org/1999/xhtml', 'a');
-                Object.assign(open, { href: url.href, target: '_blank', rel, referrerPolicy: policy });
-                open.click();
-                return;
-            }
+            // It takes no referrer policy: a link with one of its own sends none.
+            const quiet = link.referrerPolicy || link.relList?.contains('noreferrer');
             // Unlike a `_blank` link, this tells when a sandbox forbids it, and no
-            // script sees the sandbox of a frame of another site. It takes no
-            // referrer policy, so a frame's link with one of its own sends none.
+            // script sees the sandbox of a frame of another site.
             try {
-                window.open(url.href, '_blank', policy ? 'noreferrer' : rel);
+                window.open(url.href, '_blank', quiet ? 'noreferrer' : 'noopener');
                 now.preventDefault();
             } catch {
                 // Left to Firefox.

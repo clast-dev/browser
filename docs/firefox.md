@@ -140,7 +140,9 @@ finds again after a load. Every other operation answers `unsupported`.
   until the engine gave its window the size of the others and the focus back to
   the tab that had it. Firefox refuses the others without telling the
   service, so it sends no `popup_refused` event. The profile hides the bar
-  Firefox would show for a refused one, which would resize the page.
+  Firefox would show for a refused one, which would resize the page. A person's
+  click with Ctrl or Shift or the middle button opens a link the same way. A link
+  with a `referrerpolicy` of its own then sends no referrer.
 - A link to another app (`mailto:`, `tel:`, `myapp:`) opens no app, and neither
   does a redirect to one. The page stays and takes further input, and the tab's
   `console` has a warning that names the link's scheme. The warning leaves out
