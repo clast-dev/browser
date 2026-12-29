@@ -29,6 +29,7 @@
 //! clast-browser test-sign-in restore ID  # before the new workspace opens a tab
 //! clast-browser test-sign-in delete ID  # - for either ID reads it from stdin,
 //!     # out of the process list
+//! clast-browser device TAB [PRESET] [--touch on|default] [--user-agent mobile|default]  # touch input, a phone's user agent
 //! clast-browser navigate TAB URL
 //! clast-browser snapshot TAB [--ref REF | --selector CSS] [--depth N] [--interactive] [--max N]
 //!     [--since start|BASELINE]           # only what changed since an earlier one
@@ -184,10 +185,10 @@ use std::time::Duration;
 use clast_browser_sdk::describe_compared;
 use clast_browser_sdk::host::BrowserApp;
 use clast_browser_sdk::{
-    Area, BridgeOptions, Client, Endpoint, Error, Evidence, EvidenceKind, Gesture, HumanReason,
-    JoinRole, MediaFeatures, Origin, Provenance, SecretValue, SessionState, SnapshotScope, Tab,
-    Target, Unit, WorkflowReport, WorkspaceEngine, WorkspaceOptions, describe_notice,
-    describe_receipt, parse_workspace_engine, settings, workspace_engine_from_env,
+    Area, BridgeOptions, Client, DeviceEmulation, Endpoint, Error, Evidence, EvidenceKind, Gesture,
+    HumanReason, JoinRole, MediaFeatures, Origin, Provenance, SecretValue, SessionState,
+    SnapshotScope, Tab, Target, Unit, WorkflowReport, WorkspaceEngine, WorkspaceOptions,
+    describe_notice, describe_receipt, parse_workspace_engine, settings, workspace_engine_from_env,
 };
 use clast_browser_sdk::{
     Level, MISSED_EVENTS, MessageFilter, NetworkFilter, REQUEST_RULE_FORM, RequestRule,
@@ -247,6 +248,7 @@ const USAGE: &str = concat!(
     "viewport TAB PRESET|WxH[@SCALE]|reset | ",
     "viewport-presets | ",
     "media TAB [--color-scheme dark|light|default] [--reduced-motion reduce|no-preference|default] | ",
+    "device TAB [PRESET] [--touch on|default] [--user-agent mobile|default] | ",
     "request-rules TAB [add RULE|- | remove ID | clear] | ",
     "test-setup TAB [add JSON|- | remove ID | clear] | ",
     "certificate-hosts [add HOST | remove HOST | clear] | ",
@@ -561,6 +563,7 @@ fn valid(args: &[&str]) -> bool {
             | ["certificate-hosts", "clear"]
             | ["run-page-script", _, _]
             | ["run-page-script", _, _, "--timeout-ms", _]
+            | ["device", _, ..]
             | ["test-setup", _]
             | ["test-setup", _, "add" | "remove", _]
             | ["test-setup", _, "clear"]
@@ -715,6 +718,7 @@ fn takes_action(args: &[&str]) -> bool {
                     | "navigate"
                     | "viewport"
                     | "media"
+                    | "device"
                     | "click"
                     | "type"
                     | "press"
@@ -981,6 +985,38 @@ fn setup_item(json: &str) -> Result<SetupItem, Error> {
     item.and_then(SetupItem::checked).map_err(Error::Protocol)
 }
 
+/// The preset and overrides of a `device` call, checked before it connects.
+fn device_options<'a>(options: &[&'a str]) -> Result<(Option<&'a str>, DeviceEmulation), Error> {
+    let (preset, mut flags) = match options {
+        [preset, flags @ ..] if !preset.starts_with("--") => (Some(*preset), flags),
+        flags => (None, flags),
+    };
+    let mut device = DeviceEmulation::default();
+    while let [flag, rest @ ..] = flags {
+        if !matches!(*flag, "--touch" | "--user-agent") {
+            return Err(Error::Protocol(format!("unknown device option {flag}")));
+        }
+        let [value, rest @ ..] = rest else {
+            return Err(Error::Protocol(format!("{flag} needs a value")));
+        };
+        let bad = |why| Error::Protocol(format!("{flag}: {why}"));
+        match *flag {
+            "--touch" if device.touch.is_none() => {
+                device.touch = Some(serde_json::from_value((*value).into()).map_err(bad)?);
+            }
+            "--user-agent" if device.user_agent.is_none() => {
+                device.user_agent = Some(serde_json::from_value((*value).into()).map_err(bad)?);
+            }
+            _ => {
+                return Err(Error::Protocol(format!("repeated device option {flag}")));
+            }
+        }
+        flags = rest;
+    }
+    device.with_preset(preset).map_err(Error::Protocol)?;
+    Ok((preset, device))
+}
+
 async fn run(args: &[&str], action: Option<&str>, file: Option<&Path>) -> Result<(), Failure> {
     if !valid(args) || (action.is_some() && !takes_action(args)) {
         return Err(Failure::Usage);
@@ -1018,6 +1054,10 @@ async fn run(args: &[&str], action: Option<&str>, file: Option<&Path>) -> Result
     let script = match args {
         ["run-page-script", _, source, ..] => page_script(source)?,
         _ => String::new(),
+    };
+    let (preset, device) = match args {
+        ["device", _, options @ ..] => device_options(options)?,
+        _ => (None, DeviceEmulation::default()),
     };
     let item = match args {
         ["test-setup", _, "add", item] => Some(setup_item(item)?),
@@ -1442,6 +1482,7 @@ async fn run(args: &[&str], action: Option<&str>, file: Option<&Path>) -> Result
                     return Err(Failure::PageScript);
                 }
             }
+            ["device", t, ..] => c.emulate_device(&tab(t), preset, device).await?,
             ["test-setup", t, change @ ..] => {
                 let (tab, automation) = (tab(t), c.automation());
                 let cookie = matches!(item, Some(SetupItem::Cookie(_)));
@@ -2137,6 +2178,41 @@ mod tests {
         for bad in ["watch", "500x", "x400", "500x400@", "500x400@5", "0x10"] {
             assert!(clast_browser_sdk::parse_viewport(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn device_takes_a_preset_and_overrides() {
+        use clast_browser_sdk::{Touch, UserAgent};
+
+        let on = DeviceEmulation {
+            touch: Some(Touch::On),
+            user_agent: None,
+        };
+        assert_eq!(device_options(&["--touch", "on"]).unwrap(), (None, on));
+        assert_eq!(
+            device_options(&["phone", "--user-agent", "default"]).unwrap(),
+            (
+                Some("phone"),
+                DeviceEmulation {
+                    touch: None,
+                    user_agent: Some(UserAgent::Default),
+                }
+            )
+        );
+        for bad in [
+            &[][..],
+            &["watch"],
+            &["phone", "tablet"],
+            &["--touch"],
+            &["--touch", "off"],
+            &["--user-agent", "Custom/1.0"],
+            &["--touch", "on", "--touch", "default"],
+        ] {
+            assert!(device_options(bad).is_err(), "{bad:?}");
+        }
+        let args = ["device", "t1", "phone"];
+        assert!(valid(&args));
+        assert!(takes_action(&args));
     }
 
     #[test]

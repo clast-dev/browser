@@ -4,7 +4,8 @@
 use std::time::Duration;
 
 use clast_browser_engine::{
-    Context, DriveInput, Engine, HeldKey, PageScriptValue, Press, TabEvent, TabEventKind, TabId,
+    Context, DeviceEmulation, DriveInput, Engine, HeldKey, PageScriptValue, Press, TabEvent,
+    TabEventKind, TabId, Touch,
 };
 use clast_browser_engine_chromium::{
     Chromium, ChromiumContext, LaunchOptions, default_cache_dir, ensure_chrome,
@@ -377,4 +378,34 @@ async fn an_agents_key_held_with_a_click_opens_a_tab_too() {
     context.click(&opener, &link.r#ref).await.unwrap();
     context.key_up(&opener, &held).await.unwrap();
     assert_eq!(tabs(&chromium, &context, 2).await.len(), 2);
+}
+
+#[tokio::test]
+async fn an_agents_key_held_with_a_tap_opens_a_tab_too() {
+    let (chromium, context, opener) = start().await;
+    let touch = DeviceEmulation {
+        touch: Some(Touch::On),
+        user_agent: None,
+    };
+    context.emulate_device(&opener, None, touch).await.unwrap();
+    let link = context.locate(&opener, "#link").await.unwrap().unwrap();
+    let platform = if cfg!(target_os = "macos") {
+        "Meta"
+    } else {
+        "Control"
+    };
+    for (known, key) in [(2, platform), (3, "Shift")] {
+        let held = HeldKey::parse(key, 0).unwrap();
+        context.key_down(&opener, &held).await.unwrap();
+        context.click(&opener, &link.r#ref).await.unwrap();
+        context.key_up(&opener, &held).await.unwrap();
+        let tabs = tabs(&chromium, &context, known).await;
+        let made = tabs.last().unwrap();
+        let info = context.tab_info(made).await.unwrap();
+        assert_eq!(info.opener.as_ref(), Some(&opener));
+        let behind = context.opened_behind(made).await.unwrap();
+        assert_eq!(behind, key == platform, "{key}");
+        let touch = read(&context, made, "String(navigator.maxTouchPoints)").await;
+        assert_eq!(touch, "0", "a tab the page opens has no overrides");
+    }
 }

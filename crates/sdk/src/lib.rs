@@ -143,8 +143,8 @@ pub use clast_browser_protocol::{
 pub use clast_browser_protocol::{BUILD_ID, BrowserMode, CloseReason, ReplyIdentity};
 pub use clast_browser_protocol::{BrowserStats, ProcessStats, SessionStats, Stats, TabStats};
 pub use clast_browser_protocol::{
-    Capability, CertificateHosts, ColorScheme, MediaFeatures, Op, ReducedMotion, Reply, Viewport,
-    WorkspaceCapabilities,
+    Capability, CertificateHosts, ColorScheme, DeviceEmulation, MediaFeatures, Op, ReducedMotion,
+    Reply, Touch, UserAgent, Viewport, WorkspaceCapabilities,
 };
 use clast_browser_protocol::{ClientMessage, Outcome, PROTOCOL_VERSION, ServerMessage};
 pub use clast_browser_protocol::{Compared, SNAPSHOT_START, WholeReason};
@@ -1297,6 +1297,23 @@ impl Client {
         self.done(Op::EmulateMedia {
             tab: tab.0.clone(),
             features,
+        })
+        .await
+    }
+
+    /// Set or clear touch input and the user agent on one tab. A `preset`
+    /// also sets the tab's size and fills in what `device` leaves out.
+    /// Without one, `device` must name at least one field.
+    pub async fn emulate_device(
+        &mut self,
+        tab: &Tab,
+        preset: Option<&str>,
+        device: DeviceEmulation,
+    ) -> Result<()> {
+        self.done(Op::EmulateDevice {
+            tab: tab.0.clone(),
+            preset: preset.map(str::to_owned),
+            device,
         })
         .await
     }

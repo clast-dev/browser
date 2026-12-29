@@ -335,10 +335,13 @@ impl Press {
     pub fn of(method: &str, params: &Value) -> Self {
         let opens = asks_for_tab(params) || held_with(params) & SHIFT != 0;
         let (mouse, key) = ("Input.dispatchMouseEvent", "Input.dispatchKeyEvent");
+        let touch = crate::touch::METHOD;
         match params["type"].as_str() {
             Some("mouseReleased") if opens && method == mouse => Self::Opens(mouse),
             Some("keyUp") if opens && method == key && params["key"] == "Enter" => Self::Opens(key),
+            Some("touchEnd") if opens && method == touch => Self::Opens(touch),
             Some("mousePressed") if method == mouse => Self::Begins,
+            Some("touchStart") if method == touch => Self::Begins,
             Some("rawKeyDown" | "keyDown") if method == key => Self::Begins,
             _ => Self::Neither,
         }
@@ -351,6 +354,8 @@ impl Press {
 enum Gesture {
     #[default]
     None,
+    /// A finger is down and has not moved: a tap once it lifts there.
+    Touching,
     /// When it came, and whether its tab stays behind the shown one.
     Fresh(Instant, bool),
     /// When a link used it up.
@@ -376,6 +381,14 @@ impl Gesture {
             ("Input.dispatchMouseEvent", Some("mouseReleased"), Self::Fresh(..)) => {
                 Self::Fresh(Instant::now(), behind)
             }
+            // Only a tap lets a page open a tab, as in Chromium: no touch
+            // that is still down, moved or was cancelled.
+            (crate::touch::METHOD, Some("touchStart"), _) => Self::Touching,
+            // A key pressed beside the finger may have made it fresh already.
+            (crate::touch::METHOD, Some("touchEnd"), Self::Touching | Self::Fresh(..)) => {
+                Self::Fresh(Instant::now(), behind)
+            }
+            (crate::touch::METHOD, ..) => Self::None,
             ("Input.dispatchKeyEvent", Some("char" | "keyUp"), Self::Fresh(_, behind))
                 if !modifier =>
             {
@@ -2364,6 +2377,10 @@ pub(crate) mod tests {
             let params = json!({ "type": kind, "modifiers": held });
             ("Input.dispatchKeyEvent", params)
         };
+        let touch = |kind: &str, held: u8| {
+            let at = (kind != "touchEnd").then_some([1., 1.]);
+            (crate::touch::METHOD, crate::touch::event(kind, at, held))
+        };
         let platform = if cfg!(target_os = "macos") {
             META
         } else {
@@ -2406,6 +2423,29 @@ pub(crate) mod tests {
             gesture.sent(release.0, &release.1);
             assert_eq!(gesture.take(true), None, "{release:?}");
         }
+        // Of a finger's touches only a tap is one, once it is over.
+        for (kinds, opens) in [
+            (&["touchStart", "touchEnd"][..], Some(true)),
+            (&["touchStart"], None),
+            (&["touchStart", "touchCancel"], None),
+            (&["touchStart", "touchMove", "touchEnd"], None),
+        ] {
+            let mut gesture = Gesture::Fresh(Instant::now(), false);
+            for kind in kinds {
+                let (method, params) = touch(kind, platform);
+                gesture.sent(method, &params);
+            }
+            assert_eq!(gesture.take(true), opens, "{kinds:?}");
+        }
+        let mut gesture = Gesture::default();
+        for (method, params) in [
+            touch("touchStart", 0),
+            key("rawKeyDown", 0),
+            touch("touchEnd", platform),
+        ] {
+            gesture.sent(method, &params);
+        }
+        assert_eq!(gesture.take(true), Some(true), "a key beside the finger");
         let mut old = Gesture::Fresh(Instant::now() - GESTURE_LASTS, false);
         old.sent("Input.dispatchMouseEvent", &json!({ "type": "mouseMoved" }));
         assert_eq!(old.take(true), None);

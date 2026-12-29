@@ -4432,6 +4432,11 @@ impl Service {
                 None,
             );
         }
+        if let Op::EmulateDevice { preset, device, .. } = &op
+            && let Err(why) = device.with_preset(preset.as_deref())
+        {
+            return (Err(err(ErrorCode::BadRequest, &why)), None);
+        }
         if let Op::AddTestSetup { item, .. } = &mut op {
             match item.clone().checked() {
                 Ok(checked) => *item = checked,
@@ -5480,6 +5485,18 @@ impl Service {
                         text,
                     },
                 }))
+            }
+            Op::EmulateDevice {
+                tab,
+                preset,
+                device,
+            } => {
+                let tab = TabId(tab);
+                let (size, device) = device
+                    .with_preset(preset.as_deref())
+                    .map_err(|why| err(ErrorCode::BadRequest, &why))?;
+                ws.emulate_device(&tab, size, device).await.map_err(fail)?;
+                Ok(Reply::Done)
             }
             Op::AddTestSetup { tab, item } => {
                 // Before a page can show it; a refusal leaves no trace.
@@ -9857,6 +9874,7 @@ impl TabScope<'_> {
             | Op::Navigate { .. }
             | Op::SetViewport { .. }
             | Op::EmulateMedia { .. }
+            | Op::EmulateDevice { .. }
             | Op::Back { .. }
             | Op::Forward { .. }
             | Op::Reload { .. }
@@ -11207,7 +11225,9 @@ pub(crate) fn error(e: EngineError) -> ErrorBody {
         EngineError::NavigationFailed(_) => ErrorCode::NavigationFailed,
         EngineError::Timeout(_) => ErrorCode::Timeout,
         EngineError::OverBudget(_) => ErrorCode::OverBudget,
-        EngineError::Unsupported(_) | EngineError::CannotCapture(_) => ErrorCode::Unsupported,
+        EngineError::Unsupported(_)
+        | EngineError::CannotCapture(_)
+        | EngineError::NeedsMouse(_) => ErrorCode::Unsupported,
         EngineError::Busy(_) => ErrorCode::Busy,
         EngineError::Crashed(_) => ErrorCode::BrowserCrashed,
         EngineError::PageCrashed => ErrorCode::PageCrashed,
@@ -11934,6 +11954,7 @@ fn tab_of(op: &mut Op) -> Option<&mut String> {
         | Op::SetViewport { tab, .. }
         | Op::EmulateMedia { tab, .. }
         | Op::RunPageScript { tab, .. }
+        | Op::EmulateDevice { tab, .. }
         | Op::AddTestSetup { tab, .. }
         | Op::RemoveTestSetup { tab, .. }
         | Op::ListTestSetup { tab }
@@ -12085,6 +12106,7 @@ fn needs_page(op: &Op) -> Option<&str> {
         | Op::SetViewport { tab, .. }
         | Op::EmulateMedia { tab, .. }
         | Op::RunPageScript { tab, .. }
+        | Op::EmulateDevice { tab, .. }
         | Op::Reload { tab }
         | Op::PickStart { tab }
         | Op::PickedAnchor { tab, .. }
@@ -12332,6 +12354,7 @@ fn capability(op: &Op) -> Option<Capability> {
         | Op::RemoveCertificateHosts { .. }
         | Op::ListCertificateHosts => Capability::LocalCertificates,
         Op::RunPageScript { .. } => Capability::RunPageScript,
+        Op::EmulateDevice { .. } => Capability::EmulateDevice,
         Op::AddTestSetup { .. } | Op::RemoveTestSetup { .. } | Op::ListTestSetup { .. } => {
             Capability::TestSetup
         }
