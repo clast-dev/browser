@@ -2759,6 +2759,7 @@ impl Shared {
         }
         let page = json!({ "targetId": target });
         self.cdp.call(None, "Target.closeTarget", page).await?;
+        self.cdp.page_closes(target);
         follow_close(&self.cdp, target.to_owned());
         Ok(())
     }

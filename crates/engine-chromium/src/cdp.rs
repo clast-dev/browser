@@ -286,6 +286,8 @@ struct Tracked {
     replaced: request_rules::Replaced,
     /// The session ended.
     detached: bool,
+    /// The browser closes it: it no longer counts for a service worker.
+    closing: bool,
     intercept_picker: bool,
     gesture: Gesture,
     notes: Arc<note_watch::Heard>,
@@ -527,7 +529,8 @@ impl Commands {
         &self,
         tracked: &HashMap<String, Tracked>,
     ) -> Option<(&'static str, Value)> {
-        let pages = tracked.values().filter(|page| !page.detached);
+        let there = |page: &&Tracked| !(page.detached || page.closing);
+        let pages = tracked.values().filter(there);
         let pages: Vec<_> = pages
             .map(|page| service_workers::Page {
                 session: &page.session,
@@ -778,6 +781,16 @@ impl Cdp {
         self.commands.settle_service_workers(&tracked);
     }
 
+    /// The browser agreed to close the page of `target`, which takes a moment.
+    pub fn page_closes(&self, target: &str) {
+        let mut tracked = lock(&self.revisions);
+        let page = tracked.values_mut().find(|page| page.main == target);
+        if let Some(page) = page {
+            page.closing = true;
+            self.commands.settle_service_workers(&tracked);
+        }
+    }
+
     /// Tells the frames and dedicated workers of `page` what it is on.
     fn tell_parts(&self, page: &Tracked) -> Vec<(String, Asked<'_>)> {
         let conditions = page.conditions();
@@ -965,6 +978,7 @@ impl Cdp {
             first_page: false,
             replaced: HashMap::new(),
             detached: false,
+            closing: false,
             intercept_picker: false,
             gesture: Gesture::default(),
             notes: notes.clone(),
@@ -3169,11 +3183,19 @@ pub(crate) mod tests {
 
         go("http://a.test");
         look();
-        let mut tracked = lock(&cdp.revisions);
-        tracked.get_mut("S1").unwrap().detached = true;
-        cdp.commands.settle_service_workers(&tracked);
-        drop(tracked);
+        let ended = |is: bool| {
+            let mut tracked = lock(&cdp.revisions);
+            tracked.get_mut("S1").unwrap().detached = is;
+            cdp.commands.settle_service_workers(&tracked);
+        };
+        ended(true);
         assert_eq!(look(), (vec![to("W1", false)], Some(false)));
+        ended(false);
+        start("W4", "C1", "http://a.test");
+        assert_eq!(look(), (vec![to("W4", true)], Some(true)));
+        // Before the browser says that it is gone.
+        cdp.page_closes("F1");
+        assert_eq!(look(), (vec![to("W4", false)], Some(false)));
     }
 
     /// #623: a page that crashes or gets stuck right before a change, or
