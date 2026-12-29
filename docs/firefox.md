@@ -128,9 +128,11 @@ finds again after a load. Every other operation answers `unsupported`.
   and freed when closed or with the context. Through a workspace the host
   looks for new tabs when Firefox reports one, and for new and vanished tabs
   every 500 ms and after each click or key press. It announces a popup with the
-  `opened` host event (id `p<n>`) and so the service emits `tab_opened`. A
-  context counts as a popup only when Firefox reports an `originalOpener` for
-  it, which it does for `noopener` links too.
+  `opened` host event (id `p<n>`) and so the service emits `tab_opened`. Firefox
+  reports an `originalOpener` for a popup, for `noopener` links too. It reports
+  none for a Shift+click on a link that it opens itself (below): such a page is
+  listed once every open under way in its context is answered, since a tab the
+  engine opens has none either.
 - A page opens a popup only from user input, and one per input: the profile
   turns Firefox's popup blocker back on, which its remote agent turns off.
   An agent's click or key press counts, and so does a person's pointer or key
@@ -140,7 +142,11 @@ finds again after a load. Every other operation answers `unsupported`.
   until the engine gave its window the size of the others and the focus back to
   the tab that had it. Firefox refuses the others without telling the
   service, so it sends no `popup_refused` event. The profile hides the bar
-  Firefox would show for a refused one, which would resize the page.
+  Firefox would show for a refused one, which would resize the page. A person's
+  click with Ctrl or Shift or the middle button opens a link the same way, and a
+  link with a `referrerpolicy` of its own then sends no referrer. Firefox opens a
+  link itself, with its policy, in a closed shadow root or in a sandbox without
+  `allow-popups`.
 - A link to another app (`mailto:`, `tel:`, `myapp:`) opens no app, and neither
   does a redirect to one. The page stays and takes further input, and the tab's
   `console` has a warning that names the link's scheme. The warning leaves out
@@ -148,6 +154,10 @@ finds again after a load. Every other operation answers `unsupported`.
   When the `sandbox` of a frame forbids the link, Firefox logs an error of its
   own, with the address. A link that opens in a new tab leaves that tab empty,
   with the warning. A person who watches the tab gets no message.
+- Firefox does not follow a page's link to a `data:` address with HTML, SVG or
+  plain text. The page stays, and about a second later the tab takes a person's
+  input again and no longer says that it loads. The address opens when an agent
+  or a person asks for it.
 - A page whose process ends, as in a crash, leaves its tab: calls that need the
   page answer `page_crashed` and the tab says `crashed`, as for Chromium, until
   it loads a page. In the moment before Firefox reports the crash, a screenshot
