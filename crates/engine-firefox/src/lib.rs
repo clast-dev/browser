@@ -107,14 +107,25 @@ pub const CAPABILITIES: &[Capability] = &[
 /// The third lists popups a page opened that no [`FirefoxContext`] has
 /// taken yet: (user context, top-level context). The fourth lists new popups,
 /// whose windows are about to come to the front: (window, context, opener). The
-/// last counts the tabs the engine asked Firefox for and has no answer about.
+/// fifth lists the tabs the engine asked Firefox for and has no answer about, by
+/// user context. The last holds the pages without an opener that appeared there
+/// meanwhile: each is such a tab or a popup.
 struct Tabs(
     HashMap<String, Page>,
     HashMap<String, Frame>,
     Vec<(String, String)>,
     Vec<(String, String, Option<String>)>,
-    usize,
+    Vec<String>,
+    Vec<Popup>,
 );
+
+/// A top-level context that a page may have opened.
+struct Popup {
+    user_context: String,
+    context: String,
+    window: Option<String>,
+    opener: Option<String>,
+}
 
 impl Tabs {
     /// The tab a browsing context belongs to: itself, or the tab its frame
@@ -125,6 +136,42 @@ impl Tabs {
         } else {
             self.1.get(context).map(|frame| frame.top.clone())
         }
+    }
+
+    fn list(&mut self, popup: Popup) {
+        if let Some(window) = popup.window {
+            self.3.push((window, popup.context.clone(), popup.opener));
+        }
+        self.2.push((popup.user_context, popup.context));
+    }
+
+    /// Notes Firefox's answer to an open in `user_context`: the new tab's
+    /// `context`, unless it failed. Whether another page turned out to be a popup.
+    fn answered(&mut self, user_context: &str, context: Option<&str>) -> bool {
+        if let Some(open) = self.4.iter().position(|of| of == user_context) {
+            self.4.swap_remove(open);
+        }
+        if let Some(context) = context {
+            self.5.retain(|popup| popup.context != context);
+            let page = Page {
+                url: "about:blank".into(),
+                revision: 1,
+                ..Page::default()
+            };
+            self.0.insert(context.to_owned(), page);
+        }
+        if self.4.iter().any(|of| of == user_context) {
+            return false;
+        }
+        let popups = self
+            .5
+            .extract_if(.., |popup| popup.user_context == user_context);
+        let popups: Vec<Popup> = popups.collect();
+        let any = !popups.is_empty();
+        for popup in popups {
+            self.list(popup);
+        }
+        any
     }
 }
 
@@ -160,6 +207,8 @@ struct Page {
     dialog: watch::Sender<Option<Shown>>,
     /// The document that is to replace this one.
     opening: Option<Opening>,
+    /// How many loads the engine asked for and Firefox did not answer yet.
+    asked: usize,
     /// The last navigation that was a download, by its BiDi id.
     downloaded: Option<String>,
     /// What the tab's password fields held, for a context with an app to ask.
@@ -216,9 +265,13 @@ impl Page {
     /// that is the one the tab waits for.
     fn keeps(&mut self, event: &Value) -> bool {
         let ended = event["navigation"].as_str();
-        self.opening
+        let waited = self
+            .opening
             .take_if(|opening| ended == Some(&opening.navigation))
-            .is_some()
+            .is_some();
+        // Its start stopped the load of the page that stays.
+        self.unfinished &= !waited;
+        waited
     }
 
     /// Tells whoever reads the console of a link that opened nothing. Only its
@@ -416,6 +469,15 @@ impl Firefox {
                 }
                 if record(&mut tabs, method, params) {
                     changed.notify_one();
+                }
+                if let Some(ended) = data_load(method, params) {
+                    let (tabs, changed) = (events.clone(), changed.clone());
+                    tokio::spawn(async move {
+                        tokio::time::sleep(DATA_SHOWN_WITHIN).await;
+                        while !settles(&tabs, &changed, &ended) {
+                            tokio::time::sleep(DATA_SHOWN_WITHIN).await;
+                        }
+                    });
                 }
             }),
         )
@@ -714,6 +776,60 @@ fn redirect_to_other_app(response: &Value) -> Option<String> {
     other_app(value)
 }
 
+/// How long after its response a page at a `data:` address that a page asked for
+/// gets to show. It takes less than 0.1 seconds. A later one still shows, but
+/// until then the tab does not say that it loads.
+const DATA_SHOWN_WITHIN: Duration = Duration::from_secs(1);
+
+/// The context and navigation of a load of a `data:` address that has its
+/// response. When a page's link asked for it, Firefox may show nothing, and
+/// reports no end then.
+fn data_load(method: &str, p: &Value) -> Option<Value> {
+    let url = p["request"]["url"].as_str()?;
+    let loaded = method == "network.responseCompleted" && url.starts_with("data:");
+    (loaded && p["navigation"].is_string())
+        .then(|| json!({ "context": p["context"], "navigation": p["navigation"] }))
+}
+
+/// Ends the wait for the page of `loaded`, from [`data_load`], if it did not show.
+/// Not while Firefox owes the engine an answer: it shows every page the engine
+/// asks for. Whether nobody waits for the page any more.
+fn settles(tabs: &Mutex<Tabs>, changes: &Notify, loaded: &Value) -> bool {
+    let context = loaded["context"].as_str().unwrap_or_default();
+    let mut tabs = lock(tabs);
+    let Some(page) = tabs.0.get_mut(context) else {
+        return true;
+    };
+    let waits = |opening: &Opening| loaded["navigation"] == opening.navigation;
+    if page.asked > 0 && page.opening.as_ref().is_some_and(waits) {
+        return false;
+    }
+    if page.keeps(loaded) {
+        changes.notify_one();
+    }
+    true
+}
+
+/// Counts a load in [`Page::asked`] until it is dropped.
+struct Asked(Arc<Mutex<Tabs>>, String);
+
+impl Asked {
+    fn new(tabs: &Arc<Mutex<Tabs>>, context: &str) -> Self {
+        if let Some(page) = lock(tabs).0.get_mut(context) {
+            page.asked += 1;
+        }
+        Self(tabs.clone(), context.to_owned())
+    }
+}
+
+impl Drop for Asked {
+    fn drop(&mut self) {
+        if let Some(page) = lock(&self.0).0.get_mut(&self.1) {
+            page.asked -= 1;
+        }
+    }
+}
+
 /// Applies one BiDi event to the tab it names; whether that changed its
 /// document, its dialog or what it loads, ended its pick, or opened a popup.
 /// Only top-level browsing contexts are tabs; a frame's console and network
@@ -732,17 +848,20 @@ fn record(tabs: &mut Tabs, method: &str, p: &Value) -> bool {
             } else if p["parent"].is_null()
                 && let Some(user_context) = p["userContext"].as_str()
                 && !tabs.0.contains_key(context)
-                && (p["originalOpener"].is_string() || tabs.4 == 0 && user_context != "default")
+                && (p["originalOpener"].is_string() || user_context != "default")
             {
                 // A top-level context a page opened (`window.open`, a
                 // `_blank` link). One the engine opens has no opener, and
                 // neither has a link that Firefox itself opens for a click
-                // with Shift. A frame's popup is opened by the frame's tab.
+                // with Shift: the answers to the engine's opens tell them
+                // apart. A frame's popup is opened by the frame's tab.
                 let opener = p["originalOpener"].as_str().and_then(|o| tabs.top(o));
-                if let Some(window) = p["clientWindow"].as_str() {
-                    let popup = (window.to_owned(), context.to_owned(), opener.clone());
-                    tabs.3.push(popup);
-                }
+                let popup = Popup {
+                    user_context: user_context.to_owned(),
+                    context: context.to_owned(),
+                    window: p["clientWindow"].as_str().map(str::to_owned),
+                    opener: opener.clone(),
+                };
                 tabs.0.insert(
                     context.to_owned(),
                     Page {
@@ -752,7 +871,12 @@ fn record(tabs: &mut Tabs, method: &str, p: &Value) -> bool {
                         ..Page::default()
                     },
                 );
-                tabs.2.push((user_context.to_owned(), context.to_owned()));
+                let opening = tabs.4.iter().any(|of| of == user_context);
+                if opening && !p["originalOpener"].is_string() {
+                    tabs.5.push(popup);
+                    return false;
+                }
+                tabs.list(popup);
                 return true;
             }
             return false;
@@ -760,6 +884,7 @@ fn record(tabs: &mut Tabs, method: &str, p: &Value) -> bool {
         "browsingContext.contextDestroyed" => {
             tabs.0.remove(context);
             tabs.2.retain(|(_, c)| c != context);
+            tabs.5.retain(|popup| popup.context != context);
             // A dialog goes with the frame that opened it.
             if let Some(frame) = tabs.1.remove(context)
                 && let Some(page) = tabs.0.get(&frame.top)
@@ -1106,27 +1231,25 @@ impl NewTab {
         bidi: Arc<Bidi>,
         tabs: Arc<Mutex<Tabs>>,
         opened: Arc<Mutex<Opened>>,
+        changes: Arc<Notify>,
         params: Value,
     ) -> Result<Self> {
-        lock(&tabs).4 += 1;
+        let user_context = params["userContext"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        lock(&tabs).4.push(user_context.clone());
         // However late the answer comes; it fails once Firefox is gone.
         let created = bidi
             .call("browsingContext.create", params, Duration::MAX)
             .await;
-        lock(&tabs).4 -= 1;
-        let created = created?;
-        let context = created["context"]
-            .as_str()
-            .ok_or_else(|| engine("browsingContext.create gave no context"))?
-            .to_owned();
-        lock(&tabs).0.insert(
-            context.clone(),
-            Page {
-                url: "about:blank".into(),
-                revision: 1,
-                ..Page::default()
-            },
-        );
+        let context = created.as_ref().ok().and_then(|c| c["context"].as_str());
+        if lock(&tabs).answered(&user_context, context) {
+            changes.notify_one();
+        }
+        let context = context.map(str::to_owned);
+        created?;
+        let context = context.ok_or_else(|| engine("browsingContext.create gave no context"))?;
         Ok(Self {
             bidi,
             tabs,
@@ -1521,6 +1644,7 @@ impl FirefoxContext {
             };
             let revision = || page().map(|(revision, ..)| revision);
             let before = revision();
+            let _asked = Asked::new(&tabs, &context);
             let sent = bidi.call(method, params.clone(), LOAD).await;
             // Sent again, a step in the history would go one entry further.
             let again = method != "browsingContext.traverseHistory" && revision() == before;
@@ -1703,6 +1827,7 @@ impl Context for FirefoxContext {
             self.bidi.clone(),
             self.tabs.clone(),
             self.opened.clone(),
+            self.changes.clone(),
             params,
         ));
         let mut new = tokio::time::timeout(CALL, creating)
@@ -2204,6 +2329,69 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_link_opened_during_an_open_is_listed_after_it() {
+        let create = Arc::new(Notify::new());
+        let (context, mut calls) = fake_firefox(create.clone()).await;
+        let link = json!({ "context": "link", "parent": null, "originalOpener": null,
+            "userContext": "user", "url": "about:blank" });
+        let link_opens = async {
+            gets(&mut calls, "browsingContext.create").await;
+            record(
+                &mut lock(&context.tabs),
+                "browsingContext.contextCreated",
+                &link,
+            );
+            assert!(context.tab_ids().is_empty(), "either may be the engine's");
+            create.notify_one();
+        };
+        let (tab, ()) = tokio::join!(context.open_tab(None), link_opens);
+        let tab = tab.unwrap();
+        assert_eq!(context.context(&tab).unwrap(), "1");
+        let tabs = context.tab_ids();
+        assert_eq!(tabs.len(), 2, "{tabs:?}");
+        let link = tabs.iter().find(|id| **id != tab).unwrap();
+        assert_eq!(context.context(link).unwrap(), "link");
+    }
+
+    /// Firefox shows every `data:` address the engine asks for, however late.
+    #[tokio::test]
+    async fn an_asked_for_data_address_is_waited_for() {
+        let create = Arc::new(Notify::new());
+        let (context, mut calls) = fake_firefox(create.clone()).await;
+        create.notify_one();
+        let tab = context.open_tab(None).await.unwrap();
+        let load = json!({ "context": "1", "navigation": "n1", "url": "data:,x" });
+        let start = || {
+            let method = "browsingContext.navigationStarted";
+            record(&mut lock(&context.tabs), method, &load);
+        };
+        let settled = || settles(&context.tabs, &context.changes, &load);
+        tokio::select! {
+            loaded = context.navigate(&tab, "http://hangs") => panic!("answered: {loaded:?}"),
+            () = async {
+                gets(&mut calls, "browsingContext.navigate").await;
+                start();
+                assert!(!settled());
+                assert!(context.opening(&tab).await.unwrap());
+            } => {}
+        }
+        // The call is gone, and so is the reason to wait.
+        assert!(settled());
+        assert!(!context.opening(&tab).await.unwrap());
+        // An answered one is no reason either.
+        context.navigate(&tab, "http://loads").await.unwrap();
+        start();
+        assert!(settled());
+        assert!(!context.opening(&tab).await.unwrap());
+        // A newer load is another one's to end.
+        let newer = json!({ "context": "1", "navigation": "n2", "url": "http://a.test/" });
+        let method = "browsingContext.navigationStarted";
+        record(&mut lock(&context.tabs), method, &newer);
+        assert!(settled());
+        assert!(context.opening(&tab).await.unwrap());
+    }
+
+    #[tokio::test]
     async fn an_open_whose_load_is_cut_off_or_fails_leaves_no_tab() {
         let create = Arc::new(Notify::new());
         let (context, mut calls) = fake_firefox(create.clone()).await;
@@ -2382,18 +2570,41 @@ mod tests {
         }
         let engine =
             json!({ "context": "c", "parent": null, "originalOpener": null, "userContext": "u" });
-        tabs.4 = 1;
+        tabs.4 = vec!["u".into()];
         record(&mut tabs, "browsingContext.contextCreated", &engine);
-        assert!(
-            !tabs.0.contains_key("c"),
+        let listed = |tabs: &Tabs| tabs.2.iter().map(|(_, c)| c.as_str()).collect::<String>();
+        assert!(!tabs.answered("u", Some("c")));
+        assert_eq!(
+            listed(&tabs),
+            "ab",
             "a tab the engine opened is not a popup"
         );
-        tabs.4 = 0;
         let preloaded = json!({ "context": "d", "parent": null, "userContext": "default" });
         record(&mut tabs, "browsingContext.contextCreated", &preloaded);
         assert!(!tabs.0.contains_key("d"), "a page of no session");
-        record(&mut tabs, "browsingContext.contextCreated", &engine);
-        assert!(tabs.0["c"].opener.is_none(), "Firefox opened it for a link");
+
+        // Firefox opens "f" and "h" for links, "e" and "g" for the engine.
+        let opens = |tabs: &mut Tabs, context: &str| {
+            let mut created = engine.clone();
+            created["context"] = context.into();
+            record(tabs, "browsingContext.contextCreated", &created)
+        };
+        tabs.4 = vec!["u".into(), "other".into(), "u".into()];
+        for context in ["e", "f", "g", "h"] {
+            assert!(!opens(&mut tabs, context), "{context}: nobody knows yet");
+        }
+        let gone = json!({ "context": "h" });
+        record(&mut tabs, "browsingContext.contextDestroyed", &gone);
+        let commit = json!({ "context": "f", "url": "https://a.test/" });
+        record(&mut tabs, "browsingContext.navigationCommitted", &commit);
+        assert!(!tabs.answered("u", Some("e")));
+        assert_eq!(listed(&tabs), "ab");
+        assert!(tabs.answered("u", Some("g")));
+        assert_eq!(listed(&tabs), "abf");
+        assert_eq!(tabs.0["f"].url, "https://a.test/");
+        assert!(tabs.0["f"].opener.is_none());
+        assert!(opens(&mut tabs, "i"), "no open is under way");
+        assert_eq!(listed(&tabs), "abfi");
     }
 
     #[test]
