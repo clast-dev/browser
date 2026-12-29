@@ -12606,8 +12606,12 @@ mod tests {
         let (service, _) = Service::new(FakeEngine, files.path().to_path_buf());
         let idle = Duration::from_millis(40);
         let grants = service.grants.write().await;
-        let mut unused = tokio::spawn(service.clone().exit_when_unused(idle));
-        tokio::time::sleep(idle * 2).await;
+        let mut unused = std::pin::pin!(service.clone().exit_when_unused(idle));
+        // Its first poll waits for the grants, and `idle` passes meanwhile.
+        assert!(
+            tokio::time::timeout(idle * 2, &mut unused).await.is_err(),
+            "the check waits for the grants"
+        );
         let client = Connected::count(&service.clients);
         drop(grants);
         assert!(
@@ -12617,8 +12621,7 @@ mod tests {
         drop(client);
         tokio::time::timeout(Duration::from_secs(10), unused)
             .await
-            .expect("the service exits once the client is gone")
-            .unwrap();
+            .expect("the service exits once the client is gone");
     }
 
     #[tokio::test]

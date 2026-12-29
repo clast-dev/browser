@@ -59,7 +59,8 @@ fn connect(socket: &Path) -> std::os::unix::net::UnixStream {
 ///
 /// The shell moves the socket there, not a `pre_exec`: with one, `spawn` on
 /// macOS can wait until a process that another test started at the same moment
-/// ends. The service then closed the connection that had sent nothing (#669).
+/// ends. Meanwhile the service closes a connection that has sent nothing, which
+/// is the likely cause of #669.
 fn activate(listener: &UnixListener, socket: &Path, state: &Path) -> tokio::process::Child {
     tokio::process::Command::new("/bin/sh")
         .arg("-c")
