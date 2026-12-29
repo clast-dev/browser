@@ -1406,6 +1406,12 @@ impl Tab {
         (sizing.explicit, sizing.unsure)
     }
 
+    /// Has the frame stream take a picture at `size`, the tab's own again.
+    fn owe_picture(&self, size: Scaled) {
+        *self.resized.lock().unwrap_or_else(|e| e.into_inner()) = Some(size);
+        self.restyled.notify_one();
+    }
+
     /// Waits until the view shows the page as it was before its [`Clips`]. The
     /// caller holds the capture lock, so that no other opens.
     async fn leave_clips(&self, cdp: &Cdp) {
@@ -1494,6 +1500,8 @@ struct ViewportSizing {
     automatic: Option<Scaled>,
     /// Window size before the override, unless a view supplies a newer one.
     initial_css: [f64; 2],
+    /// The density before the override, if it was the tab's own.
+    initial_scale: Option<f64>,
 }
 
 /// `device` after `update`: an omitted field stays, `default` clears it.
@@ -4257,10 +4265,13 @@ impl Shared {
                 return Ok(None);
             }
             if sizing.explicit.is_none() && !sizing.unsure {
-                let [width, height, ..] = self.viewport_sample(tab).await?;
+                let [width, height, _, _, scale, _] = self.viewport_sample(tab).await?;
                 sizing.initial_css = [width, height];
+                sizing.initial_scale = (!tab.is_scaled()).then_some(scale);
             }
-            Ok(Some((sizing, tab.capture.lock().await)))
+            // A screenshot waits for the answer to a dialog.
+            let free = self.unless_dialog(tab, async { Ok(tab.capture.lock().await) });
+            Ok(Some((sizing, free.await?)))
         };
         let ready = tokio::select! {
             biased;
@@ -4286,18 +4297,27 @@ impl Shared {
         sizing.unsure = true;
         let set = self.set_density_in(&capture, tab, scaled, false).await;
         drop(capture);
-        if density_taken(&set) {
-            sizing.explicit = explicit;
-            sizing.unsure = false;
+        if !density_taken(&set) {
+            return set;
         }
-        set?;
-        self.viewport_becomes(tab, css).await?;
+        sizing.explicit = explicit;
+        sizing.unsure = false;
+        let shown = async {
+            set?;
+            self.viewport_becomes(tab, css).await?;
+            match scaled {
+                Some(scaled) => Ok(scaled.scale),
+                None => self.viewport_sample(tab).await.map(|sample| sample[4]),
+            }
+        }
+        .await;
         if scaled.is_none() {
-            let [_, _, _, _, scale, _] = self.viewport_sample(tab).await?;
-            *tab.resized.lock().unwrap_or_else(|e| e.into_inner()) = Some(Scaled { scale, css });
-            tab.restyled.notify_one();
+            // Under a dialog the page cannot say.
+            let own = sizing.initial_scale.unwrap_or(1.0);
+            let scale = *shown.as_ref().unwrap_or(&own);
+            tab.owe_picture(Scaled { scale, css });
         }
-        Ok(())
+        shown.map(drop)
     }
 
     /// Sends both overrides once it may start: neither waits for anything but
@@ -4406,7 +4426,9 @@ impl Shared {
     }
 
     /// [`Context::set_viewport`] on a loaded tab whose `busy` lock the caller
-    /// holds. A page that crashes leaves the tab at the size it had.
+    /// holds. A page that crashes leaves the tab at the size it had, and so does
+    /// [`EngineError::DialogOpen`]. After [`EngineError::DialogOpened`] it has
+    /// the new one.
     async fn change_viewport(
         &self,
         tab: &Tab,
@@ -4428,15 +4450,20 @@ impl Shared {
         // Chromium would take the size for the page that comes back.
         self.cdp.page_gone(&tab.session).map_err(engine)?;
         let changed = self.override_viewport(tab, size, gone).await;
-        if let Err(e) = &changed
-            && !matches!(e, EngineError::DialogOpen(_) | EngineError::DialogOpened(_))
-        {
-            let (explicit, unsure) = tab.recorded_size().await;
-            if explicit == size || unsure {
-                self.undo_size_of_crashed(tab, was.0).await;
+        let (explicit, unsure) = tab.recorded_size().await;
+        match changed {
+            Err(EngineError::DialogOpen(dialog) | EngineError::DialogOpened(dialog)) => {
+                Err(match explicit == size {
+                    true => EngineError::DialogOpened(dialog),
+                    false => EngineError::DialogOpen(dialog),
+                })
             }
+            Err(e) if explicit == size || unsure => {
+                self.undo_size_of_crashed(tab, was.0).await;
+                Err(e)
+            }
+            changed => changed,
         }
-        changed
     }
 
     /// [`Context::emulate_device`] on a loaded tab whose `busy` lock the
@@ -4471,12 +4498,7 @@ impl Shared {
                 let rest = self.override_device(tab, device);
                 clast_browser_engine::checking_start(|| Ok(()), rest).await
             }
-            // Only the wait for the page was cut short.
-            Err(e @ (EngineError::DialogOpen(_) | EngineError::DialogOpened(_)))
-                if tab.recorded_size().await.0 == size =>
-            {
-                Err(e)
-            }
+            Err(e @ EngineError::DialogOpened(_)) => Err(e),
             Err(e) => return Err(e),
         };
         let Err(e) = rest else {
@@ -6055,29 +6077,29 @@ impl ChromiumContext {
             return Ok(());
         }
         let was = *tab.scaled.lock().unwrap_or_else(|e| e.into_inner());
-        match (was, scaled) {
+        let set = match (was, scaled) {
             // As in `set_density`: Chromium puts back the size it had when a
             // screenshot started.
             (None, None) => {
                 let _capture = tab.capture.lock().await;
-                self.size_window(&tab, css).await?;
+                self.size_window(&tab, css).await
             }
             _ if was == scaled => return Ok(()),
-            _ => {
-                let set = self.set_density(&tab, scaled, true).await;
-                if density_taken(&set) {
-                    sizing.automatic = scaled;
-                }
-                set?;
-            }
+            _ => self.set_density(&tab, scaled, true).await,
+        };
+        if !density_taken(&set) {
+            return set;
         }
         sizing.automatic = scaled;
-        self.viewport_becomes(&tab, css).await?;
-        if scaled.is_none() {
-            *tab.resized.lock().unwrap_or_else(|e| e.into_inner()) = Some(Scaled { scale, css });
-            tab.restyled.notify_one();
+        let shown = async {
+            set?;
+            self.viewport_becomes(&tab, css).await
         }
-        Ok(())
+        .await;
+        if scaled.is_none() {
+            tab.owe_picture(Scaled { scale, css });
+        }
+        shown
     }
 
     /// [`Context::screenshot`] with the frame of the element it maps onto,
@@ -11691,7 +11713,13 @@ mod tests {
                     drop(capture);
                 };
                 let (refused, ()) = tokio::join!(context.emulate_device(&tab, size, phone), crash);
-                assert!(refused.is_err(), "{step}");
+                // Chromium can be done with all of it before it crashes the
+                // page, which then has the preset.
+                let (was, width) = match refused {
+                    Ok(()) if !waits => (size, 400.0),
+                    _ => (was, width),
+                };
+                assert_eq!(refused.is_err(), was != size, "{step}");
                 assert_eq!(live.sizing.lock().await.explicit, was, "{step}");
                 context.navigate(&tab, PAGE).await.unwrap();
                 let now = context.viewport_sample(&live).await.unwrap()[0];
@@ -11700,15 +11728,20 @@ mod tests {
         }
     }
 
+    /// Keeps the page of `tab` busy for a second and then has it open a dialog.
+    /// Chromium answers a new size once the page has it: the dialog is first.
+    async fn asks_when_free(context: &ChromiumContext, tab: &Tab) {
+        let busy = json!({ "expression": "setTimeout(() => { const end = Date.now() + 1000;\
+            while (Date.now() < end); alert('now') })" });
+        let busy = context.call(tab, "Runtime.evaluate", busy);
+        busy.await.unwrap();
+    }
+
     /// #1160: a dialog that opens before Chromium answers a new size leaves
     /// that size on record. The page has it once the dialog is gone, and also
     /// after the tab was unloaded.
     #[tokio::test]
     async fn a_size_cut_short_by_a_dialog_is_on_record() {
-        // Chromium answers once the page has the size, which a busy one has
-        // not before its dialog opens.
-        const BUSY: &str = "setTimeout(() => { const end = Date.now() + 1000;\
-            while (Date.now() < end); alert('now') })";
         let (_chromium, context) = launched().await;
         context.set_max_loaded_tabs(Some(1)).unwrap();
         let tab = context
@@ -11732,9 +11765,7 @@ mod tests {
             (false, None, own),
         ] {
             let live = context.tab(&tab).await.unwrap();
-            let busy = json!({ "expression": BUSY });
-            let busy = context.call(&live, "Runtime.evaluate", busy);
-            busy.await.unwrap();
+            asks_when_free(&context, &live).await;
             let cut = match preset {
                 true => context.emulate_device(&tab, size, touch).await,
                 false => context.set_viewport(&tab, size).await,
@@ -11765,6 +11796,55 @@ mod tests {
         }
     }
 
+    /// Whoever watches the tab sees a page at its own size again, also when a
+    /// dialog cut the reset short and the page paints only once after it. A
+    /// screenshot that waits for a dialog does not hold a new size up.
+    #[tokio::test]
+    async fn a_dialog_over_a_watched_tab_leaves_its_size_and_picture_right() {
+        const PAGE: &str = "data:text/html,<title>-</title><p>still</p>";
+        let (_chromium, context) = launched().await;
+        let tab = context.open_tab(Some(PAGE)).await.unwrap();
+        let live = context.tab(&tab).await.unwrap();
+        let own = context.viewport_sample(&live).await.unwrap()[0];
+        let mut frames = context.frames(&tab).await.unwrap();
+        let mut shows = async |wide: f64| {
+            let shown = frames.wait_for(|f| f.as_ref().is_some_and(|f| f.css_size[0] == wide));
+            let shown = tokio::time::timeout(Duration::from_secs(5), shown).await;
+            drop(shown.unwrap_or_else(|_| panic!("no picture {wide} wide")));
+        };
+        let size = |width| Some(Viewport::new(width, 800, 1.0));
+        context.set_viewport(&tab, size(600)).await.unwrap();
+        shows(600.0).await;
+
+        let shot = live.capture.lock().await;
+        asks_when_free(&context, &live).await;
+        let refused = context.set_viewport(&tab, size(500));
+        let refused = tokio::time::timeout(Duration::from_secs(10), refused).await;
+        let refused = refused.expect("it waits for the screenshot");
+        assert!(
+            matches!(refused, Err(EngineError::DialogOpen(_))),
+            "{refused:?}"
+        );
+        assert_eq!(live.sizing.lock().await.explicit, size(600));
+        drop(shot);
+        context.answer_dialog(&tab, true, None).await.unwrap();
+
+        // Refused again if the stream takes a screenshot, as it does for a
+        // moment after a change.
+        for tries in 1.. {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            asks_when_free(&context, &live).await;
+            let cut = context.set_viewport(&tab, None).await;
+            context.answer_dialog(&tab, true, None).await.unwrap();
+            match cut {
+                Err(EngineError::DialogOpened(_)) => break,
+                Err(EngineError::DialogOpen(_)) if tries < 10 => {}
+                _ => panic!("{cut:?}"),
+            }
+        }
+        shows(own).await;
+    }
+
     /// #1153: like a preset, on a page that crashed before the call, too.
     #[tokio::test]
     async fn a_viewport_refused_by_a_crash_leaves_the_size() {
@@ -11784,9 +11864,9 @@ mod tests {
         let own = Some(Viewport::new(1000, 700, 1.0));
         let new = Some(Viewport::new(400, 800, 1.0));
         for (was, size) in [(None, new), (own, new), (own, None)] {
-            // Before the call, while it waits for a screenshot, or as Chromium
-            // gets the size, which it then never answers.
-            for moment in ["before", "waits", "sent"] {
+            // Before the call, while it waits for a screenshot, or just before
+            // Chromium gets the size, which it then never answers.
+            for moment in ["before", "waits", "dying"] {
                 let step = format!("{was:?} to {size:?}, {moment}");
                 context.set_viewport(&tab, was).await.unwrap();
                 let width = context.viewport_sample(&live).await.unwrap()[0];
