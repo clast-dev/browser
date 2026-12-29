@@ -6,15 +6,12 @@
 use std::collections::HashSet;
 
 use clast_browser_sdk::{AppHost, Endpoint, Error, Tab};
-use gpui::{App, Context, Entity, Global, Role, Window, div, prelude::*};
-use gpui_component::Icon;
-use gpui_kit_assets::IconName;
+use gpui::{App, Context, Entity, Global, Window, div, prelude::*};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 
+use super::WatchWindow;
 use super::files::{ATTACH_AGAIN, ATTACHED_WITHIN, Answer, Answered, Files, News, follow};
-use super::{BAR, WatchWindow};
-use crate::ui::theme;
 
 /// Answers for the pages of `session` for as long as `answers` is open. Then
 /// it follows the downloads that still run to their end. `made` is when the
@@ -82,17 +79,6 @@ fn left(cx: &mut App) -> Vec<Entity<Files>> {
     left.retain(|files| !files.read(cx).is_empty());
     cx.set_global(Left(left.clone()));
     left
-}
-
-/// Marks a tab whose question waits for the person.
-pub(super) fn asks_mark() -> impl IntoElement {
-    div()
-        .id("asks")
-        .debug_selector(|| "asks-mark".into())
-        .flex_none()
-        .role(Role::Image)
-        .aria_label("Waiting for your answer")
-        .child(Icon::new(IconName::Download).size(theme::ui(12.)))
 }
 
 impl WatchWindow {
@@ -181,12 +167,11 @@ impl WatchWindow {
         self.front_files(cx).cloned()
     }
 
-    /// The card where the page is too low for its buttons: over the rows
-    /// between the toolbar and the page, which stays where it is.
+    /// The card where the page is too low for its buttons: over the notices
+    /// and the page, which stays where it is.
     pub(super) fn low_files_card(&self, window: &Window, cx: &App) -> Option<impl IntoElement> {
         let card = self.files_card(cx).filter(|_| self.is_low(window))?;
-        let place = div().absolute().top(theme::ui(BAR)).left_0().right_0();
-        Some(place.bottom_0().child(card))
+        Some(div().absolute().inset_0().child(card))
     }
 
     /// The person does not watch the session any more.
@@ -500,11 +485,13 @@ mod window_tests {
 
     use clast_browser_sdk::{AppAnswer, AppWant, Tab};
     use gpui::{Modifiers, TestAppContext, VisualTestContext, px, size};
-    use gpui_component::Root;
 
-    use super::super::tests::{empty_page, watching};
-    use super::super::{Control, Frame, Link, StripTab, Target, shown};
+    use super::super::leave::Target;
+    use super::super::session_tabs::SessionTab;
+    use super::super::tests::{beside, empty_page, frame, watching};
+    use super::super::{Control, Frame, Link};
     use super::*;
+    use crate::ui::theme;
 
     fn asks(request: u64, tab: &str, want: AppWant, by_person: bool) -> News {
         News::Asked {
@@ -589,15 +576,23 @@ mod window_tests {
     fn no_dialog_opens_for_an_agents_click_or_another_tab(cx: &mut TestAppContext) {
         let (view, cx) = watching(cx);
         let (files, _answered) = session(&view, cx);
-        let tab = |id: &str| StripTab {
+        let sessions = serde_json::from_value(serde_json::json!([{
+            "id": "w1", "created_ms": 0, "agents": 1, "tabs": 2, "provenance": "explicit",
+            "state": "active", "engine": "chromium", "mode": "headless", "open_tabs": ["t1", "t2"],
+        }]))
+        .unwrap();
+        frame(cx).update(cx, |browser, cx| browser.list(sessions, cx));
+        let tab = |id: &str| SessionTab {
             id: id.into(),
             label: id.into(),
         };
         view.update(cx, |view, cx| {
-            view.show_tabs(Some(vec![tab("t1"), tab("t2")]));
+            view.tabs = Some(vec![tab("t1"), tab("t2")]);
             cx.notify();
         });
+        cx.update(|_, cx| theme::set_interface_size(100, cx));
         cx.simulate_resize(size(px(960.), px(650.)));
+        assert!(cx.debug_bounds("watched-tab").is_some());
         assert!(cx.debug_bounds("asks-mark").is_none());
         let field = AppWant::Files { multiple: false };
         hear(&files, asks(1, "t1", field.clone(), false), cx);
@@ -637,11 +632,8 @@ mod window_tests {
             files.read_with(cx, |files, _| files.line()),
             "Downloading “a.pdf”…"
         );
-        let next = StripTab {
-            id: "t2".into(),
-            label: "Next".into(),
-        };
-        view.update_in(cx, |view, window, cx| view.switch_to(&next, window, cx));
+        let next = view.read_with(cx, |view, _| beside(view, "t2"));
+        frame(cx).update_in(cx, |browser, window, cx| browser.go_to(next, window, cx));
         let (again, _answered) = session(&view, cx);
         assert_ne!(again, files);
         hear(&again, download(3), cx);
@@ -663,25 +655,17 @@ mod window_tests {
             Ok((1, AppAnswer::Save { .. }))
         ));
         hear(&files, download(2), cx);
-        view.update_in(cx, |view, window, cx| {
-            let link = Link {
-                home: view.link.home.clone(),
-                server: None,
-                session: "w2".into(),
-                created_ms: None,
-                own: None,
-                tasks: view.link.tasks.clone(),
-                svg: view.link.svg.clone(),
-            };
-            view.leave_for(Some(Target::Tab(link.into(), Tab("t1".into()))), window, cx);
+        let link = view.read_with(cx, |view, _| Link {
+            session: "w2".into(),
+            ..view.link.clone()
         });
+        let next = Target::Tab(link.into(), Tab("t1".into()));
+        frame(cx).update_in(cx, |browser, window, cx| browser.go_to(next, window, cx));
         cx.run_until_parked();
         assert!(answered.try_recv().is_err(), "the question is for others");
         assert!(answered.is_closed(), "it asks nothing more");
-        let next = cx.update(|window, cx| {
-            let root = window.root::<Root>().flatten().unwrap();
-            shown::<WatchWindow>(root.into(), cx).unwrap()
-        });
+        let next = frame(cx).read_with(cx, |browser, _| browser.agent().cloned());
+        let next = next.unwrap();
         assert_ne!(next, view);
         let line = |cx: &mut VisualTestContext| {
             next.read_with(cx, |next, cx| {

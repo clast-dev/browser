@@ -154,6 +154,22 @@ function FindPage {
   @{ Scale = $scale; Right = $at.X + $x.Maximum + 1 + 24 * $scale; Top = $at.Y + $y.Minimum - 20 * $scale }
 }
 
+# The size of the window's own area.
+function ClientSize { $size = [Box]::new(); [void][Desk]::GetClientRect($script:window, [ref]$size); $size }
+
+# Gives the list of sessions the keys. On the start page the address has them,
+# and Tab goes on to Home, "New tab" and the list while the person has no tab.
+function GoToList { foreach ($step in 1..3) { [Desk]::Press(0x09) } }
+
+# What `sessions list` says of this very session: its row starts with the id and
+# the state.
+function StateOf($session) {
+  foreach ($row in (Browser sessions list) -split '\r?\n') {
+    $cells = $row -split '\t'
+    if ($cells[0] -ceq $session) { return $cells[1] }
+  }
+}
+
 # Clicks the page's point: `$x` CSS pixels from its left, `$y` from its top.
 function ClickPage($x, $y) {
   $page = FindPage
@@ -257,17 +273,20 @@ try {
   $script:width = [int][regex]::Match($page, 'Viewport (\d+)').Groups[1].Value
   Check 'an agent opened the page' ($field -and $script:width) $page
   Browser type $tab $field 'agent' | Out-Null
+  $session = ((Browser sessions list) -split '\t')[0]
+  Check 'the session has that tab' ((Browser sessions tabs $session) -cmatch "^$tab\t") $session
 
   $app = Start-Process $shell -PassThru -RedirectStandardError "$out/shell.log"
   $script:window = Await 'the window opens' { $app.Refresh(); if ($app.HasExited) { throw "it exited $($app.ExitCode): $(Get-Content "$out/shell.log" -Raw)" }; $h = $app.MainWindowHandle; if ($h -ne 0) { $h } }
   [void][Desk]::SetForegroundWindow($script:window)
   Start-Sleep 2
   Capture '1-sessions'
+  GoToList
   [Desk]::Press(0x28); [Desk]::Press(0x0D)
   Await 'the chosen session shows its tab' { FindPage } | Out-Null
   Capture '2-agent-control'
 
-  ClickAt 160 21
+  ClickAt ((ClientSize).R - 116) 21
   Start-Sleep 1
   $refused = & $exe type $tab $field 'x' 2>&1 | Out-String
   Check 'the agent is refused while the person drives' ($refused -match 'UnderHumanControl') $refused
@@ -319,7 +338,8 @@ try {
   Start-Sleep 1
   Capture '5-resized-and-scrolled'
 
-  ClickAt 150 21
+  # A narrow window has the button in a row under the address.
+  ClickAt ((ClientSize).R - 116) 60
   Start-Sleep 1
   $page = Browser snapshot $tab
   Set-Content "$out/page.txt" $page
@@ -328,9 +348,11 @@ try {
   Browser type $tab (Field $page) 'agent again' | Out-Null
   Check 'the agent edits the same tab after the hand back' ((Browser snapshot $tab) -match 'agent again') ''
 
-  # Sessions, then Ctrl+H. Tab goes from the search field to "Last hour".
+  # Home, then Ctrl+H in the list, where the session stays chosen. Tab goes from
+  # the search field to "Last hour".
   ClickAt 50 21
   Start-Sleep 1
+  GoToList
   [Desk]::Press(0x11, 0x48)
   Await 'Ctrl+H opens the history' { $app.Refresh(); $app.MainWindowTitle -match 'History$' } | Out-Null
   Start-Sleep 1
@@ -340,10 +362,11 @@ try {
   Start-Sleep 1
   Capture 'history-cleared'
   [Desk]::Press(0x11, 0x48)
-  Await 'Ctrl+H goes back to the sessions' { $app.Refresh(); $app.MainWindowTitle -eq 'Clast Browser' } | Out-Null
+  Await 'Ctrl+H goes back to the start page' { $app.Refresh(); $app.MainWindowTitle -eq 'Clast Browser' } | Out-Null
   Capture 'history-closed'
 
   # The second reading, after 5 seconds, is the first with a CPU share.
+  GoToList
   [Desk]::Press(0x11, 0x55)
   Await 'Ctrl+U opens the usage' { $app.Refresh(); $app.MainWindowTitle -match 'Usage$' } | Out-Null
   Start-Sleep 8
@@ -352,7 +375,7 @@ try {
   Await 'the gauge shows CPU and RAM from now on' { (Get-Content "$state/usage-indicator" -ErrorAction SilentlyContinue) -eq 'Both false' } | Out-Null
   Capture 'usage-both'
   [Desk]::Press(0x1B)
-  Await 'Escape goes back to the sessions' { $app.Refresh(); $app.MainWindowTitle -eq 'Clast Browser' } | Out-Null
+  Await 'Escape goes back to the start page' { $app.Refresh(); $app.MainWindowTitle -eq 'Clast Browser' } | Out-Null
 
   # Tab reaches the search, and "most" with Enter the loaded-tab limit.
   [Desk]::Press(0x11, 0xBC)
@@ -375,11 +398,13 @@ try {
 
   # The session the person came from is still the chosen one.
   Start-Sleep 2
+  GoToList
   [Desk]::Press(0x2E)
-  Await 'Delete ends the chosen session' { (Browser sessions list) -match '\bending\b' } | Out-Null
+  Await 'Delete ends the chosen session' { (StateOf $session) -eq 'ending' } | Out-Null
   Capture 'session-ended'
   [Desk]::Press(0x11, 0x5A)
-  Await 'Ctrl+Z takes the end back' { -not ((Browser sessions list) -match '\bending\b') } | Out-Null
+  Await 'Ctrl+Z takes the end back' { (StateOf $session) -eq 'active' } | Out-Null
+  Check 'the session still has its tab' ((Browser sessions tabs $session) -cmatch "^$tab\t") $session
 
   # A tab of the person's own. The keys after Ctrl+T are for it, however long
   # its session takes to start.

@@ -1,5 +1,5 @@
-//! The window on Linux and Windows: the agents' sessions, and one watched
-//! Chromium or Firefox tab. Only its start and the item in the desktop's
+//! The window on Linux and Windows, and in it the page of one tab: of the
+//! person's own or an agent's. Only its start and the item in the desktop's
 //! status area differ between the two.
 
 use std::{
@@ -13,52 +13,53 @@ use std::{
 };
 
 use clast_browser_sdk::{
-    AnyEndpoint, Client, DRIVE_KEYS, DialogKind, DriveInput, Endpoint, Error, ErrorCode,
-    FrameFormat, Press, RemoteEndpoint, RemoteFailure, Tab,
+    AnyEndpoint, Client, DRIVE_KEYS, DialogKind, DriveInput, Endpoint, Error, FrameFormat, Press,
+    RemoteEndpoint, SessionInfo, Tab,
 };
 use gpui::{
-    AnyView, App, Bounds, BoxShadow, ClipboardItem, Context, CursorStyle, DispatchPhase, Div,
-    Edges, ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Image, ImageFormat, Img,
-    Keystroke, Modifiers, MouseButton, MouseExitEvent, MouseMoveEvent, MouseUpEvent, ObjectFit,
-    Pixels, Point, RenderImage, ScrollDelta, ScrollHandle, SharedString, Size, Stateful,
-    Subscription, SvgRenderer, Task, UTF16Selection, Window, WindowBounds, WindowDecorations,
-    WindowOptions, canvas, div, img, point, prelude::*, px, relative, rgb, size,
+    AnyView, App, Bounds, ClipboardItem, Context, CursorStyle, DispatchPhase, Edges,
+    ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Image, ImageFormat, Img,
+    KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, MouseButton, MouseExitEvent, MouseMoveEvent,
+    MouseUpEvent, ObjectFit, Pixels, Point, RenderImage, ScrollDelta, ScrollHandle, SharedString,
+    Size, Subscription, SvgRenderer, Task, UTF16Selection, Window, WindowBounds, WindowDecorations,
+    WindowOptions, canvas, div, img, point, prelude::*, px, rgb, size,
 };
 use gpui_component::{
-    Disableable as _, Icon, Root, Sizable as _,
+    Root, Sizable as _,
     button::{Button, ButtonVariants as _},
     tooltip::Tooltip,
     window_paddings,
 };
 use gpui_kit_assets::IconName;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::timeout;
 
-mod address;
 mod agent_files;
 mod background;
+mod browser_window;
+mod composing;
 mod files;
 mod history;
-mod home;
+mod leave;
 mod notes;
 mod own;
-mod own_window;
 mod popup;
 #[cfg(all(test, target_os = "linux"))]
 mod servers_tests;
+mod session_list;
+mod session_tabs;
 mod settings;
-mod strip;
 mod suggestions;
+mod toolbar;
 mod usage;
 
-use address::{AddressBar, Shortcut};
-use agent_files::asks_mark;
 use background::Background;
+use browser_window::BrowserWindow;
 use files::Files;
-use home::{HomeWindow, Selected};
+use leave::{Target, UNSAVED_CLIP};
 use notes::Notes;
 use own::OwnDriver;
-use strip::StripTab;
+use session_tabs::{SessionTab, ended_notice, poll_tabs};
 
 use clast_browser_kit::tab_control::sdk::{DialogDriver, Watched};
 use clast_browser_kit::tab_control::{self, Command, CopyDone, State as Control, Step, Update};
@@ -69,42 +70,32 @@ use crate::sessions::{SessionKey, canonical};
 use crate::ui::recording::{RecordingFailed, RecordingView};
 use crate::ui::servers::{Chosen, ServerId, ServerTab, Servers, app_servers};
 use crate::ui::settings::agents::agent_apps;
+use crate::ui::sidebar::Selected;
 use crate::ui::{self, RAW_KEYS, ShellAssets, scrollbar, theme};
 use crate::watched_input::dialogs::{
     DialogInput, DialogKey, LineEdit, Prompt, dialog_key, dialog_labels, dialog_message,
     dialog_origin, prompt_for,
 };
 use crate::watched_input::{
-    Composer, Composition, Field, PageCursor, page_point, page_point_clamped, visible_char,
+    Composer, Composition, Field, PageCursor, ended_message, page_point, page_point_clamped,
+    visible_char,
 };
 use crate::watched_notes::PICK_WAIT;
 
-const BAR: f32 = 42.;
 const DIALOG_LINE_HEIGHT: f32 = 20.;
 /// The height a prompt needs with one line of its message in view, and what
 /// the note under a shortened message adds.
 const DIALOG_ROOM: f32 = 150.;
 const SHORTENED_ROOM: f32 = 24.;
 
-/// The rem this window's own views are laid out for. The component library's
-/// root sets the smaller one of the shared screens before each frame.
-const REM: f32 = 16.;
-
-/// A toolbar narrower than this moves together and leaves out the tab's id.
-const COMPACT_BELOW: f32 = 480.;
-/// And one narrower than this shows who has control as an icon.
-const ICON_BELOW: f32 = 380.;
-/// And the narrowest has an arrow for Sessions.
-const ARROW_BELOW: f32 = 320.;
-
 /// How long a window keeps its size before the page of an own tab follows.
 const RESIZED_AFTER: Duration = Duration::from_millis(150);
 
-/// They take control and hand it back.
-const CONTROL_KEYS: &str = "Ctrl+Alt+H";
+/// The same words as [`ended_message`] has for it.
+const SESSION_ENDED: &str = "The watched session ended.";
 
-/// Leaving the watched tab drops its window view, and the clip with it.
-const UNSAVED_CLIP: &str = "Save or discard the recording before you leave this tab.";
+/// It goes by itself once the person takes that back.
+const ENDS_SOON: &str = "This session is about to end. Undo in the sidebar keeps it.";
 
 /// This many frames in a row that do not decode end the watch.
 const MAX_BAD_FRAMES: usize = 10;
@@ -179,19 +170,22 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     tasks,
                     svg,
                 };
+                let (endpoint, tasks, svg) =
+                    (link.home.clone(), link.tasks.clone(), link.svg.clone());
+                let first = Some(Target::Tab(link.into(), tab));
                 cx.open_window(options, move |window, cx| {
                     rooted(window, cx, |window, cx| {
-                        WatchWindow::new(link, tab, window, cx)
+                        BrowserWindow::new(endpoint, tasks, svg, first, None, window, cx)
                     })
                 })
                 .map(drop)
             }
             None => {
-                let home = (endpoint.clone(), tasks.clone(), svg.clone());
+                let app = (endpoint.clone(), tasks.clone(), svg.clone());
                 cx.open_window(options, move |window, cx| {
-                    let (endpoint, tasks, svg) = home;
+                    let (endpoint, tasks, svg) = app;
                     rooted(window, cx, |window, cx| {
-                        HomeWindow::new(endpoint, tasks, svg, None, window, cx)
+                        BrowserWindow::new(endpoint, tasks, svg, None, None, window, cx).opened(cx)
                     })
                 })
                 .map(|window| {
@@ -289,11 +283,6 @@ fn content_size(window: &Window) -> Size<Pixels> {
     )
 }
 
-/// The width inside the frame.
-fn content_width(window: &Window) -> Pixels {
-    content_size(window).width
-}
-
 /// Whether a left press at `at` resizes the window: the root's band for that
 /// reaches a little over the content, which gets the press first. The band
 /// starts at the root's `padding`, outside its border.
@@ -310,17 +299,17 @@ fn on_resize_band(padding: Edges<Pixels>, window: Size<Pixels>, at: Point<Pixels
 }
 
 /// What reaches the tabs of one session.
+#[derive(Clone)]
 struct Link {
-    /// This computer's service, which the list of sessions goes back to
-    /// wherever the session is. [`Link::here`] and [`Link::service`] are for
-    /// what is done with the session.
+    /// This computer's service, wherever the session is. [`Link::here`] and
+    /// [`Link::service`] are for what is done with the session.
     home: Endpoint,
     /// The server the session is on, if it is not on this computer. Its id
     /// and those of its tabs can be those of other ones here.
     server: Option<OnServer>,
     session: String,
     /// When the session was made, once known: the list marks it when the
-    /// person comes back.
+    /// person leaves it.
     created_ms: Option<u64>,
     /// The person's own tabs: the endpoint acts for them in the session, and
     /// no agent has these.
@@ -329,15 +318,8 @@ struct Link {
     svg: SvgRenderer,
 }
 
-/// What an alert opens.
-enum Target {
-    Tab(Box<Link>, Tab),
-    /// The list of sessions with this marked, for a request whose tab cannot
-    /// be watched from here.
-    Server(Chosen),
-}
-
 /// The server of a watched session.
+#[derive(Clone)]
 struct OnServer {
     id: ServerId,
     name: String,
@@ -347,12 +329,14 @@ struct OnServer {
     servers: Entity<Servers>,
 }
 
-/// Where the toolbar's notice comes from.
+/// Where the notice over the page comes from.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Notice {
     Control,
-    Address,
-    Strip,
+    /// The tab did not go where the person sent it.
+    Load,
+    /// The person cannot leave the tab now.
+    Stay,
     Recording,
     Notes,
     RightClick,
@@ -406,6 +390,11 @@ impl Link {
             && known.is_none_or(|(one, other)| one == other)
     }
 
+    /// Whether the person took its server off the list.
+    fn has_lost_server(&self, cx: &App) -> bool {
+        (self.server.as_ref()).is_some_and(|on| !on.servers.read(cx).has(on.id))
+    }
+
     /// The service that has the session.
     fn service(&self) -> AnyEndpoint {
         match &self.server {
@@ -420,7 +409,7 @@ impl Link {
         self.server.is_none().then_some(&self.home)
     }
 
-    /// The session in the list the person comes back to.
+    /// The session, for the list to mark.
     fn left(&self) -> Option<Selected> {
         let session = SessionKey {
             id: self.session.clone(),
@@ -435,6 +424,25 @@ impl Link {
         })
     }
 
+    /// Whether the service still has that very session, or why the watch ends:
+    /// a restarted one gives the id to another. The endpoint of a server sees
+    /// to that by itself.
+    async fn check_session(&self) -> Result<(), String> {
+        let Some(created_ms) = self.created_ms else {
+            return Ok(());
+        };
+        let Some(endpoint) = self.here().filter(|_| self.own.is_none()) else {
+            return Ok(());
+        };
+        let listed = endpoint.list_sessions().await;
+        let listed = listed.map_err(|error| ended_message(&error))?;
+        let same = |s: &SessionInfo| s.id == self.session && s.created_ms == created_ms;
+        match listed.iter().any(same) {
+            true => Ok(()),
+            false => Err(SESSION_ENDED.into()),
+        }
+    }
+
     fn open(&self, tab: &Tab) -> Connection {
         let (frames, frame_updates) = watch::channel(Feed::Waiting);
         let (control, control_updates) = watch::channel(Control::default());
@@ -447,106 +455,41 @@ impl Link {
             copied,
         };
         // Dropped with its task, the driver's connection hands the tab back.
+        let (is_same, goes) = oneshot::channel();
         let drives = match self.own.clone() {
             Some(unsent) => self.tasks.spawn(drive(
                 OwnDriver::new(self.home.clone(), session, tab.clone(), unsent),
                 receive,
                 window,
             )),
-            None => self.tasks.spawn(drive(
-                DialogDriver::new(self.service(), session, tab.clone()),
-                receive,
-                window,
-            )),
+            None => {
+                let driver = DialogDriver::new(self.service(), session, tab.clone());
+                self.tasks.spawn(async move {
+                    if goes.await.is_ok() {
+                        drive(driver, receive, window).await;
+                    }
+                })
+            }
         };
-        let tasks = vec![
-            self.tasks.spawn(read_frames(
-                self.service(),
-                self.session.clone(),
-                tab.clone(),
-                self.svg.clone(),
-                frames,
-                drives.abort_handle(),
-            )),
-            drives,
-        ];
+        let (link, tab) = (self.clone(), tab.clone());
+        let driver = drives.abort_handle();
+        let watches = self.tasks.spawn(async move {
+            match link.check_session().await {
+                Ok(()) => {
+                    is_same.send(()).ok();
+                    let (service, session) = (link.service(), link.session.clone());
+                    read_frames(service, session, tab, link.svg, frames, driver).await;
+                }
+                Err(message) => drop(frames.send(Feed::Ended(message))),
+            }
+        });
+        let tasks = vec![watches, drives];
         Connection {
             send,
             frames: frame_updates,
             control: control_updates,
             copies,
             tasks,
-        }
-    }
-}
-
-/// Reads the session's tabs while the window is open. The listing never
-/// wakes or starts the browser. `None` until the first answer.
-async fn poll_tabs(
-    endpoint: AnyEndpoint,
-    session: String,
-    updates: watch::Sender<Option<Vec<StripTab>>>,
-) {
-    let mut client = None;
-    let mut wait = Duration::ZERO;
-    let mut refused = false;
-    // Signing in to a server takes longer. It has limits of its own.
-    let within = match endpoint {
-        AnyEndpoint::Local(_) => Duration::from_secs(3),
-        AnyEndpoint::Remote(_) => Duration::MAX,
-    };
-    loop {
-        tokio::select! {
-            () = updates.closed() => return,
-            () = tokio::time::sleep(wait) => {}
-        }
-        // Another look would ask the person to sign in again. A tab they choose
-        // does that.
-        if refused && matches!(&endpoint, AnyEndpoint::Remote(server) if !server.is_connected()) {
-            continue;
-        }
-        let list = timeout(within, async {
-            let client = match &mut client {
-                Some(client) => client,
-                None => client.insert(match &endpoint {
-                    AnyEndpoint::Local(endpoint) => endpoint.driver().await?,
-                    AnyEndpoint::Remote(server) => server.for_person().await?,
-                }),
-            };
-            client.browser().session_tabs(&session).await
-        });
-        let listed = tokio::select! {
-            () = updates.closed() => return,
-            listed = list => listed,
-        };
-        wait = strip::next_poll(wait, matches!(listed, Ok(Ok(_))));
-        refused = matches!(
-            listed,
-            Ok(Err(Error::Remote {
-                reason: RemoteFailure::SignIn,
-                ..
-            }))
-        );
-        match listed {
-            Ok(Ok(tabs)) => {
-                let tabs: Vec<_> = tabs
-                    .iter()
-                    .map(|tab| StripTab::new(&tab.tab.0, &tab.title.text, &tab.url))
-                    .collect();
-                updates.send_if_modified(|current| {
-                    let changed = current.as_ref() != Some(&tabs);
-                    if changed {
-                        *current = Some(tabs);
-                    }
-                    changed
-                });
-            }
-            Ok(Err(error)) if error.code() == Some(ErrorCode::UnknownSession) => {
-                // The session is gone: no stale buttons, no more polling.
-                updates.send_if_modified(|current| current.take().is_some());
-                return;
-            }
-            _ => client = None,
         }
     }
 }
@@ -729,12 +672,52 @@ impl LeftPress {
     }
 }
 
+/// Where the person sent the tab.
+#[derive(Default)]
+struct Loads {
+    /// How many times they did, to tell which of the loads failed.
+    count: u64,
+    /// Why the tab did not go there.
+    error: Option<String>,
+}
+
+impl Loads {
+    fn next(&mut self) -> u64 {
+        self.error = None;
+        self.count += 1;
+        self.count
+    }
+
+    fn error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
+    /// Load `id` failed: the notice says why, unless the person has asked
+    /// for another one since.
+    fn failed(&mut self, (id, error): &(u64, String)) {
+        if *id == self.count {
+            self.error = Some(error.clone());
+        }
+    }
+
+    /// The notice goes; what the count says stays true.
+    fn reset(&mut self) {
+        self.error = None;
+    }
+}
+
+/// The page of a tab, with what lies over and beside it. The frame around it
+/// draws the list of the tabs and the toolbar.
 struct WatchWindow {
     focus: FocusHandle,
-    /// The tab the window watches.
+    /// The tab on show.
     tab: Tab,
     /// The session's tabs in open order, once the service has listed them.
-    tabs: Option<Vec<StripTab>>,
+    tabs: Option<Vec<SessionTab>>,
+    /// The width that the frame's sidebar takes from the window.
+    beside: Pixels,
+    /// The person, or someone else, ended the session, and Undo still works.
+    session_ends: bool,
     link: Link,
     /// The newest frame. It stays, dimmed, after the watch ended.
     frame: Option<Frame>,
@@ -758,17 +741,15 @@ struct WatchWindow {
     popup: Option<popup::OpenPanel>,
     /// The popup shown last, which never opens again.
     last_popup: Option<u64>,
-    address_bar: AddressBar,
-    /// Where the person's `search.engine` is set, also for a tab on a server.
-    state_dir: Option<PathBuf>,
+    loads: Loads,
     /// The document the last press or key was for, and a popup it opens.
     input_revision: Cell<u64>,
     page_bounds: Cell<Bounds<Pixels>>,
     copies_pending: usize,
-    /// Why the last choice in the tab strip did nothing.
-    strip_notice: Option<&'static str>,
-    /// The tab that choice was for, when handing back would let it through.
-    hand_back_offer: Option<StripTab>,
+    /// Why the person could not leave the tab.
+    stay_notice: Option<&'static str>,
+    /// Where they wanted to go, when handing back would let them.
+    hand_back_offer: Option<Target>,
     /// The person closed the notice of `control.error`.
     error_closed: bool,
     /// The person closed the notice that there is no right-click.
@@ -777,13 +758,8 @@ struct WatchWindow {
     middle_click_notice: bool,
     /// The person closed the notice of `ended`.
     ended_closed: bool,
-    /// The tab to watch once the hand back on its way succeeded.
-    after_hand_back: Option<String>,
-    strip_scroll: ScrollHandle,
-    /// The next drawing scrolls the strip to the watched tab.
-    reveal_watched: bool,
-    /// The window's width when it was last drawn.
-    drawn_width: Pixels,
+    /// Where to go once the hand back on its way succeeded.
+    after_hand_back: Option<Target>,
     recording: Entity<RecordingView>,
     /// Why there is no recording.
     recording_error: Option<String>,
@@ -816,32 +792,10 @@ impl WatchWindow {
         let focus = cx.focus_handle();
         let (listed, tab_updates) = watch::channel(None);
         let own = link.own.is_some();
-        // One of the person's own tabs is a part of their window, which has
-        // the list and says what gets the focus.
+        // The frame knows the person's own tabs, and says which of them gets
+        // the focus.
         if !own {
-            window.set_window_title(&match &link.server {
-                Some(on) => format!("Clast Browser — Watched tab on {}", on.name),
-                None => "Clast Browser — Watched tab".to_owned(),
-            });
-            // The app can outlive the window, and gpui drops a closed window's
-            // view only seconds later. The person's control ends right here.
-            let view = cx.weak_entity();
-            window.on_window_should_close(cx, move |window, cx| {
-                view.update(cx, |view, cx| {
-                    view.detach(window, cx);
-                    view.stop_files(cx);
-                })
-                .ok();
-                true
-            });
             focus.focus(window, cx);
-            // What had the keys is gone, as a button after its last use. They
-            // stay as near as they can.
-            cx.on_focus_lost(window, |view, window, cx| {
-                let near = window.focus_lost_restore_target(cx);
-                near.unwrap_or(view.focus.clone()).focus(window, cx);
-            })
-            .detach();
             cx.observe_window_activation(window, |view, _, _| view.notes.picker_enter_held = false)
                 .detach();
             link.tasks
@@ -860,8 +814,8 @@ impl WatchWindow {
             }),
             // The button and the page's clicks follow it.
             cx.observe(&recording, |view, recording, cx| {
-                if view.strip_notice == Some(UNSAVED_CLIP) && !recording.read(cx).is_unsaved() {
-                    view.clear_strip_notice();
+                if view.stay_notice == Some(UNSAVED_CLIP) && !recording.read(cx).is_unsaved() {
+                    view.clear_stay_notice();
                 }
                 cx.notify();
             }),
@@ -870,7 +824,8 @@ impl WatchWindow {
             focus,
             tab,
             tabs: None,
-            state_dir: link.home.state_dir.clone(),
+            beside: Pixels::ZERO,
+            session_ends: false,
             link,
             frame: None,
             ended: None,
@@ -887,20 +842,17 @@ impl WatchWindow {
             dialog_scrolls: Cell::default(),
             popup: None,
             last_popup: None,
-            address_bar: AddressBar::default(),
+            loads: Loads::default(),
             input_revision: Cell::default(),
             page_bounds: Cell::default(),
             copies_pending: 0,
-            strip_notice: None,
+            stay_notice: None,
             error_closed: false,
             right_click_closed: false,
             middle_click_notice: false,
             ended_closed: false,
             hand_back_offer: None,
             after_hand_back: None,
-            strip_scroll: ScrollHandle::new(),
-            reveal_watched: false,
-            drawn_width: px(0.),
             recording,
             recording_error: None,
             pick_at: None,
@@ -972,12 +924,54 @@ impl WatchWindow {
         self.take_own();
         self.compose(Composer::unmark, cx);
         self.close_popup(cx);
-        self.address_bar.clear_error();
         if let Some(unsent) = &self.link.own {
             unsent.note(&input);
         }
         self.send_load(input);
         cx.notify();
+    }
+
+    /// The address of the page on show.
+    fn address(&self) -> &str {
+        self.frame.as_ref().map_or("", |frame| frame.url.as_str())
+    }
+
+    /// Sends an agent's tab to another page, while the person drives it.
+    fn go(&mut self, input: DriveInput, cx: &mut Context<Self>) {
+        if !self.can_drive() || self.press.is_some() {
+            return;
+        }
+        if input == DriveInput::Stop {
+            self.stop_loading();
+        } else {
+            self.lend_keys(cx);
+            self.send_load(input);
+        }
+        cx.notify();
+    }
+
+    /// The address field takes the keys: the page keeps what was composed, as
+    /// after a click elsewhere.
+    fn lend_keys(&mut self, cx: &mut Context<Self>) {
+        self.compose(Composer::unmark, cx);
+        // A page that takes no input right now cannot keep it.
+        self.composer.cancel();
+        self.close_popup(cx);
+    }
+
+    fn stop_loading(&mut self) {
+        if self.can_drive() && self.control.loading {
+            if let Some(unsent) = &self.link.own {
+                unsent.note(&DriveInput::Stop);
+            }
+            let (id, input) = (self.loads.count, DriveInput::Stop);
+            self.send.send(Command::Load { id, input }).ok();
+        }
+    }
+
+    fn send_load(&mut self, input: DriveInput) {
+        let id = self.loads.next();
+        self.send.send(Command::Load { id, input }).ok();
     }
 
     /// Lets go of an own tab. Where it still has to go, and the task that is
@@ -1074,6 +1068,11 @@ impl WatchWindow {
                 };
                 if let Some(session) = sessions.into_iter().find(|s| s.id == session) {
                     this.update(cx, |view, cx| {
+                        // The id of another one by now: that watch ends.
+                        let known = view.link.created_ms;
+                        if known.is_some_and(|known| known != session.created_ms) {
+                            return;
+                        }
                         view.link.created_ms = Some(session.created_ms);
                         view.chromium = session.engine.as_deref() == Some("chromium");
                         cx.notify();
@@ -1094,6 +1093,7 @@ impl WatchWindow {
             mut copies,
             tasks,
         } = connection;
+        let mine = send.clone();
         self.send = send;
         self.tasks = tasks;
         self.listener = Some(cx.spawn_in(window, async move |this, window| {
@@ -1109,7 +1109,7 @@ impl WatchWindow {
                     }
                     Ok(()) = control.changed() => {
                         let control = control.borrow_and_update().clone();
-                        let switched = this.update_in(window, |view, window, cx| {
+                        let changed = this.update_in(window, |view, window, cx| {
                             // A result can arrive after select polled the clipboard
                             // receiver but before it saw the new control state.
                             while let Ok(text) = copies.try_recv() {
@@ -1118,17 +1118,19 @@ impl WatchWindow {
                             let settled = view.control.transition != control.transition;
                             if settled {
                                 view.pending = None;
-                                view.clear_strip_notice();
+                                view.clear_stay_notice();
                             }
                             view.control_changed(control, window, cx);
                             if settled {
                                 view.finish_pick(cx);
+                                view.finish_hand_back(cx);
                             }
                             cx.notify();
-                            settled && view.finish_hand_back(window, cx)
                         });
-                        // These channels are the old tab's after a switch.
-                        if !matches!(switched, Ok(false)) {
+                        // The frame can have gone to another tab for that, and
+                        // these channels are the old one's then.
+                        let current = this.read_with(window, |view, _| view.send.same_channel(&mine));
+                        if changed.is_err() || !current.unwrap_or(false) {
                             break;
                         }
                     }
@@ -1137,7 +1139,15 @@ impl WatchWindow {
                         if this.update_in(window, |view, window, cx| {
                             match frame {
                                 Feed::Waiting => {}
-                                Feed::Frame(frame) => {
+                                Feed::Frame(mut frame) => {
+                                    // A service that stops still sends the
+                                    // page, but not where it is.
+                                    if frame.url.is_empty()
+                                        && let Some(last) = &view.frame
+                                        && last.revision == frame.revision
+                                    {
+                                        frame.url.clone_from(&last.url);
+                                    }
                                     if let Some(previous) = view.frame.replace(frame) {
                                         cx.drop_image(previous.image, Some(window));
                                     }
@@ -1163,7 +1173,7 @@ impl WatchWindow {
 
     fn listen_for_tabs(
         &mut self,
-        mut updates: watch::Receiver<Option<Vec<StripTab>>>,
+        mut updates: watch::Receiver<Option<Vec<SessionTab>>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1172,16 +1182,8 @@ impl WatchWindow {
                 let tabs = updates.borrow_and_update().clone();
                 if this
                     .update_in(window, |view, _, cx| {
-                        view.show_tabs(tabs);
-                        let gone = view
-                            .hand_back_offer
-                            .as_ref()
-                            .is_some_and(|tab| view.listed(&tab.id).is_none());
-                        // Not under a press: the page moves when the row goes.
-                        // The release clears it then.
-                        if gone && view.press.is_none() {
-                            view.clear_strip_notice();
-                        }
+                        view.tabs = tabs;
+                        view.drop_offer(|view, target, _| view.has_left(target), cx);
                         cx.notify();
                     })
                     .is_err()
@@ -1190,20 +1192,6 @@ impl WatchWindow {
                 }
             }
         }));
-    }
-
-    fn show_tabs(&mut self, tabs: Option<Vec<StripTab>>) {
-        let first = self.tabs.is_none();
-        self.tabs = tabs;
-        // Later the strip stays where the person scrolled it.
-        self.reveal_watched |= first;
-    }
-
-    fn scroll_to_watched_tab(&self) {
-        let mut tabs = self.tabs.iter().flatten();
-        if let Some(place) = tabs.position(|tab| tab.id == self.tab.0) {
-            self.strip_scroll.scroll_to_item(place);
-        }
     }
 
     /// The watch is over: the last frame stays, dimmed. What the person did
@@ -1217,8 +1205,8 @@ impl WatchWindow {
         self.press = None;
         self.prompt = None;
         self.popup = None;
-        self.address_bar.reset();
-        self.clear_strip_notice();
+        self.loads.reset();
+        self.clear_stay_notice();
         self.after_hand_back = None;
         self.stop_files(cx);
         self.ended = Some(message);
@@ -1242,13 +1230,8 @@ impl WatchWindow {
         cx.notify();
     }
 
-    fn clear_strip_notice(&mut self) {
-        self.strip_notice = None;
-        self.hand_back_offer = None;
-    }
-
-    /// What the toolbar says went wrong or is happening: the most important
-    /// one of what there is.
+    /// What went wrong or is happening: the most important one of what there
+    /// is.
     fn notice(&self) -> Option<(Notice, Cow<'_, str>)> {
         let (notice, text) = self.said()?;
         // Whose service stopped, or which tab closed.
@@ -1267,10 +1250,10 @@ impl WatchWindow {
         if let Some(ended) = &self.ended {
             let tabs = self.tabs.as_deref().unwrap_or_default();
             // What the person just tried after the watch ended goes first.
-            return match self.strip_notice {
-                Some(text) => Some((Notice::Strip, text)),
+            return match self.stay_notice {
+                Some(text) => Some((Notice::Stay, text)),
                 None if self.ended_closed => None,
-                None => Some((Notice::Ended, strip::ended_notice(tabs, &self.tab.0, ended))),
+                None => Some((Notice::Ended, ended_notice(tabs, &self.tab.0, ended))),
             };
         }
         let error = self.control.error.as_deref();
@@ -1279,8 +1262,8 @@ impl WatchWindow {
             && !self.right_click_closed;
         [
             (Notice::Control, error.filter(|_| !self.error_closed)),
-            (Notice::Address, self.address_bar.error()),
-            (Notice::Strip, self.strip_notice),
+            (Notice::Load, self.loads.error()),
+            (Notice::Stay, self.stay_notice),
             (Notice::Recording, self.recording_error.as_deref()),
             (Notice::Notes, self.notes.error.as_deref()),
             (
@@ -1305,8 +1288,8 @@ impl WatchWindow {
     fn close_notice(&mut self, notice: Notice, cx: &mut Context<Self>) {
         match notice {
             Notice::Control => self.error_closed = true,
-            Notice::Address => self.address_bar.clear_error(),
-            Notice::Strip => self.clear_strip_notice(),
+            Notice::Load => self.loads.reset(),
+            Notice::Stay => self.clear_stay_notice(),
             Notice::Recording => self.recording_error = None,
             Notice::Notes => self.notes.error = None,
             Notice::RightClick => self.right_click_closed = true,
@@ -1329,7 +1312,7 @@ impl WatchWindow {
         if self.ended.is_none() && free && self.send.send(command).is_ok() {
             self.pending = Some(pending);
             self.popup = None;
-            self.address_bar.reset();
+            self.loads.reset();
             self.focus.focus(window, cx);
             cx.notify();
         }
@@ -1356,26 +1339,6 @@ impl WatchWindow {
         asked
     }
 
-    /// Goes to the tab a hand back was for. A hand back that failed or a tab
-    /// that closed meanwhile leaves the window where it is.
-    fn finish_hand_back(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let Some(target) = self.after_hand_back.take() else {
-            return false;
-        };
-        let target = self.listed(&target).cloned();
-        match target {
-            Some(tab) if !self.control.driving && self.control.error.is_none() => {
-                self.switch_to(&tab, window, cx);
-                true
-            }
-            _ => false,
-        }
-    }
-
-    fn listed(&self, id: &str) -> Option<&StripTab> {
-        self.tabs.as_deref()?.iter().find(|tab| tab.id == id)
-    }
-
     /// Stops the tasks of the watched tab and drops its frame and notes.
     fn detach(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_viewer(window, cx);
@@ -1389,119 +1352,6 @@ impl WatchWindow {
         if let Some(frame) = self.frame.take() {
             cx.drop_image(frame.image, Some(window));
         }
-    }
-
-    /// Shows `target`, or goes back to the list of sessions where it was left.
-    /// Like a switch to another tab, it never hands control back by itself.
-    /// Nor does it drop a clip the person has yet to save, or what they write
-    /// in a note.
-    fn leave_for(&mut self, target: Option<Target>, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(Target::Tab(link, tab)) = &target
-            && self.link.same_session(link)
-            && *tab == self.tab
-            && self.ended.is_none()
-        {
-            return;
-        }
-        self.hand_back_offer = None;
-        let unsent = self.unsent_note(window, cx);
-        self.strip_notice = match (self.ended.is_some(), &self.pending, self.control.driving) {
-            (false, Some(_), _) => Some("Wait for the current action, then choose Sessions again."),
-            (false, None, true) => Some("Hand back control before you leave this tab."),
-            _ if self.recording.read(cx).is_unsaved() => Some(UNSAVED_CLIP),
-            _ if unsent.is_some() => unsent,
-            _ => {
-                self.detach(window, cx);
-                self.stop_files(cx);
-                self.recording
-                    .update(cx, |recording, cx| recording.discard(window, cx));
-                let chosen = match target {
-                    Some(Target::Tab(link, tab)) => {
-                        replace_view(window, cx, |window, cx| {
-                            WatchWindow::new(*link, tab, window, cx)
-                        });
-                        return;
-                    }
-                    Some(Target::Server(chosen)) => Some(Selected::There(chosen)),
-                    None => self.link.left(),
-                };
-                let home = self.link.home.clone();
-                let (tasks, svg) = (self.link.tasks.clone(), self.link.svg.clone());
-                replace_view(window, cx, |window, cx| {
-                    HomeWindow::new(home, tasks, svg, chosen, window, cx)
-                });
-                return;
-            }
-        };
-        cx.notify();
-    }
-
-    /// Watches `tab` instead. Nothing of the old tab stays: not its frame,
-    /// its dialog, popup, address edit, press or composition, and its tasks
-    /// stop, so nothing more goes to it.
-    fn switch_to(&mut self, tab: &StripTab, window: &mut Window, cx: &mut Context<Self>) {
-        match strip::switch(
-            &self.tab.0,
-            &tab.id,
-            self.control.driving,
-            self.pending.is_some(),
-            self.ended.is_some(),
-        ) {
-            strip::Switch::Stay => {
-                self.clear_strip_notice();
-                cx.notify();
-                return;
-            }
-            strip::Switch::HandBackFirst => {
-                self.strip_notice = Some("Hand back control before watching another tab.");
-                self.hand_back_offer = Some(tab.clone());
-                cx.notify();
-                return;
-            }
-            strip::Switch::Wait => {
-                self.strip_notice = Some("Wait for the current action, then choose the tab again.");
-                cx.notify();
-                return;
-            }
-            strip::Switch::To => {}
-        }
-        if let Some(unsent) = self.unsent_note(window, cx) {
-            self.strip_notice = Some(unsent);
-            cx.notify();
-            return;
-        }
-        self.detach(window, cx);
-        self.tab = Tab(tab.id.clone());
-        let ended = self.ended.take().is_some();
-        self.recording_error = None;
-        self.pick_at = None;
-        self.control = Control::default();
-        match ended {
-            true => self.start_files(window, cx),
-            false => self.show_files(cx),
-        }
-        self.pending = None;
-        self.press = None;
-        self.composer.cancel();
-        self.composing_in.switch_tab();
-        self.prompt = None;
-        self.dialog_input = DialogInput::default();
-        self.message_scroll = ScrollHandle::new();
-        self.popup = None;
-        self.last_popup = None;
-        self.address_bar.reset();
-        self.input_revision.set(0);
-        self.copies_pending = 0;
-        self.clear_strip_notice();
-        self.after_hand_back = None;
-        self.reveal_watched = true;
-        let connection = self.link.open(&self.tab);
-        self.attach(connection, window, cx);
-        if self.notes.shown {
-            self.start_notes(window, cx);
-        }
-        self.focus.focus(window, cx);
-        cx.notify();
     }
 
     /// Records the element the person picks next in the page.
@@ -1579,11 +1429,22 @@ impl WatchWindow {
             && self.ended.is_none()
     }
 
-    /// The keys are the page's, or the address field's over it: no button has
-    /// them, and the notes do not cover the page.
+    /// The keys are the page's: no button has them, and the notes do not cover
+    /// the page.
     fn page_takes_keys(&self, window: &Window) -> bool {
-        self.focus.is_focused(window)
-            && (self.address_bar.edit().is_some() || !self.notes_cover_page(window))
+        self.focus.is_focused(window) && !self.notes_cover_page(window)
+    }
+
+    /// Whether the window's shortcuts for the address work: not in the notes
+    /// or a menu of the page.
+    fn lends_shortcuts(&self, window: &Window, cx: &App) -> bool {
+        self.can_drive() && self.popup.is_none() && !self.notes.has_keys(window, cx)
+    }
+
+    /// The room for the page and its notes in the window.
+    fn room(&self, window: &Window) -> Size<Pixels> {
+        let size = content_size(window);
+        gpui::size(size.width - self.beside, size.height)
     }
 
     /// Whether the person's input goes to the page.
@@ -1706,7 +1567,7 @@ impl WatchWindow {
             self.message_scroll = ScrollHandle::new();
         }
         if !control.driving {
-            self.clear_strip_notice();
+            self.clear_stay_notice();
         }
         if !control.driving || changed {
             self.press = None;
@@ -1719,11 +1580,11 @@ impl WatchWindow {
             control.driving && self.ended.is_none(),
         );
         if !control.driving || control.dialog.is_some() {
-            self.address_bar.reset();
+            self.loads.reset();
         } else if let Some(failure) = &control.load_failure
             && control.load_failure != self.control.load_failure
         {
-            self.address_bar.failed(failure);
+            self.loads.failed(failure);
         }
         self.track_popup(&control, window);
         // The same words can answer something the person asked for since.
@@ -1776,8 +1637,8 @@ impl WatchWindow {
             self.input_with(up, held_keys(held));
             // Not on the press: the page moves when the notice goes, and the
             // release would land elsewhere.
-            self.address_bar.clear_error();
-            self.clear_strip_notice();
+            self.loads.reset();
+            self.clear_stay_notice();
             self.recording_error = None;
         }
     }
@@ -1833,6 +1694,28 @@ impl WatchWindow {
             self.composing_in
                 .composed(field, !self.composer.marked().is_empty());
         }
+        // The window keeps track of where the input method composes.
+        cx.notify();
+    }
+
+    /// Whether an input method can write here now: the page, or its prompt.
+    fn takes_text(&self) -> bool {
+        match self.control.dialog {
+            Some(_) => self.can_answer() && self.prompt.is_some(),
+            None => self.can_reach_page() && self.popup.is_none(),
+        }
+    }
+
+    /// Whether the input method composes here, or ends here what it composed
+    /// somewhere else.
+    fn composes(&self) -> bool {
+        self.composing_in.left_behind(None)
+    }
+
+    /// It began in another field of the window: what comes of that is not for
+    /// this page.
+    fn composes_elsewhere(&mut self) {
+        self.composing_in.composed(Some(Field::OtherTab), true);
     }
 
     fn compose(
@@ -1840,13 +1723,9 @@ impl WatchWindow {
         edit: impl FnOnce(&mut Composer) -> Option<DriveInput>,
         cx: &mut Context<Self>,
     ) {
-        let line = if self.can_answer() {
-            self.prompt.as_mut().map(|prompt| &mut prompt.line)
-        } else if self.can_drive() {
-            self.address_bar.edit_mut()
-        } else {
-            None
-        };
+        let answers = self.can_answer();
+        let prompt = self.prompt.as_mut().filter(|_| answers);
+        let line = prompt.map(|prompt| &mut prompt.line);
         if let Some(line) = line {
             if let Some(DriveInput::Text { text }) = edit(&mut self.composer) {
                 line.insert(&text);
@@ -1861,101 +1740,19 @@ impl WatchWindow {
         }
     }
 
-    /// The field typing goes to now: a page prompt, the address or the page.
+    /// The field typing goes to now: a page prompt or the page.
     fn field(&self) -> Option<Field> {
         if self.can_answer() {
             let dialog = self.control.dialog.as_ref()?;
             self.prompt.as_ref().map(|_| Field::Prompt(dialog.id))
-        } else if self.can_drive() {
-            Some(match self.address_bar.edit() {
-                Some(_) => Field::Address(self.address_bar.edits),
-                None => Field::Page,
-            })
         } else {
-            None
+            self.can_drive().then_some(Field::Page)
         }
     }
 
     /// The window's own line of text being edited, which typing goes to.
     fn line(&self) -> Option<&LineEdit> {
-        match &self.prompt {
-            Some(prompt) => Some(&prompt.line),
-            None => self.address_bar.edit(),
-        }
-    }
-
-    /// One button per open tab, the watched one marked. The row keeps its
-    /// height without tabs, so a list that arrives does not move the page
-    /// under a press.
-    fn strip_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let tabs = self.tabs.as_deref().unwrap_or_default();
-        let gone = self.ended.is_some() && strip::is_gone(tabs, &self.tab.0);
-        div()
-            .id("strip")
-            .h(theme::ui(30.))
-            .flex_none()
-            .px_3()
-            .pb_1()
-            .gap_1()
-            .flex()
-            .items_center()
-            .overflow_x_scroll()
-            .track_scroll(&self.strip_scroll)
-            .children(tabs.iter().map(|tab| {
-                let watched = tab.id == self.tab.0;
-                let asks = self.asks_for_files(&tab.id, cx);
-                let target = tab.clone();
-                div()
-                    .id(SharedString::from(tab.element_id()))
-                    .when(watched, |button| {
-                        button.debug_selector(|| "watched-tab".to_owned())
-                    })
-                    .flex_none()
-                    .px_2()
-                    .py_0p5()
-                    .rounded_sm()
-                    .text_sm()
-                    .whitespace_nowrap()
-                    .bg(rgb(if watched && !gone { 0x375d8c } else { 0x2f3d52 }))
-                    .when(watched && !gone, |button| {
-                        button.font_weight(gpui::FontWeight::SEMIBOLD)
-                    })
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |view, _, window, cx| {
-                        view.switch_to(&target, window, cx);
-                    }))
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .child(tab.label.clone())
-                    .when(asks, |button| button.child(asks_mark()))
-            }))
-    }
-
-    /// The server the session is on, left of its tabs, where it shows in every
-    /// size of the window.
-    fn server_mark(&self) -> Option<impl IntoElement + use<>> {
-        let name = SharedString::from(self.link.server.as_ref()?.name.clone());
-        let about = SharedString::from(format!("On the server {name}"));
-        let mark = div()
-            .id("server")
-            .debug_selector(|| "server-mark".to_owned())
-            .role(gpui::Role::Image)
-            .aria_label(about.clone())
-            .flex_none()
-            .max_w(relative(0.45))
-            .h(theme::ui(30.))
-            .pl_3()
-            .pb_1()
-            .flex()
-            .items_center()
-            .gap_1()
-            .text_sm()
-            .text_color(rgb(0xb9c9dd))
-            .tooltip(move |window, cx| hint(about.clone(), window, cx))
-            .child(Icon::new(IconName::Server).flex_none().size(theme::ui(14.)))
-            .child(div().min_w_0().truncate().child(name));
-        Some(mark)
+        self.prompt.as_ref().map(|prompt| &prompt.line)
     }
 
     fn marked_len(&self) -> usize {
@@ -1972,11 +1769,7 @@ impl WatchWindow {
         let kind = opened.dialog.kind;
         let (title, accept, dismiss) = dialog_labels(kind);
         let enabled = self.can_answer();
-        let room = match self.link.own.is_some() {
-            true => self.page_bounds.get().size.width,
-            false => content_width(window),
-        };
-        let panel_width = (room - theme::ui(32.)).min(theme::ui(520.));
+        let panel_width = (self.page_bounds.get().size.width - theme::ui(32.)).min(theme::ui(520.));
         let inset = theme::ui(8.);
         let prompt = self
             .prompt
@@ -2266,7 +2059,6 @@ impl WatchWindow {
                     } else if view.picks_by_click(cx) {
                         view.pick([x, y], window, cx);
                     } else if view.can_reach_page() {
-                        view.stop_editing_address(cx);
                         let count = event.click_count.clamp(1, 2) as u8;
                         view.press = Some(LeftPress {
                             count,
@@ -2288,7 +2080,6 @@ impl WatchWindow {
                         && view.press.is_none()
                         && let Some([x, y]) = view.at(event.position, false)
                     {
-                        view.stop_editing_address(cx);
                         view.focus.focus(window, cx);
                         view.right_click_closed = false;
                         view.input(DriveInput::RightClick { x, y });
@@ -2302,7 +2093,6 @@ impl WatchWindow {
                         && view.press.is_none()
                         && view.at(event.position, false).is_some();
                     if view.middle_down {
-                        view.stop_editing_address(cx);
                         view.focus.focus(window, cx);
                     }
                 }),
@@ -2359,10 +2149,7 @@ impl WatchWindow {
                                 view.update(cx, |_, cx| cx.notify());
                             });
                         }
-                        if state.can_reach_page()
-                            && state.popup.is_none()
-                            && state.address_bar.edit().is_none()
-                        {
+                        if state.can_reach_page() && state.popup.is_none() {
                             window.handle_input(
                                 &state.focus,
                                 ElementInputHandler::new(bounds, view.clone()),
@@ -2529,26 +2316,136 @@ impl EntityInputHandler for WatchWindow {
     }
 }
 
+impl WatchWindow {
+    fn key_up(&mut self, event: &KeyUpEvent) {
+        if event.keystroke.key == "enter" {
+            self.notes.picker_enter_held = false;
+        }
+        self.dialog_input.key_up(&event.keystroke.key);
+    }
+
+    fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.notes.has_keys(window, cx) {
+            return;
+        }
+        if self.annotating() && event.keystroke.key == "escape" {
+            cx.stop_propagation();
+            self.cancel_pick(window, cx);
+            return;
+        }
+        if event.keystroke.key == "escape" && !self.control.driving && self.notes.cancel_link(cx) {
+            cx.stop_propagation();
+            return;
+        }
+        // From a button of the window, only Escape for what is open over the
+        // page works.
+        let closes = event.keystroke.key == "escape"
+            && (self.control.dialog.is_some() || self.popup.is_some() || self.control.opening);
+        if !self.page_takes_keys(window) && !closes {
+            return;
+        }
+        if self.annotating()
+            && self.focus.is_focused(window)
+            && let Some(KeyInput::Drive(input)) = key_input(&event.keystroke)
+            && matches!(&input, DriveInput::Key { key } if crate::watched_notes::pick_key(key))
+        {
+            if event.keystroke.key != "enter" {
+                self.point(input);
+            } else if !event.is_held {
+                self.notes.picker_enter_held = true;
+                self.point(input);
+            }
+            cx.stop_propagation();
+            return;
+        }
+        if self.control.dialog.is_some() {
+            self.dialog_key_down(event, cx);
+            return;
+        }
+        if self.popup.is_some() {
+            self.popup_key_down(event, cx);
+            return;
+        }
+        if self
+            .dialog_input
+            .blocks_page_key(&event.keystroke.key, event.is_held)
+        {
+            cx.stop_propagation();
+            return;
+        }
+        if self.control.opening && event.keystroke.key == "escape" {
+            self.stop_loading();
+            cx.stop_propagation();
+            return;
+        }
+        if !self.can_reach_page() {
+            if self.link.own.is_some() {
+                self.take_own();
+            }
+            return;
+        }
+        // Windows reports AltGr as Ctrl and Alt, so its characters look like
+        // chords.
+        if event.prefer_character_input {
+            return;
+        }
+        let after_sequence =
+            std::mem::replace(&mut self.in_sequence, in_sequence(&event.keystroke));
+        // The input method's while it composes, or ends what it composed for
+        // another field, and a focused button's of the window.
+        let types = self.composer.marked().is_empty()
+            && !self.composing_in.left_behind(self.field())
+            && self.focus.is_focused(window);
+        if is_space(&event.keystroke) && !types {
+            return;
+        }
+        if types
+            && !after_sequence
+            && let Some(text) = typed(&event.keystroke, cfg!(windows))
+        {
+            // GPUI leaves Shift out of a sign's keystroke.
+            let shift = event.keystroke.modifiers.shift || window.modifiers().shift;
+            let key = Press {
+                key: true,
+                shift,
+                ..Press::default()
+            };
+            self.input_with(DriveInput::Text { text }, key);
+            cx.stop_propagation();
+            return;
+        }
+        match key_input(&event.keystroke) {
+            Some(KeyInput::Drive(input)) => self.input(input),
+            Some(KeyInput::Copy { cut }) => {
+                let after_copy = self.copies_pending != 0;
+                let copy = Command::Copy {
+                    cut,
+                    after_copy,
+                    done: CopyDone::default(),
+                };
+                if self.send.send(copy).is_ok() {
+                    self.copies_pending += 1;
+                }
+            }
+            Some(KeyInput::Paste) => {
+                let fallback = cx.read_from_clipboard().and_then(|item| item.text());
+                self.send
+                    .send(Command::Paste {
+                        held: fallback,
+                        after_copy: self.copies_pending != 0,
+                    })
+                    .ok();
+            }
+            None => return,
+        }
+        cx.stop_propagation();
+    }
+}
+
 impl Render for WatchWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let own = self.link.own.is_some();
-        // The window around an own tab keeps the rem of the shared screens.
-        if !own {
-            window.set_rem_size(theme::ui(REM));
-        }
-        let width = window.viewport_size().width;
-        if std::mem::replace(&mut self.drawn_width, width) != width {
-            // GPUI scrolls by the last layout, so ask again after this one.
-            cx.defer_in(window, |view, _, cx| {
-                view.reveal_watched = true;
-                cx.notify();
-            });
-        }
-        if std::mem::take(&mut self.reveal_watched) {
-            self.scroll_to_watched_tab();
-        }
         let driving = self.control.driving;
-        let label = if driving { "Hand back" } else { "Take control" };
         let ended = self.ended.is_some();
         if !ended && let Some(deadline) = self.dialog_input.show(Instant::now()) {
             let timer = cx
@@ -2560,165 +2457,26 @@ impl Render for WatchWindow {
             })
             .detach();
         }
-        let live = (self.frame.is_some() || self.control.dialog.is_some()) && !ended;
-        let status = match &self.pending {
-            _ if ended => "Watch ended",
-            _ if !live => "Connecting…",
-            Some(Pending::Answer) => "Answering the page dialog…",
-            Some(Pending::HandBack) => "Handing back…",
-            Some(Pending::TakeControl) => "Taking control…",
-            None if self.control.opening => "Opening the page…",
-            None => self.annotating_status().unwrap_or(holder(driving)),
-        };
-        let held = driving || self.annotating();
         let notice = self
             .notice()
             .map(|(notice, text)| (notice, text.into_owned()));
         let notice_shown = notice.is_some();
+        let session_ends = self.session_ends && !ended;
         let offer = self
             .hand_back_offer
             .as_ref()
             .filter(|_| driving && !ended && self.pending.is_none());
-        let enabled = live && self.pending.is_none() && !self.annotating();
-        let width = content_width(window);
-        let compact = width < theme::ui(COMPACT_BELOW);
-        let (gap, inset) = if compact { (4., 8.) } else { (12., 12.) };
-        // The words of an ended watch have the room of the buttons it lacks.
-        let status_icon = (width < theme::ui(ICON_BELOW) && live).then(|| {
-            let (icon, text) = status_mark(held, status);
-            let mark = div()
-                // By its text: an open tooltip goes when that changes.
-                .id(SharedString::from(format!("status-{text}")))
-                .debug_selector(|| "status".to_owned())
-                .flex_none()
-                .role(gpui::Role::Image)
-                .aria_label(text.clone())
-                .tooltip(move |window, cx| hint(text.clone(), window, cx))
-                .child(Icon::new(icon).size(theme::ui(18.)));
-            div()
-                .flex_1()
-                .flex()
-                .justify_end()
-                .child(mark)
-                .into_any_element()
-        });
-        let toolbar_row = div()
-            .h(theme::ui(BAR))
-            .flex_none()
-            .px_3()
-            .gap(theme::ui(gap))
-            .flex()
-            .items_center()
-            .child(
-                div()
-                    .id("sessions")
-                    // In a wide font it gives its room to who has control.
-                    .map(|button| match compact {
-                        true => button.min_w_0().truncate(),
-                        false => button.flex_none(),
-                    })
-                    .px(theme::ui(inset))
-                    .py_1()
-                    .rounded_sm()
-                    .bg(rgb(0x465269))
-                    .cursor_pointer()
-                    .map(tab_stop)
-                    .on_click(cx.listener(|view, _, window, cx| {
-                        view.leave_for(None, window, cx);
-                    }))
-                    .map(|button| match width < theme::ui(ARROW_BELOW) {
-                        true => button
-                            .role(gpui::Role::Button)
-                            .aria_label("Sessions")
-                            .tooltip(|window, cx| hint("Sessions".into(), window, cx))
-                            .child(Icon::new(IconName::ArrowLeft).size(theme::ui(18.))),
-                        false => button.child("Sessions"),
-                    }),
-            )
-            .children((!ended).then(|| {
-                div()
-                    .id("control")
-                    .flex_none()
-                    .px(theme::ui(inset))
-                    .py_1()
-                    .rounded_sm()
-                    .bg(rgb(if enabled { 0x375d8c } else { 0x465269 }))
-                    .tooltip(move |window, cx| {
-                        hint(format!("{label} ({CONTROL_KEYS})").into(), window, cx)
-                    })
-                    .when(enabled, |button| {
-                        button.cursor_pointer().map(tab_stop).on_click(cx.listener(
-                            |view, _, window, cx| {
-                                view.change_control(window, cx);
-                            },
-                        ))
-                    })
-                    .child(label)
-            }))
-            .children((self.chromium && !ended).then(|| {
-                Button::new("pick-clip")
-                    .ghost()
-                    .small()
-                    .icon(IconName::Video)
-                    .accessibility_label("Pick element to record")
-                    // The button wraps no tooltip, and the smallest window
-                    // has no room for this one in a line.
-                    .tooltip(if driving {
-                        "Hand back control before picking"
-                    } else {
-                        "Pick an element to record\nprivately for up to 60 seconds"
-                    })
-                    .disabled(!self.can_pick(cx) || self.annotating())
-                    .on_click(cx.listener(|view, _, _, cx| view.record(cx)))
-            }))
-            .children((self.chromium && !ended).then(|| self.annotate_button(cx)))
-            .children((self.chromium).then(|| self.notes_button(cx)))
-            .child(status_icon.unwrap_or_else(|| {
-                div()
-                    .min_w_0()
-                    .flex_1()
-                    .truncate()
-                    .text_sm()
-                    .line_height(theme::ui(16.))
-                    .child(way_out(status))
-                    .into_any_element()
-            }))
-            // The strip under it marks the watched tab.
-            .children((!compact).then(|| {
-                div()
-                    .max_w(theme::ui(130.))
-                    .truncate()
-                    .text_sm()
-                    .child(format!("Tab {}", self.tab.0))
-            }));
         let notes_need_room = self.notes_need_room(window);
-        let toolbar = div()
+        let notices = div()
             .flex()
             .flex_col()
             .flex_none()
+            .pt_2()
             .bg(rgb(0x263346))
             .text_color(rgb(0xf1f5f9))
             // Over the page, which would follow its area's size.
-            .when(own, |toolbar| {
-                toolbar
-                    .occlude()
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .right_0()
-                    .pt_2()
-            })
-            .children((!own).then_some(toolbar_row))
-            .when(!notes_need_room && !own, |toolbar| {
-                toolbar
-                    .child(
-                        div()
-                            .flex()
-                            .flex_none()
-                            .children(self.server_mark())
-                            .child(div().flex_1().min_w_0().child(self.strip_row(cx))),
-                    )
-                    .child(self.address_row(window, cx))
+            .when(own, |notices| {
+                notices.occlude().absolute().top_0().left_0().right_0()
             })
             .children(notice.map(|(notice, message)| {
                 div()
@@ -2727,30 +2485,12 @@ impl Render for WatchWindow {
                     .gap_1()
                     .px_3()
                     .pb_2()
-                    .child(
-                        div()
-                            .id("notice")
-                            .flex_1()
-                            .min_w_0()
-                            .text_sm()
-                            .line_height(theme::ui(18.))
-                            .map(|notice| match notes_need_room {
-                                true => notice.truncate().tooltip({
-                                    let message = message.clone();
-                                    move |window, cx| hint(message.clone().into(), window, cx)
-                                }),
-                                false => notice
-                                    .max_h(theme::ui(54.))
-                                    .overflow_y_scroll()
-                                    .whitespace_normal(),
-                            })
-                            .child(message.clone()),
-                    )
+                    .child(notice_text("notice", message.clone().into(), notes_need_room).flex_1())
                     .children((notice != Notice::Waiting).then(|| {
                         // A press closes no notice that came in place of the
                         // one it began on.
                         let asked = self.control.transition;
-                        let target = self.hand_back_offer.as_ref().map(|tab| &tab.id);
+                        let target = self.hand_back_offer.as_ref().map(Target::key);
                         let id = SharedString::from(format!(
                             "close-notice-{asked}-{target:?}-{message}"
                         ));
@@ -2768,11 +2508,14 @@ impl Render for WatchWindow {
                             .child(close)
                     }))
             }))
-            .children(offer.map(|tab| {
-                let target = tab.id.clone();
+            .children(offer.map(|target| {
+                let label = self.offer_label(target);
+                let target = target.clone();
                 div().px_3().pb_2().flex().child(
                     div()
-                        .id("hand-back-and-watch")
+                        // By its target: a press goes nowhere else.
+                        .id(SharedString::from(format!("hand-back-{}", target.key())))
+                        .debug_selector(|| "hand-back-and-watch".to_owned())
                         .min_w_0()
                         .truncate()
                         .px_2()
@@ -2782,15 +2525,22 @@ impl Render for WatchWindow {
                         .bg(rgb(0x375d8c))
                         .cursor_pointer()
                         .on_click(cx.listener(move |view, _, window, cx| {
-                            // Control can end between the press and this
-                            // click, which would then take it.
-                            if view.control.driving {
+                            // Control can have ended since the last drawing,
+                            // and this click would take it.
+                            if view.offers(&target) {
                                 view.after_hand_back = Some(target.clone());
                                 view.change_control(window, cx);
                             }
                         }))
-                        .child(format!("Hand back and watch {}", tab.label)),
+                        .child(label),
                 )
+            }))
+            // Last: what it says beside goes on where it was.
+            .children(session_ends.then(|| {
+                let short = notes_need_room || notice_shown && self.is_low(window);
+                let text = notice_text("session-ends", ENDS_SOON.into(), short);
+                let text = text.debug_selector(|| "session-ends".to_owned());
+                div().px_3().pb_2().child(text)
             }));
         // Else Tab goes around the window's own buttons. The page is one of its
         // stops while the person has something to do there.
@@ -2798,9 +2548,10 @@ impl Render for WatchWindow {
         let page_keys = self.page_takes_keys(window) && (own || driving_here);
         let page_stop =
             !own && (driving_here || self.annotating()) && !self.notes_cover_page(window);
+        let notices = (notice_shown || session_ends).then_some(notices);
         let (above, over) = match own {
-            true => (None, notice_shown.then_some(toolbar)),
-            false => (Some(toolbar), None),
+            true => (None, notices),
+            false => (notices, None),
         };
         let page = self.page(window, cx);
         div()
@@ -2811,180 +2562,18 @@ impl Render for WatchWindow {
             .bg(rgb(0x10151d))
             .when(page_keys, |view| view.key_context(RAW_KEYS))
             .track_focus(&self.focus.clone().tab_stop(page_stop))
-            .on_key_up(cx.listener(|view, event: &gpui::KeyUpEvent, _, _| {
-                if event.keystroke.key == "enter" {
-                    view.notes.picker_enter_held = false;
-                }
-                view.dialog_input.key_up(&event.keystroke.key);
-            }))
-            .capture_key_down(cx.listener(|view, event: &gpui::KeyDownEvent, window, cx| {
-                if (event.is_held
-                    && event.keystroke.key == "enter"
-                    && view.notes.picker_enter_held)
+            .on_key_up(cx.listener(|view, event, _, _| view.key_up(event)))
+            .capture_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
+                if (event.is_held && event.keystroke.key == "enter" && view.notes.picker_enter_held)
                     || view.switch_note_keys(event, window, cx)
-                    || view.switch_control(event, window, cx)
                 {
                     cx.stop_propagation();
                 }
             }))
-            .on_key_down(cx.listener(|view, event: &gpui::KeyDownEvent, window, cx| {
-                if let Some(forward) = strip::shortcut(&event.keystroke) {
-                    cx.stop_propagation();
-                    let tabs = view.tabs.as_deref().unwrap_or_default();
-                    // A notice moves the page, so not under a press in it.
-                    if !event.is_held
-                        && view.press.is_none()
-                        && let Some(tab) = strip::neighbor(tabs, &view.tab.0, forward).cloned()
-                    {
-                        view.switch_to(&tab, window, cx);
-                    }
-                    return;
-                }
-                if view.notes.has_keys(window, cx) {
-                    return;
-                }
-                if view.annotating() && event.keystroke.key == "escape" {
-                    cx.stop_propagation();
-                    view.cancel_pick(window, cx);
-                    return;
-                }
-                if event.keystroke.key == "escape"
-                    && !view.control.driving
-                    && view.notes.cancel_link(cx)
-                {
-                    cx.stop_propagation();
-                    return;
-                }
-                // From a button of the window, only the window's own shortcuts
-                // work, and Escape for what is open over the page.
-                let closes = event.keystroke.key == "escape"
-                    && (view.control.dialog.is_some()
-                        || view.popup.is_some()
-                        || view.control.opening);
-                if !view.page_takes_keys(window)
-                    && !closes
-                    && !(view.can_drive() && address::shortcut(&event.keystroke).is_some())
-                {
-                    return;
-                }
-                if view.annotating()
-                    && view.focus.is_focused(window)
-                    && let Some(KeyInput::Drive(input)) = key_input(&event.keystroke)
-                    && matches!(&input, DriveInput::Key { key } if crate::watched_notes::pick_key(key))
-                {
-                    if event.keystroke.key != "enter" {
-                        view.point(input);
-                    } else if !event.is_held {
-                        view.notes.picker_enter_held = true;
-                        view.point(input);
-                    }
-                    cx.stop_propagation();
-                    return;
-                }
-                if view.control.dialog.is_some() {
-                    view.dialog_key_down(event, cx);
-                    return;
-                }
-                if view.popup.is_some() {
-                    view.popup_key_down(event, cx);
-                    return;
-                }
-                if view.can_drive()
-                    && let Some(shortcut) = address::shortcut(&event.keystroke)
-                {
-                    cx.stop_propagation();
-                    match shortcut {
-                        _ if event.is_held => {}
-                        Shortcut::EditAddress => {
-                            // Where the field takes the keys from.
-                            view.focus.focus(window, cx);
-                            view.edit_address(cx);
-                        }
-                        Shortcut::Go(input) => view.go(input, cx),
-                    }
-                    return;
-                }
-                if view.address_bar.edit().is_some() {
-                    view.address_key_down(event, cx);
-                    return;
-                }
-                if view
-                    .dialog_input
-                    .blocks_page_key(&event.keystroke.key, event.is_held)
-                {
-                    cx.stop_propagation();
-                    return;
-                }
-                if view.control.opening && event.keystroke.key == "escape" {
-                    view.stop_loading();
-                    cx.stop_propagation();
-                    return;
-                }
-                if !view.can_reach_page() {
-                    if view.link.own.is_some() {
-                        view.take_own();
-                    }
-                    return;
-                }
-                // Windows reports AltGr as Ctrl and Alt, so its characters
-                // look like chords.
-                if event.prefer_character_input {
-                    return;
-                }
-                let after_sequence =
-                    std::mem::replace(&mut view.in_sequence, in_sequence(&event.keystroke));
-                // The input method's while it composes, or ends what it
-                // composed for another field, and a focused button's of the
-                // window.
-                let types = view.composer.marked().is_empty()
-                    && !view.composing_in.left_behind(view.field())
-                    && view.focus.is_focused(window);
-                if is_space(&event.keystroke) && !types {
-                    return;
-                }
-                if types
-                    && !after_sequence
-                    && let Some(text) = typed(&event.keystroke, cfg!(windows)) {
-                    // GPUI leaves Shift out of a sign's keystroke.
-                    let shift = event.keystroke.modifiers.shift || window.modifiers().shift;
-                    let key = Press {
-                        key: true,
-                        shift,
-                        ..Press::default()
-                    };
-                    view.input_with(DriveInput::Text { text }, key);
-                    cx.stop_propagation();
-                    return;
-                }
-                match key_input(&event.keystroke) {
-                    Some(KeyInput::Drive(input)) => view.input(input),
-                    Some(KeyInput::Copy { cut }) => {
-                        let after_copy = view.copies_pending != 0;
-                        let copy = Command::Copy {
-                            cut,
-                            after_copy,
-                            done: CopyDone::default(),
-                        };
-                        if view.send.send(copy).is_ok() {
-                            view.copies_pending += 1;
-                        }
-                    }
-                    Some(KeyInput::Paste) => {
-                        let fallback = cx.read_from_clipboard().and_then(|item| item.text());
-                        view.send
-                            .send(Command::Paste {
-                                held: fallback,
-                                after_copy: view.copies_pending != 0,
-                            })
-                            .ok();
-                    }
-                    None => return,
-                }
-                cx.stop_propagation();
-            }))
+            .on_key_down(cx.listener(Self::key_down))
             .children(above)
             .children(self.recording.read(cx).is_open().then(|| {
-                // It scrolls where the toolbar leaves it too little room.
+                // It scrolls where the window leaves it too little room.
                 div()
                     .id("recording")
                     .min_h_0()
@@ -2993,27 +2582,28 @@ impl Render for WatchWindow {
             }))
             .children(self.lost_notes(cx))
             .child(self.with_notes(page, window, cx))
-            .children(self.capture_viewer())
             .children(over)
             .children(self.low_files_card(window, cx))
     }
 }
 
-/// Tab reaches `button`, and only Tab: a press leaves the keys to the page.
-fn tab_stop(button: Stateful<Div>) -> Stateful<Div> {
-    button
-        .role(gpui::Role::Button)
-        .tab_index(0)
-        .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
-        .focus(|style| {
-            style.shadow(vec![BoxShadow {
-                color: rgb(0xf1f5f9).into(),
-                offset: point(px(0.), px(0.)),
-                blur_radius: px(0.),
-                spread_radius: px(2.),
-                inset: false,
-            }])
-        })
+/// What the notices over a page say. `short`: in one line.
+fn notice_text(id: &'static str, text: SharedString, short: bool) -> gpui::Stateful<gpui::Div> {
+    let notice = div()
+        .id(id)
+        .min_w_0()
+        .text_sm()
+        .line_height(theme::ui(18.))
+        .child(text.clone());
+    match short {
+        true => notice
+            .truncate()
+            .tooltip(move |window, cx| hint(text.clone(), window, cx)),
+        false => notice
+            .max_h(theme::ui(54.))
+            .overflow_y_scroll()
+            .whitespace_normal(),
+    }
 }
 
 /// A tooltip that stays inside the window. Text the window is too low for
@@ -3035,40 +2625,6 @@ fn hint(text: SharedString, window: &mut Window, cx: &mut App) -> AnyView {
             .child(text.clone())
     };
     Tooltip::element(hint).build(window, cx)
-}
-
-/// Who has control of the tab.
-fn holder(driving: bool) -> &'static str {
-    if driving {
-        "Human control"
-    } else {
-        "Agent control"
-    }
-}
-
-/// `status`, with the keys that hand back while Tab stays in the page.
-fn way_out(status: &'static str) -> SharedString {
-    if status == holder(true) {
-        format!("{status} · {CONTROL_KEYS} hands back").into()
-    } else {
-        status.into()
-    }
-}
-
-/// The icon for who has control and what it says, with `status` when that
-/// tells of something else.
-fn status_mark(driving: bool, status: &str) -> (IconName, SharedString) {
-    let holder = holder(driving);
-    let icon = if driving {
-        IconName::User
-    } else {
-        IconName::Bot
-    };
-    if status == holder {
-        (icon, way_out(holder))
-    } else {
-        (icon, format!("{holder}. {status}").into())
-    }
 }
 
 /// The page, drawn where [`point_on_frame`] looks for it. In the flow the
@@ -3270,16 +2826,31 @@ mod tests {
             tasks: runtime.handle().clone(),
             svg: cx.update(|cx| cx.svg_renderer()),
         };
-        let mut watched = None;
+        let (endpoint, tasks, svg) = (link.home.clone(), link.tasks.clone(), link.svg.clone());
+        let first = Some(Target::Tab(link.into(), Tab("t1".into())));
         let (_, window) = cx.add_window_view(|window, cx| {
-            let view = cx.new(|cx| WatchWindow::new(link, Tab("t1".into()), window, cx));
-            watched = Some(view.clone());
+            let view =
+                cx.new(|cx| BrowserWindow::new(endpoint, tasks, svg, first, None, window, cx));
             Root::new(view, window, cx)
         });
         // Dropping it here would end tasks of the window still open.
         std::mem::forget(runtime);
         window.simulate_resize(size(px(420.), px(260.)));
+        let watched = frame(window).read_with(window, |view, _| view.agent().cloned());
         (watched.unwrap(), window)
+    }
+
+    /// The frame around what the window shows.
+    pub(super) fn frame(cx: &mut VisualTestContext) -> Entity<BrowserWindow> {
+        cx.update(|window, cx| {
+            let root = window.root::<Root>().flatten().unwrap();
+            shown(root.into(), cx).expect("another screen")
+        })
+    }
+
+    /// Another tab of the watched session.
+    pub(super) fn beside(view: &WatchWindow, id: &str) -> Target {
+        Target::Tab(view.link.clone().into(), Tab(id.into()))
     }
 
     pub(super) fn empty_page(cx: &mut TestAppContext) -> Arc<RenderImage> {
@@ -3322,6 +2893,7 @@ mod tests {
         view.update_in(cx, |view, window, cx| {
             view.link.own = Some(own::Unsent::default());
             view.attach(connection, window, cx);
+            view.lay_out(view.page_bounds.get().size);
             cx.notify();
         });
         let wait = |cx: &mut VisualTestContext, millis| {
@@ -3385,53 +2957,16 @@ mod tests {
         assert_eq!(views(), 0, "an agent's tab keeps its size");
     }
 
-    #[gpui::test]
-    fn the_smallest_window_says_who_has_control(cx: &mut TestAppContext) {
-        let (view, cx) = watching(cx);
-        for driving in [false, true] {
-            view.update_in(cx, |view, window, cx| {
-                view.chromium = true;
-                view.update_control(asked(driving), window);
-                cx.notify();
-            });
-            cx.run_until_parked();
-            let status = cx.debug_bounds("status").unwrap();
-            assert!(status.size.width >= theme::ui(18.), "{status:?}");
-            assert!(status.right() <= px(420.), "{status:?}");
-        }
-        cx.update(|_, cx| theme::set_interface_size(100, cx));
-        cx.run_until_parked();
-        assert!(cx.debug_bounds("status").is_none(), "in words");
-    }
-
     #[test]
-    fn the_icon_names_who_has_control_whatever_the_tab_does() {
-        let text = |driving, status| status_mark(driving, status).1;
-        let driving = "Human control · Ctrl+Alt+H hands back";
-        assert_eq!(text(true, "Human control"), driving);
-        assert_eq!(text(false, "Agent control"), "Agent control");
-        let opening = text(true, "Opening the page…");
-        assert_eq!(opening, "Human control. Opening the page…");
-    }
-
-    #[gpui::test]
-    fn an_open_tooltip_never_names_who_had_control_before(cx: &mut TestAppContext) {
-        let (view, cx) = watching(cx);
-        let control = |cx: &mut VisualTestContext, driving| {
-            view.update_in(cx, |view, window, cx| {
-                view.update_control(asked(driving), window);
-                cx.notify();
-            });
-            cx.run_until_parked();
-        };
-        control(cx, false);
-        let icon = cx.debug_bounds("status").unwrap().center();
-        cx.simulate_mouse_move(icon, None, Modifiers::none());
-        cx.executor().advance_clock(Duration::from_secs(1));
-        cx.run_until_parked();
-        assert!(cx.debug_bounds("hint").is_some());
-        control(cx, true);
-        assert!(cx.debug_bounds("hint").is_none());
+    fn only_the_newest_loads_failure_shows() {
+        let mut loads = Loads::default();
+        assert_eq!([loads.next(), loads.next()], [1, 2]);
+        loads.failed(&(1, "Could not find a.test.".into()));
+        assert_eq!(loads.error(), None);
+        loads.failed(&(2, "Could not find b.test.".into()));
+        assert_eq!(loads.error(), Some("Could not find b.test."));
+        loads.reset();
+        assert_eq!((loads.error(), loads.count), (None, 2));
     }
 
     #[gpui::test]
@@ -3465,8 +3000,8 @@ mod tests {
         let (view, cx) = watching(cx);
         view.update_in(cx, |view, window, cx| {
             view.update_control(asked(true), window);
-            view.strip_notice = Some("Hand back control before watching another tab.");
-            view.hand_back_offer = Some(StripTab::new("t2", "Another tab", ""));
+            view.stay_notice = Some("Hand back control before watching another tab.");
+            view.hand_back_offer = Some(beside(view, "t2"));
             cx.notify();
         });
         cx.run_until_parked();
@@ -3486,10 +3021,10 @@ mod tests {
         let (view, cx) = watching(cx);
         view.update_in(cx, |view, window, cx| {
             view.end("The tab was closed.".into(), window, cx);
-            view.strip_notice = Some(UNSAVED_CLIP);
+            view.stay_notice = Some(UNSAVED_CLIP);
             let shown = |view: &WatchWindow| view.notice().map(|(notice, _)| notice);
-            assert_eq!(shown(view), Some(Notice::Strip));
-            view.close_notice(Notice::Strip, cx);
+            assert_eq!(shown(view), Some(Notice::Stay));
+            view.close_notice(Notice::Stay, cx);
             assert_eq!(shown(view), Some(Notice::Ended));
             view.close_notice(Notice::Ended, cx);
             assert_eq!(shown(view), None);
@@ -3504,8 +3039,8 @@ mod tests {
         let offer = |cx: &mut VisualTestContext, id: &str| {
             view.update_in(cx, |view, window, cx| {
                 view.update_control(asked(true), window);
-                view.strip_notice = Some("Hand back control before watching another tab.");
-                view.hand_back_offer = Some(StripTab::new(id, "Another tab", ""));
+                view.stay_notice = Some("Hand back control before watching another tab.");
+                view.hand_back_offer = Some(beside(view, id));
                 cx.notify();
             });
             cx.run_until_parked();
@@ -3544,40 +3079,6 @@ mod tests {
         view.update(cx, |view, cx| view.close_notice(Notice::Control, cx));
         control.error = Some("The browser service is gone.".into());
         assert_eq!(shown(cx, &control), Some(Notice::Control), "another error");
-    }
-
-    #[gpui::test]
-    fn the_strip_opens_and_resizes_with_the_watched_tab_in_sight(cx: &mut TestAppContext) {
-        let (view, cx) = watching(cx);
-        let tabs = |ids: &[&str]| {
-            let tab = |id: &&str| StripTab::new(id, "A page with a title", "");
-            Some(ids.iter().map(tab).collect::<Vec<_>>())
-        };
-        let in_sight = |cx: &mut VisualTestContext, width: f32| {
-            cx.run_until_parked();
-            let label = cx.debug_bounds("watched-tab").unwrap();
-            label.left() >= px(0.) && label.right() <= px(width)
-        };
-        let start = point(px(0.), px(0.));
-        // Tabs can close before the window draws the first list.
-        view.update(cx, |view, cx| {
-            view.show_tabs(tabs(&["t2", "t3", "t4", "t5", "t1"]));
-            view.show_tabs(tabs(&["t3", "t4", "t5", "t1"]));
-            cx.notify();
-        });
-        assert!(in_sight(cx, 420.));
-        // A window can open wide and get its real size after the list.
-        for width in [1200., 420.] {
-            cx.simulate_resize(size(px(width), px(260.)));
-            assert!(in_sight(cx, width), "{width}");
-        }
-        // A later list leaves the strip where the person scrolled it.
-        view.update(cx, |view, cx| {
-            view.strip_scroll.set_offset(start);
-            view.show_tabs(tabs(&["t3", "t4", "t5", "t1", "t6"]));
-            cx.notify();
-        });
-        assert!(!in_sight(cx, 420.));
     }
 
     #[gpui::test]
@@ -3737,6 +3238,7 @@ mod tests {
 
     #[test]
     fn notice_moves_the_drawn_frame_and_its_pointer_coordinates_together() {
+        const BAR: f32 = 42.;
         let viewport = size(px(420.), px(260.));
         let css = [800., 400.];
         let frame_bounds = |toolbar_height| {
@@ -4112,36 +3614,6 @@ mod tests {
         assert!(!press.lost(None));
         press.other_button_released = false;
         assert!(press.lost(None));
-    }
-
-    /// The tabs stay listed after the watch ended, so nobody asked for it.
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn after_a_refused_sign_in_the_tabs_ask_nobody() {
-        let dir = tempfile::tempdir().unwrap();
-        let log = dir.path().join("log");
-        let refuses = format!(
-            "echo >> '{}'; echo 'debug1: SSH2_MSG_SERVICE_ACCEPT received' >&2; exit 255",
-            log.display()
-        );
-        let server = RemoteEndpoint::new("devbox").unwrap();
-        let server = server.with_ssh("/bin/sh", ["-c", &refuses]);
-        let (updates, listed) = watch::channel(None);
-        let polling = tokio::spawn(poll_tabs(server.into(), "w1".into(), updates));
-        let starts = || std::fs::read_to_string(&log).map_or(0, |log| log.lines().count());
-        let asks = async {
-            while starts() == 0 {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        };
-        let asked = timeout(Duration::from_secs(10), asks).await;
-        asked.expect("it asks once");
-        // It reads the tabs of a server that is off every one to eight seconds.
-        tokio::time::sleep(Duration::from_secs(4)).await;
-        assert_eq!(starts(), 1);
-        drop(listed);
-        let ended = timeout(Duration::from_secs(10), polling).await;
-        ended.expect("it ends with the window").unwrap();
     }
 
     #[test]

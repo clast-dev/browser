@@ -18,9 +18,9 @@ use gpui_kit_assets::IconName;
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 
-use super::home::{HomeWindow, NO_ANSWER, NOT_RUNNING, OTHER_STATE_DIR, Selected, failure};
-use super::own_window::OwnWindow;
-use super::{content_width, replace_view};
+use super::browser_window::Back;
+use super::content_size;
+use super::session_list::{NO_ANSWER, NOT_RUNNING, OTHER_STATE_DIR, failure};
 use crate::sessions::POLL_EVERY;
 use crate::settings::Section;
 use crate::settings_search::{Entry, Target};
@@ -93,14 +93,6 @@ pub(super) fn offers(entry: &Entry) -> bool {
     OFFER.has(entry)
 }
 
-/// Where the screen was opened, and where closing it goes.
-pub(super) enum Back {
-    /// The session marked in the list.
-    Sessions(Option<Selected>),
-    /// Opened for a setting, if there is one, from the person's own tabs.
-    OwnTabs(Option<&'static Entry>),
-}
-
 /// What the window learns of the service's settings.
 #[derive(Debug)]
 enum Read {
@@ -163,6 +155,8 @@ pub(super) struct SettingsWindow {
     tasks: tokio::runtime::Handle,
     svg: SvgRenderer,
     back: Back,
+    /// The setting it opens at.
+    entry: Option<&'static Entry>,
     /// Why nobody knows which saved values the service uses, or why there
     /// are no settings.
     message: Option<SharedString>,
@@ -204,9 +198,16 @@ impl SettingsWindow {
             tasks,
             svg,
             back,
+            entry: None,
             message: None,
             _listener: listener,
         }
+    }
+
+    /// Opens it at `entry`.
+    pub fn at(mut self, entry: Option<&'static Entry>) -> Self {
+        self.entry = entry;
+        self
     }
 
     fn take(&mut self, read: Read, window: &mut Window, cx: &mut Context<Self>) {
@@ -249,7 +250,7 @@ impl SettingsWindow {
         })
         .detach();
         cx.observe(&view, |_, _, cx| cx.notify()).detach();
-        if let Back::OwnTabs(Some(entry)) = self.back {
+        if let Some(entry) = self.entry {
             view.update(cx, |view, cx| view.jump(entry, window, cx));
         }
         self.view = Some(view.clone());
@@ -267,24 +268,13 @@ impl SettingsWindow {
 
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (endpoint, tasks) = (self.endpoint.clone(), self.tasks.clone());
-        let svg = self.svg.clone();
-        match &self.back {
-            Back::Sessions(selected) => {
-                let selected = selected.clone();
-                replace_view(window, cx, |window, cx| {
-                    HomeWindow::new(endpoint, tasks, svg, selected, window, cx)
-                });
-            }
-            Back::OwnTabs(_) => replace_view(window, cx, |window, cx| {
-                OwnWindow::new(endpoint, tasks, svg, false, window, cx)
-            }),
-        }
+        (self.back).open(endpoint, tasks, self.svg.clone(), window, cx);
     }
 }
 
 impl Render for SettingsWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let collapsed = content_width(window) < theme::ui(NAMES_SECTIONS);
+        let collapsed = content_size(window).width < theme::ui(NAMES_SECTIONS);
         let parts = self.view.clone().map(|view| {
             view.update(cx, |view, cx| {
                 (
@@ -348,10 +338,7 @@ impl Render for SettingsWindow {
                             .ghost()
                             .small()
                             .icon(IconName::Close)
-                            .tooltip(match self.back {
-                                Back::Sessions(_) => "Back to sessions (Ctrl+,)",
-                                Back::OwnTabs(_) => "Back to your tabs (Ctrl+,)",
-                            })
+                            .tooltip(format!("{} (Ctrl+,)", self.back.label()))
                             .tooltip_placement(Placement::Bottom)
                             .accessibility_label("Close settings")
                             .on_click(cx.listener(|host, _, window, cx| {
@@ -403,6 +390,7 @@ mod tests {
     use gpui_component::Root;
     use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 
+    use super::super::browser_window::BrowserWindow;
     use super::super::shown;
     use super::*;
 
@@ -415,7 +403,7 @@ mod tests {
         }
     }
 
-    /// The start screen of a window whose service never answers: nothing
+    /// The start page of a window whose service never answers: nothing
     /// drives the runtime.
     fn home(cx: &mut TestAppContext, state: &Path) -> gpui::AnyWindowHandle {
         cx.update(crate::ui::init);
@@ -426,7 +414,8 @@ mod tests {
         let svg = cx.update(|cx| cx.svg_renderer());
         let window = cx.add_window(|window, cx| {
             let tasks = runtime.handle().clone();
-            let view = cx.new(|cx| HomeWindow::new(endpoint, tasks, svg, None, window, cx));
+            let view =
+                cx.new(|cx| BrowserWindow::new(endpoint, tasks, svg, None, None, window, cx));
             Root::new(view, window, cx)
         });
         // Its handle outlives this function.

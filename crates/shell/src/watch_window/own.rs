@@ -24,7 +24,7 @@ use tokio::task::JoinSet;
 use tokio::time::{Instant, timeout};
 
 use super::files::{self, Answer, Files, News};
-use super::home::{NO_ANSWER, failure};
+use super::session_list::{NO_ANSWER, failure};
 use crate::sessions::SessionKey;
 use crate::{Action, ActionError, Frame, Session, SessionEvent, TabCommand};
 
@@ -53,11 +53,22 @@ static WORKSPACES: Mutex<Vec<SessionKey>> = Mutex::new(Vec::new());
 /// A worker that runs has one, and a workspace to end.
 static WORKERS: LazyLock<watch::Sender<()>> = LazyLock::new(watch::Sender::default);
 
+/// Held from before a workspace is made until [`WORKSPACES`] has it.
+static MAKING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// Whether `session` holds the person's own tabs. A restarted service gives
 /// the id to another session, made at another time.
-pub(super) fn is_own(session: &SessionInfo) -> bool {
+fn is_own(session: &SessionInfo) -> bool {
     let own = WORKSPACES.lock().unwrap_or_else(PoisonError::into_inner);
     own.iter().any(|own| is(session, own))
+}
+
+/// `listed` without the person's own workspaces, also one that was made just
+/// before the service listed them.
+pub(super) async fn agents_only(mut listed: Vec<SessionInfo>) -> Vec<SessionInfo> {
+    drop(timeout(END_WITHIN, MAKING.lock()).await);
+    listed.retain(|session| !is_own(session));
+    listed
 }
 
 fn hide(own: &SessionKey) {
@@ -450,9 +461,19 @@ impl OwnTabs {
         cx.notify();
     }
 
+    /// Whether there is a workspace, or one on its way.
+    pub fn is_started(&self) -> bool {
+        self.asks.is_some()
+    }
+
+    /// Whether the person has tabs, or one on its way.
+    pub fn has_tabs(&self) -> bool {
+        !self.frame.tabs().is_empty() || self.is_opening() || self.arrival.is_some()
+    }
+
     /// Makes the workspace, unless there is one or it is on its way. It starts
     /// the service, but no browser.
-    pub fn start(&mut self, cx: &mut Context<Self>) {
+    fn start(&mut self, cx: &mut Context<Self>) {
         if self.asks.is_some() {
             return;
         }
@@ -469,10 +490,6 @@ impl OwnTabs {
             }
         });
         self.asks = Some(asks);
-        // A window yet to hear of a failed open says why it failed.
-        if self.arrival != Some(None) {
-            self.error = None;
-        }
         self._listener = Some(cx.spawn(async move |this, cx| {
             while let Some(told) = told.recv().await {
                 if this.update(cx, |own, cx| own.take(told, cx)).is_err() {
@@ -596,11 +613,13 @@ async fn serve(
         kept.end(&endpoint).await;
     }
     let why = |error: Error| failure(&error, &endpoint);
+    let making = MAKING.lock().await;
     let (own, person) = make(&endpoint).await.map_err(why)?;
     if let Some(kept) = &mut kept {
         kept.write(&own);
     }
     hide(&own);
+    drop(making);
     // Before the first tab: a page asks nobody while no app is there.
     let app = files::attach(&person, &own.id).await;
     let (hear, news) = mpsc::unbounded_channel();

@@ -135,7 +135,7 @@ impl WatchWindow {
                     if !empty
                         && frame.revision == self.input_revision.get()
                         && self.pending.is_none()
-                        && self.address_bar.edit().is_none()
+                        && self.focus.is_focused(window)
                         && self.ended.is_none() =>
                 {
                     self.composer.cancel();

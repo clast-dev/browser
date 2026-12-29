@@ -1,39 +1,20 @@
-//! The window's start screen: the shared view of the agents' sessions, those
-//! that wait for the person first, and under it the servers the person added
-//! with theirs. Choosing one watches it.
-//!
-//! The two do not depend on each other: a server can be used while this
-//! computer's service is stopped, and the reverse.
+//! What the sidebar's list of this computer's sessions shows: the service's
+//! answers, and the person's changes on their way to it.
 
 use std::io::ErrorKind;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use clast_browser_os::local;
-use clast_browser_sdk::{Client, Endpoint, Error, SessionInfo, Stats, Tab};
-use gpui::{
-    Context, Entity, FocusHandle, KeyDownEvent, Modifiers, ScrollHandle, SharedString,
-    Subscription, SvgRenderer, Task, Window, div, prelude::*,
-};
-use gpui_component::{
-    Sizable as _,
-    button::{Button, ButtonVariants as _},
-};
-use gpui_kit_assets::IconName;
+use clast_browser_sdk::{Client, Endpoint, Error, SessionInfo, Stats};
+use gpui::{Context, Task};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 
-use super::history::HistoryWindow;
-use super::own;
-use super::own_window::OwnWindow;
-use super::settings::{Back, SettingsWindow};
-use super::strip::next_poll;
-use super::usage::UsageWindow;
-use super::{Link, WatchWindow, connect_driver, content_width, hint, replace_view};
-use crate::sessions::{Change, POLL_EVERY, SessionKey, lost};
-use crate::ui::servers::{Chosen, ServerTab, ServersEvent, ServersView, app_servers};
-use crate::ui::sessions::{Hint, Layout, SessionsEvent, SessionsView, neighbor};
-use crate::ui::{RAW_KEYS, scrollbar, theme};
+use super::browser_window::BrowserWindow;
+use super::session_tabs::next_poll;
+use super::{connect_driver, own};
+use crate::sessions::{Change, POLL_EVERY, lost};
 use crate::usage::sample_stats;
 use crate::watched_input::connection_message;
 
@@ -46,20 +27,6 @@ const RECONNECTED: &str = "The connection to the browser service was lost. Try a
 
 /// How long the service may take for its stats or one change.
 const ANSWER_WITHIN: Duration = Duration::from_secs(5);
-
-/// The height of the name over this computer's sessions.
-const HEADING: f32 = 32.;
-/// A window narrower than this has an icon for Add server.
-const WORDS_FROM: f32 = 560.;
-
-/// What the keys chose in the list, or the person comes back from.
-#[derive(Clone, Debug, PartialEq)]
-pub(super) enum Selected {
-    /// A session on this computer.
-    Here(SessionKey),
-    /// A server, or a session on it.
-    There(Chosen),
-}
 
 /// Why there is no list, for the person.
 pub(super) fn failure(error: &Error, endpoint: &Endpoint) -> String {
@@ -89,7 +56,7 @@ type Listing = Result<Vec<SessionInfo>, String>;
 /// Numbers the connections to the service. A session's id means the same
 /// session only on the connection that listed it: a restarted service gives
 /// the ids to others.
-type Connection = u64;
+pub(super) type Connection = u64;
 
 enum Update {
     /// The sessions, from this connection.
@@ -101,10 +68,10 @@ enum Update {
     Changed(Change, Option<String>),
 }
 
-/// Reads the sessions while the start screen is open, and asks the service
-/// for the person's changes in their order. It starts no service; one from
+/// Reads the sessions while the window is open, and asks the service for the
+/// person's changes in their order. It starts no service; one from
 /// `install-service` starts on the connection. A change asked for before the
-/// screen went still reaches the service.
+/// window went still reaches the service.
 async fn serve_sessions(
     endpoint: Endpoint,
     mut asked: mpsc::UnboundedReceiver<(Connection, Change)>,
@@ -148,7 +115,7 @@ async fn serve_sessions(
         .await;
         wait = next_poll(wait, matches!(listed, Ok(Ok(_))));
         let listing = match listed {
-            Ok(Ok(sessions)) => Ok(sessions),
+            Ok(Ok(sessions)) => Ok(own::agents_only(sessions).await),
             Ok(Err(error)) => {
                 client = None;
                 Err(failure(&error, &endpoint))
@@ -176,7 +143,7 @@ async fn serve_sessions(
     }
 }
 
-/// Reads what the sessions cost while the start screen is open.
+/// Reads what the sessions cost while the window is open.
 async fn poll_stats(endpoint: Endpoint, updates: mpsc::UnboundedSender<Update>) {
     let mut ticks = tokio::time::interval(POLL_EVERY);
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -192,480 +159,78 @@ async fn poll_stats(endpoint: Endpoint, updates: mpsc::UnboundedSender<Update>) 
     }
 }
 
-pub(super) struct HomeWindow {
-    focus: FocusHandle,
-    endpoint: Endpoint,
-    tasks: tokio::runtime::Handle,
-    svg: SvgRenderer,
-    view: Entity<SessionsView>,
-    servers: Entity<ServersView>,
-    /// Scrolls the sessions here and the servers together.
-    scroll: ScrollHandle,
-    asks: mpsc::UnboundedSender<(Connection, Change)>,
-    /// The connection the shown sessions come from.
-    connection: Connection,
-    /// What to say in place of this computer's sessions.
-    pub(super) message: Option<SharedString>,
-    /// Why the last change did not happen.
-    refused: Option<SharedString>,
-    _events: [Subscription; 2],
-    _listener: Task<()>,
+/// Reads the sessions for as long as the window is open. The last of the two
+/// feeds the answers in.
+pub(super) fn listen(
+    endpoint: &Endpoint,
+    tasks: &tokio::runtime::Handle,
+    cx: &mut Context<BrowserWindow>,
+) -> (mpsc::UnboundedSender<(Connection, Change)>, Task<()>) {
+    let (updates, mut updated) = mpsc::unbounded_channel();
+    let (asks, asked) = mpsc::unbounded_channel();
+    tasks.spawn(poll_stats(endpoint.clone(), updates.clone()));
+    tasks.spawn(serve_sessions(endpoint.clone(), asked, updates));
+    let listener = cx.spawn(async move |this, cx| {
+        while let Some(update) = updated.recv().await {
+            if this.update(cx, |view, cx| view.take(update, cx)).is_err() {
+                break;
+            }
+        }
+    });
+    (asks, listener)
 }
 
-impl HomeWindow {
-    /// `left` is the session the person comes back from. The list marks it
-    /// and the keys go on from it.
-    pub(super) fn new(
-        endpoint: Endpoint,
-        tasks: tokio::runtime::Handle,
-        svg: SvgRenderer,
-        left: Option<Selected>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        window.set_window_title("Clast Browser");
-        let focus = cx.focus_handle();
-        focus.focus(window, cx);
-        let (here, there) = match left {
-            Some(Selected::Here(session)) => (Some(session), None),
-            Some(Selected::There(chosen)) => (None, Some(chosen)),
-            None => (None, None),
-        };
-        let hint: Hint = Rc::new(|text, _, window, cx| hint(text.to_owned().into(), window, cx));
-        let scroll = ScrollHandle::new();
-        let servers = app_servers(endpoint.state_dir.clone(), tasks.clone(), cx);
-        let view = cx.new(|_| {
-            let mut view = SessionsView::new(Layout::Page);
-            view.selected = here;
-            view.scroll = scroll.clone();
-            view.hint = hint.clone();
-            view
-        });
-        let servers = cx.new(|cx| ServersView::for_page(servers, hint, scroll.clone(), there, cx));
-        let server_events =
-            cx.subscribe_in(&servers, window, |home, _, event, window, cx| match event {
-                ServersEvent::Watch(tab) => home.watch_on_server(tab, window, cx),
-                ServersEvent::Closed => {
-                    home.focus.focus(window, cx);
-                    // A server that was just added is chosen alone.
-                    home.choose(home.selected(cx), cx);
-                }
-                // The page says itself what fails, and shows no tab that a
-                // server's end would take along.
-                ServersEvent::Failed(_)
-                | ServersEvent::Removed(_)
-                | ServersEvent::TryAgain(_)
-                | ServersEvent::Opened(_) => {}
-            });
-        let events = cx.subscribe_in(&view, window, |home, _, event, window, cx| match event {
-            // Only a section has the header with these.
-            SessionsEvent::Toggle | SessionsEvent::AddServer => {}
-            SessionsEvent::Watch { session, tab, .. } => home.watch(session, tab, window, cx),
-            SessionsEvent::Ask(change) => {
-                home.refused = None;
-                home.asks.send((home.connection, change.clone())).ok();
-                cx.notify();
-            }
-        });
-        let (updates, mut updated) = mpsc::unbounded_channel();
-        let (asks, asked) = mpsc::unbounded_channel();
-        tasks.spawn(poll_stats(endpoint.clone(), updates.clone()));
-        tasks.spawn(serve_sessions(endpoint.clone(), asked, updates));
-        let listener = cx.spawn(async move |this, cx| {
-            while let Some(update) = updated.recv().await {
-                if this.update(cx, |home, cx| home.take(update, cx)).is_err() {
-                    break;
-                }
-            }
-        });
-        Self {
-            focus,
-            endpoint,
-            tasks,
-            svg,
-            view,
-            servers,
-            scroll,
-            asks,
-            connection: 0,
-            message: Some("Connecting…".into()),
-            refused: None,
-            _events: [events, server_events],
-            _listener: listener,
-        }
+impl BrowserWindow {
+    /// As if the service listed these.
+    #[cfg(test)]
+    pub(super) fn list(&mut self, sessions: Vec<SessionInfo>, cx: &mut Context<Self>) {
+        self.take(Update::Listed(1, Ok(sessions)), cx);
     }
 
     fn take(&mut self, update: Update, cx: &mut Context<Self>) {
+        let sidebar = self.sidebar.clone();
+        let sessions = sidebar.read(cx).sessions().clone();
         match update {
             Update::Listed(connection, listing) => {
-                let (sessions, message) = match listing {
-                    Ok(mut sessions) => {
-                        sessions.retain(|session| !own::is_own(session));
-                        (Some(sessions), None)
-                    }
+                let (list, message) = match listing {
+                    Ok(list) => (Some(list), None),
                     Err(message) => (None, Some(message.into())),
                 };
-                if message.is_some() {
-                    // The message says why nothing works now.
-                    self.refused = None;
-                }
-                self.message = message;
+                sidebar.update(cx, |view, cx| {
+                    if message.is_some() {
+                        // The message says why nothing works now.
+                        view.refused = None;
+                    }
+                    view.message = message;
+                    cx.notify();
+                });
+                let answers = list.is_some();
                 let before = std::mem::replace(&mut self.connection, connection);
-                self.view.update(cx, |view, cx| {
+                sessions.update(cx, |view, cx| {
                     // Stats read while the first one opened stay.
                     if before != 0 && before != connection {
                         view.disconnect(cx);
                     }
-                    view.acts = sessions.is_some();
-                    view.set_list(sessions, cx);
+                    view.acts = answers;
+                    view.set_list(list, cx);
                 });
                 cx.notify();
             }
-            Update::Stats(stats) => self.view.update(cx, |view, cx| {
+            Update::Stats(stats) => sessions.update(cx, |view, cx| {
                 view.show_stats(stats.map(|(stats, at)| (Rc::new(stats), at)), cx);
             }),
-            Update::Changed(change, None) => self.view.update(cx, |view, cx| {
+            Update::Changed(change, None) => sessions.update(cx, |view, cx| {
                 view.done(&change);
                 cx.notify();
             }),
             Update::Changed(change, Some(error)) => {
-                self.view.update(cx, |view, cx| view.failed(&change, cx));
-                self.refused = Some(error.into());
-                cx.notify();
+                sessions.update(cx, |view, cx| view.failed(&change, cx));
+                sidebar.update(cx, |view, cx| {
+                    view.refused = Some(error.into());
+                    cx.notify();
+                });
             }
         }
-    }
-
-    pub(super) fn selected(&self, cx: &gpui::App) -> Option<Selected> {
-        let chosen = self.servers.read(cx).chosen().cloned();
-        let here = || self.view.read(cx).selected.clone().map(Selected::Here);
-        chosen.map(Selected::There).or_else(here)
-    }
-
-    /// Whether the person did nothing since the list opened on `server`.
-    pub(super) fn rests_on(&self, server: &Chosen, cx: &gpui::App) -> bool {
-        self.servers.read(cx).rests_on(server, cx)
-    }
-
-    fn choose(&self, selected: Option<Selected>, cx: &mut Context<Self>) {
-        let (here, there) = match selected {
-            Some(Selected::Here(session)) => (Some(session), None),
-            Some(Selected::There(chosen)) => (None, Some(chosen)),
-            None => (None, None),
-        };
-        self.view.update(cx, |view, cx| view.choose(here, cx));
-        (self.servers).update(cx, |servers, cx| servers.choose(there, cx));
-    }
-
-    /// What the keys can choose, in the order it shows.
-    pub(super) fn stops(&self, cx: &gpui::App) -> Vec<Selected> {
-        let here = self.view.read(cx).stops(cx).into_iter();
-        let there = self.servers.read(cx).stops(cx).into_iter();
-        (here.map(Selected::Here))
-            .chain(there.map(Selected::There))
-            .collect()
-    }
-
-    /// Chooses the next or the previous of this computer's sessions, the
-    /// servers and theirs, around the ends.
-    fn step(&self, forward: bool, cx: &mut Context<Self>) {
-        let mut stops = self.stops(cx);
-        let at = self.selected(cx).and_then(|selected| {
-            let place = |of: &Selected| stops.iter().position(|stop| stop == of);
-            place(&selected).or_else(|| match selected {
-                // A session that is gone leaves the keys at its server.
-                Selected::There(Chosen { server, .. }) => place(&Selected::There(Chosen {
-                    server,
-                    session: None,
-                })),
-                Selected::Here(_) => None,
-            })
-        });
-        if let Some(place) = neighbor(stops.len(), at, forward) {
-            self.choose(Some(stops.swap_remove(place)), cx);
-        }
-    }
-
-    /// Takes back what the person ended last, on whichever computer. Without
-    /// one, as after they left the page and came back, it is the chosen
-    /// session, or the only one that is about to end, of those that show.
-    fn undo_last(&self, cx: &mut Context<Self>) {
-        let mut views = vec![(&self.view, false)];
-        views.extend(self.servers.read(cx).views(cx));
-        let all = views.iter().map(|(view, _)| *view);
-        let last = all.max_by_key(|view| view.read(cx).undo_until());
-        let last = last.filter(|view| view.read(cx).undo_until().is_some());
-        let shown = || views.iter().filter(|(_, folded)| !folded);
-        let shown = || shown().map(|(view, _)| *view);
-        let chosen = || shown().find(|view| view.read(cx).chosen_ends(cx));
-        let only = || {
-            let mut ending = shown().filter(|view| view.read(cx).ending() > 0);
-            ending.next().filter(|_| ending.next().is_none())
-        };
-        let view = last.or_else(chosen).or_else(only).cloned();
-        if let Some(view) = view {
-            view.update(cx, |view, cx| view.undo_last(cx));
-        }
-    }
-
-    fn add_server(&self, window: &mut Window, cx: &mut Context<Self>) {
-        self.servers
-            .update(cx, |servers, cx| servers.open_form(window, cx));
-    }
-
-    /// Tab and the arrows choose a session or a server. Enter and Space watch
-    /// the session or fold the server, Delete ends the one or removes the
-    /// other, R revives the one or asks the other again, and P names the path
-    /// on a server. Ctrl+Z takes the last end back, Ctrl+N adds a server and
-    /// Ctrl+T opens a tab of the person's own.
-    fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        // What the form has no use for is not for the list either.
-        if self.servers.read(cx).is_asking() && !self.focus.is_focused(window) {
-            return;
-        }
-        let modifiers = event.keystroke.modifiers;
-        let control = modifiers == Modifiers::control();
-        let view = self.view.clone();
-        let servers = self.servers.clone();
-        let there = matches!(self.selected(cx), Some(Selected::There(_)));
-        match event.keystroke.key.as_str() {
-            "tab" => self.step(!modifiers.shift, cx),
-            "down" => self.step(true, cx),
-            "up" => self.step(false, cx),
-            "h" | "u" | "z" | "," | "t" | "n" if control && event.is_held => {}
-            "n" if control => self.add_server(window, cx),
-            "," if control => self.show_settings(window, cx),
-            "t" if control => self.show_own_tabs(true, window, cx),
-            "h" if control => self.show_history(true, window, cx),
-            "u" if control => self.show_usage(window, cx),
-            "z" if control => self.undo_last(cx),
-            // A click elsewhere took the keys from it.
-            "escape" => servers.update(cx, |view, cx| view.close_form(cx)),
-            "enter" | "space" if event.is_held => return,
-            "delete" | "r" | "p" if event.is_held || modifiers.modified() => return,
-            "enter" | "space" if there => servers.update(cx, |view, cx| view.open_chosen(cx)),
-            "delete" if there => servers.update(cx, |view, cx| view.end_chosen(cx)),
-            "r" if there => servers.update(cx, |view, cx| view.retry_chosen(cx)),
-            "p" if there => {
-                servers.update(cx, |view, cx| view.name_path_of_chosen(window, cx));
-            }
-            "enter" | "space" => view.update(cx, |view, cx| view.watch_selected(cx)),
-            "delete" => view.update(cx, |view, cx| view.end_selected(cx)),
-            "r" => view.update(cx, |view, cx| view.revive_selected(cx)),
-            _ => return,
-        }
-        cx.stop_propagation();
-    }
-
-    fn show_own_tabs(&self, new_tab: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let (endpoint, tasks) = (self.endpoint.clone(), self.tasks.clone());
-        let svg = self.svg.clone();
-        replace_view(window, cx, |window, cx| {
-            OwnWindow::new(endpoint, tasks, svg, new_tab, window, cx)
-        });
-    }
-
-    fn show_history(&self, by_keys: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let (endpoint, tasks) = (self.endpoint.clone(), self.tasks.clone());
-        let (svg, selected) = (self.svg.clone(), self.selected(cx));
-        replace_view(window, cx, |window, cx| {
-            HistoryWindow::new(endpoint, tasks, svg, selected, by_keys, window, cx)
-        });
-    }
-
-    fn show_usage(&self, window: &mut Window, cx: &mut Context<Self>) {
-        let (endpoint, tasks) = (self.endpoint.clone(), self.tasks.clone());
-        let (svg, selected) = (self.svg.clone(), self.selected(cx));
-        replace_view(window, cx, |window, cx| {
-            UsageWindow::new(endpoint, tasks, svg, selected, window, cx)
-        });
-    }
-
-    fn show_settings(&self, window: &mut Window, cx: &mut Context<Self>) {
-        // A service reached without its files has no settings to change here.
-        let Some(state_dir) = self.endpoint.state_dir.clone() else {
-            return;
-        };
-        let (endpoint, tasks) = (self.endpoint.clone(), self.tasks.clone());
-        let (svg, selected) = (self.svg.clone(), self.selected(cx));
-        replace_view(window, cx, |window, cx| {
-            let back = Back::Sessions(selected);
-            SettingsWindow::new(endpoint, state_dir, tasks, svg, back, window, cx)
-        });
-    }
-
-    fn watch(&self, session: &SessionKey, tab: &Tab, window: &mut Window, cx: &mut Context<Self>) {
-        let link = Link {
-            home: self.endpoint.clone(),
-            server: None,
-            session: session.id.clone(),
-            created_ms: Some(session.created_ms),
-            own: None,
-            tasks: self.tasks.clone(),
-            svg: self.svg.clone(),
-        };
-        let tab = tab.clone();
-        replace_view(window, cx, |window, cx| {
-            WatchWindow::new(link, tab, window, cx)
-        });
-    }
-
-    fn watch_on_server(&self, on: &ServerTab, window: &mut Window, cx: &mut Context<Self>) {
-        let servers = self.servers.read(cx).servers().clone();
-        let (home, tasks) = (self.endpoint.clone(), self.tasks.clone());
-        let link = Link::on_server(on, servers, home, tasks, self.svg.clone());
-        let tab = on.tab.clone();
-        replace_view(window, cx, |window, cx| {
-            WatchWindow::new(link, tab, window, cx)
-        });
-    }
-
-    /// This computer's sessions, or why there are none, and the servers.
-    fn page(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let named = !self.servers.read(cx).is_empty(cx);
-        let above = theme::ui(if named { HEADING } else { 0. });
-        self.view.update(cx, |view, _| view.above = above);
-        let heading = named.then(|| {
-            div()
-                .flex_none()
-                .h(theme::ui(HEADING))
-                .px(theme::ui(12.))
-                .flex()
-                .items_center()
-                .child("This computer")
-        });
-        let here = match &self.message {
-            Some(message) => line(message)
-                .debug_selector(|| "no-sessions-here".to_owned())
-                .text_color(theme::FG_3)
-                .into_any_element(),
-            None => self.view.clone().into_any_element(),
-        };
-        div()
-            .relative()
-            .flex_1()
-            // Room for a row under what waits for an answer.
-            .min_h(theme::ui(60.))
-            .child(
-                div()
-                    .id("page")
-                    .size_full()
-                    .flex()
-                    .flex_col()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.scroll)
-                    .children(heading)
-                    .child(here)
-                    .when(named, |page| page.child(self.servers.clone())),
-            )
-            .child(scrollbar(self.scroll.clone()))
-    }
-}
-
-fn line(text: &SharedString) -> gpui::Div {
-    div()
-        .flex_none()
-        .px(theme::ui(12.))
-        .py(theme::ui(8.))
-        .child(text.clone())
-}
-
-impl Render for HomeWindow {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let button = |id: &'static str, label: &'static str| {
-            Button::new(id).ghost().small().label(label).flex_shrink_0()
-        };
-        let servers = self.servers.read(cx);
-        let (among_servers, form) = (!servers.is_empty(cx), servers.is_asking());
-        let mut waiting = self.view.update(cx, |view, cx| {
-            view.among_servers = among_servers;
-            view.gives_way = form;
-            view.waiting(cx)
-        });
-        waiting.extend(self.servers.update(cx, |view, cx| view.waiting(cx)));
-        let refused = self.refused.as_ref();
-        let refused = refused.map(|error| line(error).text_color(theme::NEGATIVE));
-        let waits = refused.is_some() || !waiting.is_empty();
-        let words = content_width(window) >= theme::ui(WORDS_FROM);
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .bg(theme::BG)
-            .text_color(theme::FG)
-            .text_size(theme::ui(theme::TEXT_SM))
-            .key_context(RAW_KEYS)
-            .track_focus(&self.focus)
-            .on_key_down(cx.listener(Self::key_down))
-            .child(
-                div()
-                    .flex_none()
-                    .min_h(theme::ui(44.))
-                    .px(theme::ui(12.))
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .border_b_1()
-                    .border_color(theme::LINE)
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_color(theme::FG_3)
-                            .child("Agent sessions"),
-                    )
-                    .child(
-                        div()
-                            .id("add-server-hint")
-                            .debug_selector(|| "add-server".to_owned())
-                            .flex_shrink_0()
-                            .tooltip(|window, cx| hint("Add a server (Ctrl+N)".into(), window, cx))
-                            .child(
-                                Button::new("add-server")
-                                    .ghost()
-                                    .small()
-                                    .map(|button| match words {
-                                        true => button.label("Add server"),
-                                        false => button.icon(IconName::Plus),
-                                    })
-                                    .accessibility_label("Add a server")
-                                    .on_click(cx.listener(|home, _, window, cx| {
-                                        home.add_server(window, cx);
-                                    })),
-                            ),
-                    )
-                    .child(button("own-tabs", "Your tabs").on_click(
-                        cx.listener(|home, _, window, cx| home.show_own_tabs(false, window, cx)),
-                    ))
-                    .child(
-                        button("usage", "Usage").on_click(
-                            cx.listener(|home, _, window, cx| home.show_usage(window, cx)),
-                        ),
-                    )
-                    .child(button("history", "History").on_click(
-                        cx.listener(|home, _, window, cx| home.show_history(false, window, cx)),
-                    ))
-                    .when(self.endpoint.state_dir.is_some(), |strip| {
-                        strip.child(button("settings", "Settings").on_click(
-                            cx.listener(|home, _, window, cx| home.show_settings(window, cx)),
-                        ))
-                    }),
-            )
-            .when(waits, |home| {
-                home.child(
-                    // It scrolls where a low window has no room for all.
-                    div()
-                        .id("waiting")
-                        .min_h_0()
-                        .flex()
-                        .flex_col()
-                        .overflow_y_scroll()
-                        .children(refused)
-                        .children(waiting),
-                )
-            })
-            .child(self.page(cx))
     }
 }
 
@@ -673,13 +238,21 @@ impl Render for HomeWindow {
 mod tests {
     use std::path::Path;
 
-    use gpui::{Keystroke, MouseButton, TestAppContext, VisualTestContext, point, px, size};
+    use gpui::prelude::*;
+    use gpui::{
+        Entity, KeyDownEvent, Keystroke, Modifiers, MouseButton, SharedString, TestAppContext,
+        VisualTestContext, point, px, size,
+    };
     use gpui_component::Root;
 
-    use super::super::shown;
+    use super::super::tests::frame;
     use super::*;
     use crate::servers::{Answer, Failure, Server};
-    use crate::ui::servers::{Servers, set_app_servers};
+    use crate::sessions::SessionKey;
+    use crate::ui::servers::{Servers, ServersView, set_app_servers};
+    use crate::ui::sessions::SessionsView;
+    use crate::ui::sidebar::Selected;
+    use crate::ui::theme;
 
     fn endpoint(state: &Path) -> Endpoint {
         Endpoint {
@@ -719,11 +292,48 @@ mod tests {
         assert_eq!(failure(&missing, &endpoint), NOT_RUNNING);
     }
 
-    /// The start screen as the person comes back from watching `w1`, and
-    /// what the service lists: `w1` alone.
+    /// The sessions on this computer.
+    fn on_computer<'a>(home: &BrowserWindow, cx: &'a gpui::App) -> &'a SessionsView {
+        home.sidebar.read(cx).sessions().read(cx)
+    }
+
+    /// The servers, and the sessions there.
+    fn on_servers<'a>(home: &BrowserWindow, cx: &'a gpui::App) -> &'a ServersView {
+        home.sidebar.read(cx).servers().read(cx)
+    }
+
+    /// Gives the list the keys, and opens it over the page in a narrow window.
+    fn enter(home: &Entity<BrowserWindow>, cx: &mut VisualTestContext) {
+        home.update_in(cx, |home, window, cx| {
+            home.sidebar.update(cx, |view, cx| view.enter(window, cx));
+        });
+        cx.run_until_parked();
+    }
+
+    /// Makes the window as narrow as it gets.
+    fn narrow(home: &Entity<BrowserWindow>, height: gpui::Pixels, cx: &mut VisualTestContext) {
+        cx.simulate_resize(size(px(420.), height));
+        cx.run_until_parked();
+        enter(home, cx);
+    }
+
+    fn refused(home: &Entity<BrowserWindow>, cx: &mut VisualTestContext) -> Option<SharedString> {
+        home.read_with(cx, |home, cx| home.sidebar.read(cx).refused.clone())
+    }
+
+    fn watches(home: &Entity<BrowserWindow>, cx: &mut VisualTestContext) -> bool {
+        home.read_with(cx, |home, _| home.agent().is_some())
+    }
+
+    /// The window as the person comes back from watching `w1`, and what the
+    /// service lists: `w1` alone. The list has the keys.
     fn open(
         cx: &mut TestAppContext,
-    ) -> (Entity<HomeWindow>, Vec<SessionInfo>, &mut VisualTestContext) {
+    ) -> (
+        Entity<BrowserWindow>,
+        Vec<SessionInfo>,
+        &mut VisualTestContext,
+    ) {
         cx.update(crate::ui::init);
         let state = tempfile::tempdir().unwrap();
         // Nothing drives the runtime, so the service never answers.
@@ -739,7 +349,8 @@ mod tests {
                 id: "w1".into(),
                 created_ms: 0,
             }));
-            let view = cx.new(|cx| HomeWindow::new(endpoint, tasks, svg, left, window, cx));
+            let view =
+                cx.new(|cx| BrowserWindow::new(endpoint, tasks, svg, None, left, window, cx));
             home = Some(view.clone());
             Root::new(view, window, cx)
         });
@@ -750,7 +361,9 @@ mod tests {
             "state": "active", "engine": "chromium", "mode": "headless", "open_tabs": ["t1"],
         }]))
         .unwrap();
-        (home.unwrap(), sessions, window)
+        let home = home.unwrap();
+        enter(&home, window);
+        (home, sessions, window)
     }
 
     #[gpui::test]
@@ -775,18 +388,20 @@ mod tests {
         let undo = (3, Change::CancelEnd("w1".into()));
         assert_eq!(asked.try_recv().unwrap(), undo);
 
-        let refused = || Update::Changed(Change::CancelEnd("w1".into()), Some("busy".into()));
+        let refuse = || Update::Changed(Change::CancelEnd("w1".into()), Some("busy".into()));
         home.update(cx, |home, cx| {
-            home.take(refused(), cx);
+            home.take(refuse(), cx);
             home.take(Update::Listed(3, Err("gone".into())), cx);
-            assert!(home.refused.is_none(), "one line says what is wrong");
-            home.take(Update::Listed(3, Ok(sessions.clone())), cx);
-            home.take(refused(), cx);
-            assert_eq!(home.refused.as_deref(), Some("busy"));
         });
+        assert_eq!(refused(&home, cx), None, "one line says what is wrong");
+        home.update(cx, |home, cx| {
+            home.take(Update::Listed(3, Ok(sessions.clone())), cx);
+            home.take(refuse(), cx);
+        });
+        assert_eq!(refused(&home, cx).as_deref(), Some("busy"));
         press(cx, "ctrl-z");
         assert_eq!(asked.try_recv().unwrap(), undo);
-        home.update(cx, |home, _| assert!(home.refused.is_none()));
+        assert_eq!(refused(&home, cx), None);
 
         // The service restarted: what was hidden is another session now.
         press(cx, "delete");
@@ -806,10 +421,7 @@ mod tests {
         asked.try_recv().unwrap();
 
         press(cx, "enter");
-        cx.update(|window, cx| {
-            let root = window.root::<Root>().flatten().unwrap();
-            assert!(shown::<WatchWindow>(root.into(), cx).is_some());
-        });
+        assert!(watches(&home, cx));
     }
 
     #[gpui::test]
@@ -818,7 +430,7 @@ mod tests {
         home.update(window, |home, cx| {
             home.take(Update::Listed(1, Ok(sessions)), cx);
         });
-        let view = home.read_with(window, |home, _| home.view.clone());
+        let view = home.read_with(window, |home, cx| home.sidebar.read(cx).sessions().clone());
         // The most lines a card of many tabs could have.
         let hint = view.read_with(window, |view, _| view.hint.clone());
         let lines = "A line of the card that is wider than the window is\n".repeat(40);
@@ -835,7 +447,7 @@ mod tests {
         for (percent, height, scale) in states {
             window.update(|_, cx| theme::set_interface_size(percent, cx));
             window.simulate_scale_factor_change(scale);
-            window.simulate_resize(size(px(420.), px(height)));
+            narrow(&home, px(height), window);
             window.simulate_mouse_move(point(px(1.), px(1.)), None, Modifiers::none());
             window.run_until_parked();
             let row = window.debug_bounds("session-w1").unwrap();
@@ -863,7 +475,7 @@ mod tests {
         names: [&str; 2],
         cx: &'a mut TestAppContext,
     ) -> (
-        Entity<HomeWindow>,
+        Entity<BrowserWindow>,
         tempfile::TempDir,
         mpsc::UnboundedReceiver<(Connection, Change)>,
         &'a mut VisualTestContext,
@@ -891,14 +503,13 @@ mod tests {
                 let list = cx.new(|cx| Servers::new(dir, tasks.clone(), Server::endpoint, cx));
                 set_app_servers(list.clone(), cx);
                 servers = Some(list);
-                let home = cx.new(|cx| HomeWindow::new(endpoint, tasks, svg, None, window, cx));
+                let home =
+                    cx.new(|cx| BrowserWindow::new(endpoint, tasks, svg, None, None, window, cx));
                 Root::new(home, window, cx)
             });
         });
-        let home = cx.update(|window, cx| {
-            let root = window.root::<Root>().flatten().unwrap();
-            shown::<HomeWindow>(root.into(), cx).unwrap()
-        });
+        let home = frame(cx);
+        enter(&home, cx);
         servers.unwrap().update(cx, |servers, cx| {
             let listed = Answer::Sessions {
                 list: vec![there],
@@ -932,12 +543,58 @@ mod tests {
         cx.run_until_parked();
     }
 
+    /// A sign-in that was refused can ask the person something again.
+    #[gpui::test]
+    fn a_server_that_failed_is_asked_when_the_person_opens_the_list(cx: &mut TestAppContext) {
+        let (home, _state, _asked, cx) = open_with(["devbox", "buildbox"], cx);
+        let view = home.read_with(cx, |home, cx| home.sidebar.read(cx).servers().clone());
+        let servers = view.read_with(cx, |view, _| view.servers().clone());
+        let asked = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            servers.read_with(cx, |servers, _| servers.asked_at_once())
+        };
+        // `open_with` makes the window as one after Settings.
+        assert_eq!(asked(cx), [false, false]);
+        cx.simulate_resize(size(px(420.), px(260.)));
+        cx.run_until_parked();
+        assert_eq!(asked(cx), [false, false], "it is closed");
+        for _ in 0..2 {
+            click(cx, "sessions");
+            assert_eq!(asked(cx), [false, true]);
+            press(cx, "escape");
+            assert_eq!(asked(cx), [false, false]);
+        }
+        press(cx, "ctrl-,");
+        press(cx, "escape");
+        assert_ne!(frame(cx), home);
+        assert_eq!(asked(cx), [false, false], "the same window goes on");
+
+        // One that opens with the list in it, and one that is too narrow.
+        for (width, asks) in [(960., true), (420., false)] {
+            cx.simulate_resize(size(px(width), px(650.)));
+            let home = frame(cx);
+            cx.update(|window, cx| {
+                let (endpoint, tasks, svg) = {
+                    let home = home.read(cx);
+                    (home.endpoint.clone(), home.tasks.clone(), home.svg.clone())
+                };
+                window.replace_root(cx, |window, cx| {
+                    let home = cx.new(|cx| {
+                        BrowserWindow::new(endpoint, tasks, svg, None, None, window, cx).opened(cx)
+                    });
+                    Root::new(home, window, cx)
+                });
+            });
+            assert_eq!(asked(cx), [false, asks], "{width}");
+        }
+    }
+
     /// Without a pointer, in the smallest window at the largest usual size.
     #[gpui::test]
     fn the_keys_bring_each_session_and_server_into_view_and_act_on_it(cx: &mut TestAppContext) {
         let (home, state, mut asked, cx) = open_with(["devbox", "buildbox"], cx);
         cx.update(|_, cx| theme::set_interface_size(150, cx));
-        cx.simulate_resize(size(px(420.), px(260.)));
+        narrow(&home, px(260.), cx);
         cx.run_until_parked();
         let stops = [
             "session-w1",
@@ -947,7 +604,7 @@ mod tests {
         ];
         let in_view = |cx: &mut VisualTestContext, stop: &'static str| {
             let at = cx.debug_bounds(stop).expect(stop);
-            let page = home.read_with(cx, |home, _| home.scroll.bounds());
+            let page = home.read_with(cx, |home, cx| on_computer(home, cx).scroll.bounds());
             assert!(
                 at.top() >= page.top() && at.bottom() <= page.bottom(),
                 "{stop}: {at:?} in {page:?}"
@@ -959,7 +616,7 @@ mod tests {
             in_view(cx, stop);
         }
         for stop in stops.into_iter().rev() {
-            press(cx, "shift-tab");
+            press(cx, "up");
             in_view(cx, stop);
         }
 
@@ -980,11 +637,8 @@ mod tests {
         assert!(kept(0).open);
         press(cx, "down");
         press(cx, "enter");
-        let shows = cx.update(|window, cx| {
-            let root = window.root::<Root>().flatten().unwrap();
-            shown::<WatchWindow>(root.into(), cx)
-        });
-        let watched = shows.expect("the server's tab");
+        let watched = home.read_with(cx, |home, _| home.agent().cloned());
+        let watched = watched.expect("the server's tab");
         assert!(watched.read_with(cx, |view, _| view.link.server.is_some()));
         assert!(asked.try_recv().is_err(), "nothing for this computer");
     }
@@ -993,7 +647,7 @@ mod tests {
     fn the_form_has_the_keys_until_it_closes(cx: &mut TestAppContext) {
         let (home, state, mut asked, cx) = open_with(["devbox", "buildbox"], cx);
         press(cx, "down");
-        cx.simulate_resize(size(px(420.), px(260.)));
+        narrow(&home, px(260.), cx);
         press(cx, "ctrl-n");
         let field = cx.debug_bounds("server-form").expect("the form");
         assert!(
@@ -1016,9 +670,9 @@ mod tests {
         assert_eq!(kept().len(), 3);
         let row = cx.debug_bounds("server-shop").unwrap();
         assert!(row.bottom() <= px(260.), "{row:?}");
-        let chosen = home.read_with(cx, |home, cx| home.selected(cx));
+        let chosen = home.read_with(cx, |home, cx| home.sidebar.read(cx).selected(cx));
         assert!(matches!(chosen, Some(Selected::There(at)) if at.session.is_none()));
-        let here = home.read_with(cx, |home, cx| home.view.read(cx).selected.clone());
+        let here = home.read_with(cx, |home, cx| on_computer(home, cx).selected.clone());
         assert_eq!(here, None, "one thing alone is marked");
         press(cx, "delete");
         assert_eq!(kept().len(), 2, "the keys are at the new one");
@@ -1029,20 +683,19 @@ mod tests {
     fn what_fails_here_and_there_is_said_apart(cx: &mut TestAppContext) {
         let (home, state, _asked, cx) = open_with(["devbox", "buildbox"], cx);
         home.update(cx, |home, cx| {
-            let refused = Update::Changed(Change::End("w1".into()), Some("busy".into()));
-            home.take(refused, cx);
+            let refuse = Update::Changed(Change::End("w1".into()), Some("busy".into()));
+            home.take(refuse, cx);
         });
         // In the way of the file that is written first.
         let new = state.path().join("shell-servers.json.new");
         std::fs::create_dir(&new).unwrap();
         click(cx, "server-devbox");
         assert!(cx.debug_bounds("server-refused").is_some());
-        let here = home.read_with(cx, |home, _| home.refused.clone());
-        assert_eq!(here.as_deref(), Some("busy"));
+        assert_eq!(refused(&home, cx).as_deref(), Some("busy"));
         std::fs::remove_dir(&new).unwrap();
         click(cx, "server-devbox");
         assert!(cx.debug_bounds("server-refused").is_none());
-        assert!(home.read_with(cx, |home, _| home.refused.is_some()));
+        assert!(refused(&home, cx).is_some());
 
         home.update(cx, |home, cx| {
             home.take(Update::Listed(1, Err(NOT_RUNNING.into())), cx);
@@ -1051,17 +704,13 @@ mod tests {
         assert!(cx.debug_bounds("no-sessions-here").is_some());
         assert!(cx.debug_bounds("session-w1").is_none());
         click(cx, "open-there");
-        let shows = cx.update(|window, cx| {
-            let root = window.root::<Root>().flatten().unwrap();
-            shown::<WatchWindow>(root.into(), cx)
-        });
-        assert!(shows.is_some());
+        assert!(watches(&home, cx));
     }
 
     #[gpui::test]
     fn undo_takes_back_what_was_ended_last_on_any_computer(cx: &mut TestAppContext) {
         let (home, _state, mut asked, cx) = open_with(["devbox", "buildbox"], cx);
-        cx.simulate_resize(size(px(420.), px(260.)));
+        narrow(&home, px(260.), cx);
         press(cx, "down");
         press(cx, "delete");
         assert_eq!(asked.try_recv().unwrap().1, Change::End("w1".into()));
@@ -1074,9 +723,9 @@ mod tests {
         assert!(undo.bottom() < px(130.), "{undo:?}");
         let left = |cx: &mut VisualTestContext| {
             home.read_with(cx, |home, cx| {
-                let there = home.servers.read(cx).views(cx).next().unwrap().0.read(cx);
+                let there = on_servers(home, cx).views(cx).next().unwrap().0.read(cx);
                 (
-                    home.view.read(cx).undo_until().is_some(),
+                    on_computer(home, cx).undo_until().is_some(),
                     there.undo_until().is_some(),
                 )
             })
@@ -1090,8 +739,12 @@ mod tests {
     }
 
     /// Has the first of the page's servers list `sessions`.
-    fn answer(home: &Entity<HomeWindow>, sessions: Vec<SessionInfo>, cx: &mut VisualTestContext) {
-        let servers = home.read_with(cx, |home, cx| home.servers.read(cx).servers().clone());
+    fn answer(
+        home: &Entity<BrowserWindow>,
+        sessions: Vec<SessionInfo>,
+        cx: &mut VisualTestContext,
+    ) {
+        let servers = home.read_with(cx, |home, cx| on_servers(home, cx).servers().clone());
         servers.update(cx, |servers, cx| {
             let listed = Answer::Sessions {
                 list: sessions,
@@ -1117,8 +770,8 @@ mod tests {
         let (home, _state, mut asked, cx) = open_with(["devbox", "buildbox"], cx);
         let ended = |cx: &mut VisualTestContext| {
             home.read_with(cx, |home, cx| {
-                let there = home.servers.read(cx).views(cx).next().unwrap().0.read(cx);
-                [home.view.read(cx), there].map(|view| view.undo_until().is_some())
+                let there = on_servers(home, cx).views(cx).next().unwrap().0.read(cx);
+                [on_computer(home, cx), there].map(|view| view.undo_until().is_some())
             })
         };
         press(cx, "down");
@@ -1149,8 +802,8 @@ mod tests {
         press(cx, "delete");
         let asks = |cx: &mut VisualTestContext| {
             home.read_with(cx, |home, cx| {
-                let there = home.servers.read(cx).views(cx).next().unwrap().0.read(cx);
-                [home.view.read(cx), there].map(|view| view.deleting().is_some())
+                let there = on_servers(home, cx).views(cx).next().unwrap().0.read(cx);
+                [on_computer(home, cx), there].map(|view| view.deleting().is_some())
             })
         };
         assert_eq!(asks(cx), [true, true]);
@@ -1171,7 +824,7 @@ mod tests {
         press(cx, "enter");
         let ends = |cx: &mut VisualTestContext| {
             home.read_with(cx, |home, cx| {
-                let there = home.servers.read(cx).views(cx).next().unwrap().0.read(cx);
+                let there = on_servers(home, cx).views(cx).next().unwrap().0.read(cx);
                 there.undo_until().is_some()
             })
         };
@@ -1195,7 +848,8 @@ mod tests {
                 id: "w1".into(),
                 created_ms: 0,
             };
-            home.choose(Some(Selected::Here(chosen)), cx);
+            let chosen = Some(Selected::Here(chosen));
+            home.sidebar.update(cx, |view, cx| view.choose(chosen, cx));
         });
         answer(&home, vec![session("there", "ending", None)], cx);
         press(cx, "ctrl-z");
@@ -1211,7 +865,7 @@ mod tests {
         });
         answer(&home, vec![session("there", "ending", None)], cx);
         let there = home.read_with(cx, |home, cx| {
-            home.servers.read(cx).views(cx).next().unwrap().0.clone()
+            on_servers(home, cx).views(cx).next().unwrap().0.clone()
         });
         click(cx, "server-devbox");
         press(cx, "ctrl-z");
@@ -1232,17 +886,14 @@ mod tests {
         press(cx, "delete");
         let asks = |cx: &mut VisualTestContext| {
             home.read_with(cx, |home, cx| {
-                home.view.read(cx).deleting().map(str::to_owned)
+                on_computer(home, cx).deleting().map(str::to_owned)
             })
         };
         let first = asks(cx).unwrap();
         let at = cx.debug_bounds("confirm-delete-space").unwrap().center();
         cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
-        home.update(cx, |home, cx| {
-            home.step(true, cx);
-            home.view.update(cx, |view, cx| view.end_selected(cx));
-        });
-        cx.run_until_parked();
+        press(cx, "down");
+        press(cx, "delete");
         let second = asks(cx).unwrap();
         assert_ne!(first, second);
         cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
@@ -1254,10 +905,10 @@ mod tests {
     #[gpui::test]
     fn the_form_for_a_path_never_keeps_the_keys_out_of_sight(cx: &mut TestAppContext) {
         let (home, state, _asked, cx) = open_with(["buildbox", "devbox"], cx);
-        press(cx, "shift-tab");
+        press(cx, "up");
         press(cx, "p");
         cx.simulate_input("/opt");
-        let servers = home.read_with(cx, |home, cx| home.servers.read(cx).servers().clone());
+        let servers = home.read_with(cx, |home, cx| on_servers(home, cx).servers().clone());
         servers.update(cx, |servers, cx| {
             let listed = Answer::Sessions {
                 list: vec![session("back", "active", None)],
@@ -1288,7 +939,9 @@ mod tests {
         fail(cx);
         let form = |cx: &mut VisualTestContext| cx.debug_bounds("server-form").is_some();
         let elsewhere = |cx: &mut VisualTestContext| {
-            let bottom = home.read_with(cx, |home, _| home.scroll.bounds().bottom());
+            let bottom = home.read_with(cx, |home, cx| {
+                on_computer(home, cx).scroll.bounds().bottom()
+            });
             cx.simulate_click(point(px(20.), bottom - px(4.)), Modifiers::none());
             cx.run_until_parked();
         };
@@ -1297,7 +950,7 @@ mod tests {
         elsewhere(cx);
         press(cx, "p");
         cx.simulate_input("er");
-        let text = home.read_with(cx, |home, cx| home.servers.read(cx).typed(cx));
+        let text = home.read_with(cx, |home, cx| on_servers(home, cx).typed(cx));
         assert_eq!(text.as_deref(), Some("/opt/x/newer"));
         elsewhere(cx);
         press(cx, "escape");
@@ -1319,10 +972,10 @@ mod tests {
     #[gpui::test]
     fn what_the_keys_chose_on_a_server_stays_in_view(cx: &mut TestAppContext) {
         let (home, _state, _asked, cx) = open_with(["devbox", "buildbox"], cx);
-        cx.simulate_resize(size(px(420.), px(260.)));
+        narrow(&home, px(260.), cx);
         let in_view = |cx: &mut VisualTestContext, row: &'static str| {
             let at = cx.debug_bounds(row).unwrap();
-            let page = home.read_with(cx, |home, _| home.scroll.bounds());
+            let page = home.read_with(cx, |home, cx| on_computer(home, cx).scroll.bounds());
             assert!(
                 at.top() >= page.top() && at.bottom() <= page.bottom(),
                 "{row}: {at:?} in {page:?}"
@@ -1349,10 +1002,12 @@ mod tests {
         in_view(cx, "session-there");
 
         // The person looks at something else.
-        let offset =
-            |cx: &mut VisualTestContext| home.read_with(cx, |home, _| home.scroll.offset());
+        let offset = |cx: &mut VisualTestContext| {
+            home.read_with(cx, |home, cx| on_computer(home, cx).scroll.offset())
+        };
         home.update(cx, |home, cx| {
-            home.scroll.set_offset(point(px(0.), px(-100.)));
+            let to = point(px(0.), px(-100.));
+            on_computer(home, cx).scroll.set_offset(to);
             cx.notify();
         });
         cx.run_until_parked();
@@ -1409,12 +1064,12 @@ mod tests {
         };
         let there = |cx: &mut VisualTestContext| {
             home.read_with(cx, |home, cx| {
-                home.servers.read(cx).views(cx).next().unwrap().0.clone()
+                on_servers(home, cx).views(cx).next().unwrap().0.clone()
             })
         };
         click(cx, "confirm-delete-space");
         second(cx, "confirm-delete-space");
-        let asks = home.read_with(cx, |home, cx| home.view.read(cx).deleting().is_some());
+        let asks = home.read_with(cx, |home, cx| on_computer(home, cx).deleting().is_some());
         assert!(asks && asked.try_recv().is_err());
         second(cx, "undo-end");
         let there = there(cx);
