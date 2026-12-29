@@ -284,10 +284,15 @@ impl Tracked {
         *lock(&self.network)
     }
 
+    /// Whether a new frame or worker waits until it is told what applies to it.
+    fn holds_parts(&self) -> bool {
+        self.holding || lock(&self.setup).reaches_parts()
+    }
+
     /// Has the browser attach to what the page's requests come from, and hold
     /// each new one until it is told what applies to them, if anything does.
     fn follow(&self) -> (&'static str, Value) {
-        match (self.conditions().is_online(), self.holding) {
+        match (self.conditions().is_online(), self.holds_parts()) {
             (false, _) => attach_to(&["iframe", "worker", "worklet", "service_worker"], true),
             (true, true) => follow_frames(true),
             (true, false) => stop_holding(),
@@ -749,6 +754,30 @@ impl Cdp {
         }
         page.service_workers.iter().for_each(tell);
         parts
+    }
+
+    /// Tells the frames and workers of the page of `session` where the page's
+    /// setup says it is, and has new ones wait for that.
+    pub fn tell_place(&self, session: &str) {
+        let tracked = lock(&self.revisions);
+        let Some(page) = tracked.get(session) else {
+            return;
+        };
+        let (frame, worker) = {
+            let setup = lock(&page.setup);
+            (
+                setup.for_frame(true),
+                Vec::from_iter(setup.for_worker(true)),
+            )
+        };
+        let frames = page.frames.values().map(|part| (part, &frame[..]));
+        let workers = page.workers.keys().map(|part| (part, &worker[..]));
+        let parts = frames.chain(workers);
+        for (session, told) in [(&page.session, &[][..])].into_iter().chain(parts) {
+            for (method, params) in told.iter().cloned().chain([page.follow()]) {
+                self.send_and_forget(Some(session), method, params);
+            }
+        }
     }
 
     fn ask(&self, session: &str, (method, params): (&'static str, Value)) -> Asked<'_> {
@@ -2338,7 +2367,10 @@ fn frame_event(
                 lock(&page.log).worker_started(frame);
                 if page.holding || !online {
                     setup.extend([request_rules::report(), page.follow()]);
+                } else if page.holds_parts() {
+                    setup.push(page.follow());
                 }
+                setup.extend(lock(&page.setup).for_worker(false));
                 if !online {
                     setup.push(network_conditions::requests(conditions));
                 }
@@ -2367,8 +2399,9 @@ fn frame_event(
                 if page.intercept_picker {
                     setup.push(crate::file_activity::intercept_picker());
                 }
+                setup.extend(lock(&page.setup).for_frame(false));
                 setup.push(match online {
-                    true => follow_frames(page.holding),
+                    true => follow_frames(page.holds_parts()),
                     false => page.follow(),
                 });
             }

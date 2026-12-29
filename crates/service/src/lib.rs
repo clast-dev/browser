@@ -4315,7 +4315,7 @@ impl Service {
             )
         {
             let denied = forbidden(
-                "cookies, storage and scripts are set up only in a private test workspace; start one with `clast-browser mcp --unattended` or `clast-browser workspace --unattended`",
+                "cookies, storage, scripts and a place are set up only in a private test workspace; start one with `clast-browser mcp --unattended` or `clast-browser workspace --unattended`",
             );
             return (Err(denied), None);
         }

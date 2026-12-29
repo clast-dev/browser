@@ -30,10 +30,10 @@ pub use clast_browser_protocol::{
     AccessibilityFinding, AccessibilityReport, AccessibilityRule, AccessibilitySkip,
     AccessibilitySkipReason, AnchorMatch, AppAnswer, AppWant, Capability, CertificateHosts,
     ColorScheme, CookieSameSite, DeviceEmulation, FileActivity, FileOutcome, HostText as ShownText,
-    MAX_ACCESSIBILITY_ITEMS, MAX_CERTIFICATE_HOSTS, MediaFeatures, ModifyRequest,
-    NetworkConditions, NetworkState, OverlayItem, OverlayPlacement, ReducedMotion, RequestAction,
-    RequestRule, RequestRules, SecretValue, SetupCookie, SetupItem, SetupScript, SetupStorage,
-    TestSetup, Touch, UserAgent, Viewport,
+    MAX_ACCESSIBILITY_ITEMS, MAX_CERTIFICATE_HOSTS, MAX_SETUP_ITEMS, MediaFeatures, ModifyRequest,
+    NetworkConditions, NetworkState, OverlayItem, OverlayPlacement, PermissionState, ReducedMotion,
+    RequestAction, RequestRule, RequestRules, SecretValue, SetupCookie, SetupItem, SetupLocation,
+    SetupPermission, SetupScript, SetupStorage, TestSetup, Touch, UserAgent, Viewport,
 };
 pub use dyn_engine::{DynContext, DynEngine};
 pub use keys::{ALT, CONTROL, Chord, HeldKey, Key, META, SHIFT};
@@ -1028,6 +1028,8 @@ pub struct Carried {
     pub media: Vec<(TabId, MediaFeatures)>,
     /// Hosts whose self-signed certificates the context accepts.
     pub certificate_hosts: Vec<String>,
+    /// Who may ask for a location, set before their pages load.
+    pub location_permissions: Vec<SetupPermission>,
     /// Touch and user agent overrides to restore before their tabs load.
     pub devices: Vec<(TabId, DeviceEmulation)>,
     /// Networks other than the computer's own, in place before their tabs load.

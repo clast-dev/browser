@@ -1,5 +1,6 @@
 //! What a tab of a private test workspace starts with (#618): cookies, web
-//! storage and scripts that are there before the page's own first script.
+//! storage and scripts that are there before the page's own first script, and
+//! the timezone, language and location it finds (#624).
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -16,9 +17,11 @@ pub const MAX_SETUP_BYTES: usize = 256 << 10;
 
 /// What a [`SetupItem`] looks like as JSON, for one that is not: the
 /// parser's own words could quote a value or a source.
-pub const SETUP_ITEM_FORM: &str = r#"one JSON object with one of these keys (? is optional, other names are refused): "cookie": {origin, name, value, domain?, path?, secure?, http_only?, same_site? ("strict", "lax" or "none"), expires? (Unix seconds)}; "local_storage" or "session_storage": {origin, items: {"key": "text"}}; "script": {source, origin?}. For example {"script":{"source":"window.ready = true"}}"#;
+pub const SETUP_ITEM_FORM: &str = r#"one JSON object with one of these keys (? is optional, other names are refused): "cookie": {origin, name, value, domain?, path?, secure?, http_only?, same_site? ("strict", "lax" or "none"), expires? (Unix seconds)}; "local_storage" or "session_storage": {origin, items: {"key": "text"}}; "script": {source, origin?}; "timezone": "Europe/Berlin"; "language": "de-DE"; "location": {latitude, longitude, accuracy? (meters)}; "location_permission": {origin, state ("granted", "denied" or "default")}. For example {"script":{"source":"window.ready = true"}}"#;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// A tab has one timezone, one language and one location at most: adding
+/// another replaces it. They apply at once, until removed.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SetupItem {
     /// Set at once, for the whole workspace, by the site rules of any cookie.
@@ -29,6 +32,14 @@ pub enum SetupItem {
     SessionStorage(SetupStorage),
     /// Runs in each new top-level document of the tab until removed.
     Script(SetupScript),
+    /// An IANA name, such as `Europe/Berlin`.
+    Timezone(String),
+    /// A tag such as `de-DE`, for `navigator`, `Intl` and `Accept-Language`.
+    Language(String),
+    /// Where a page is told it is. It hears of it only with a permission.
+    Location(SetupLocation),
+    /// Set at once, for the whole workspace.
+    LocationPermission(SetupPermission),
 }
 
 /// A cookie as a server at `origin` would set it.
@@ -75,6 +86,35 @@ pub struct SetupScript {
     pub origin: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetupLocation {
+    /// Degrees, -90 to 90.
+    pub latitude: f64,
+    /// Degrees, -180 to 180.
+    pub longitude: f64,
+    /// Meters; 10 when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accuracy: Option<f64>,
+}
+
+/// Whether pages of `origin` may ask where they are.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetupPermission {
+    pub origin: String,
+    pub state: PermissionState,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionState {
+    Granted,
+    Denied,
+    /// As without the item: nobody is there to grant it.
+    Default,
+}
+
 // Values and sources can hold credentials, so no log shows them.
 impl fmt::Debug for SetupCookie {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -109,9 +149,13 @@ pub enum SetupKind {
     LocalStorage,
     SessionStorage,
     Script,
+    Timezone,
+    Language,
+    Location,
 }
 
-/// An item as replies show it: names and sizes, never a value or a source.
+/// An item as replies show it: names and sizes, never a stored value or a
+/// source.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SetupInfo {
     /// Never reused within a tab.
@@ -124,25 +168,28 @@ pub struct SetupInfo {
     pub keys: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_bytes: Option<u64>,
+    /// The timezone, language or location.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
     /// The kind of error it last ended with, such as `TypeError at line 2`,
     /// or that this is not known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
 
-/// The tab's scripts, and its storage items that are not written yet, in the
-/// order they apply.
+/// The tab's scripts, timezone, language and location, and its storage items
+/// that are not written yet, in the order they apply.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TestSetup {
     pub items: Vec<SetupInfo>,
-    /// The id of the item this call added; a cookie has none.
+    /// The id of the item this call added; a cookie and a permission have none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub added: Option<String>,
 }
 
 impl SetupItem {
-    /// The item with its origin as a page's `location.origin` has it, or why
-    /// it is refused. Checking a checked item changes nothing.
+    /// The item with its origin as a page's `location.origin` has it and its
+    /// language in the usual case, or why it is refused. Checking a checked item changes nothing.
     pub fn checked(mut self) -> Result<Self, String> {
         match &mut self {
             SetupItem::Cookie(cookie) => cookie.check()?,
@@ -163,8 +210,41 @@ impl SetupItem {
                 }
                 check_size("source", script.source.len())?;
             }
+            SetupItem::Timezone(name) => {
+                // Chromium takes an offset such as `+05:30` and ignores it.
+                let part = |b: u8| b.is_ascii_alphanumeric() || b"/_+-".contains(&b);
+                if !name.starts_with(|c: char| c.is_ascii_alphabetic()) || !name.bytes().all(part) {
+                    return Err("timezone must be an IANA name, such as Europe/Berlin".into());
+                }
+            }
+            SetupItem::Language(tag) => *tag = language(tag)?,
+            SetupItem::Location(location) => location.check()?,
+            SetupItem::LocationPermission(permission) => {
+                permission.origin = origin(&permission.origin)?;
+            }
         }
         Ok(self)
+    }
+}
+
+impl SetupLocation {
+    fn check(&self) -> Result<(), String> {
+        for (name, value, most) in [
+            ("latitude", self.latitude, 90.0),
+            ("longitude", self.longitude, 180.0),
+        ] {
+            if !(-most..=most).contains(&value) {
+                return Err(format!("{name} must be -{most} to {most}"));
+            }
+        }
+        if !(0.0..=f64::MAX).contains(&self.accuracy()) {
+            return Err("accuracy must be 0 meters or more".into());
+        }
+        Ok(())
+    }
+
+    pub fn accuracy(&self) -> f64 {
+        self.accuracy.unwrap_or(10.0)
     }
 }
 
@@ -210,6 +290,33 @@ impl SetupCookie {
     /// The host the cookie is for: that of its origin, without the port.
     pub fn host(&self) -> &str {
         host(&self.origin)
+    }
+}
+
+/// A language with an optional script and region, in the usual case.
+fn language(tag: &str) -> Result<String, String> {
+    let mut parts = tag.split('-');
+    let letters = |part: &str| part.bytes().all(|b| b.is_ascii_alphabetic());
+    let first = parts.next().unwrap_or_default();
+    let mut read = matches!(first.len(), 2 | 3) && letters(first);
+    let mut usual = first.to_ascii_lowercase();
+    let mut rest = parts.peekable();
+    if let Some(script) = rest.next_if(|part| part.len() == 4 && letters(part)) {
+        let (initial, others) = script.split_at(1);
+        usual += &format!(
+            "-{}{}",
+            initial.to_ascii_uppercase(),
+            others.to_ascii_lowercase()
+        );
+    }
+    let digits = |part: &str| part.len() == 3 && part.bytes().all(|b| b.is_ascii_digit());
+    if let Some(region) = rest.next_if(|part| part.len() == 2 && letters(part) || digits(part)) {
+        usual += &format!("-{}", region.to_ascii_uppercase());
+    }
+    read &= rest.next().is_none();
+    match read {
+        true => Ok(usual),
+        false => Err("language must be one tag, such as de or de-DE".into()),
     }
 }
 
@@ -319,9 +426,14 @@ mod tests {
             json!({ "local_storage": { "origin": origin, "items": { "k": "v" } } }),
             json!({ "session_storage": { "origin": origin, "items": { "k": "v" } } }),
             json!({ "script": { "source": "1", "origin": origin } }),
+            json!({ "timezone": "Europe/Berlin" }),
+            json!({ "language": "de-DE" }),
+            json!({ "location": { "latitude": 1, "longitude": 2, "accuracy": 3 } }),
+            json!({ "location_permission": { "origin": origin, "state": "granted" } }),
         ] {
             let (kind, fields) = item.as_object().unwrap().iter().next().unwrap();
-            for name in fields.as_object().unwrap().keys().chain([kind]) {
+            let fields = fields.as_object().into_iter().flat_map(|f| f.keys());
+            for name in fields.chain([kind]) {
                 assert!(SETUP_ITEM_FORM.contains(name), "{name}");
             }
             assert!(checked(item).is_ok());
@@ -367,6 +479,66 @@ mod tests {
         assert_eq!(host("http://[::1]:3000"), "[::1]");
         assert_eq!(host("http://[::1]"), "[::1]");
         assert_eq!(host("https://a.test:80"), "a.test");
+    }
+
+    #[test]
+    fn a_language_is_one_tag_in_the_usual_case() {
+        for (given, seen) in [
+            ("de", Some("de")),
+            ("de-DE", Some("de-DE")),
+            ("DE-de", Some("de-DE")),
+            ("zh-hant-tw", Some("zh-Hant-TW")),
+            ("es-419", Some("es-419")),
+            ("fil", Some("fil")),
+            ("", None),
+            ("d", None),
+            ("de_DE", None),
+            ("de-DE,de", None),
+            ("de-DE;q=0.9", None),
+            ("de-", None),
+            ("de-DE-u-nu-latn", None),
+            ("de-DE-x", None),
+            ("d\u{e9}", None),
+            ("de\r\nx: y", None),
+        ] {
+            assert_eq!(language(given).ok().as_deref(), seen, "{given}");
+        }
+    }
+
+    #[test]
+    fn a_place_out_of_range_is_refused() {
+        let at = |latitude: f64, longitude: f64, accuracy: Option<f64>| {
+            SetupItem::Location(SetupLocation {
+                latitude,
+                longitude,
+                accuracy,
+            })
+        };
+        let zone = |name: &str| SetupItem::Timezone(name.into());
+        for good in [
+            at(52.5, 13.4, None),
+            at(-90.0, 180.0, Some(0.0)),
+            zone("Europe/Berlin"),
+            zone("Etc/GMT+5"),
+            zone("America/Port-au-Prince"),
+            zone("UTC"),
+        ] {
+            assert_eq!(good.clone().checked(), Ok(good));
+        }
+        for bad in [
+            at(90.1, 0.0, None),
+            at(0.0, -180.1, None),
+            at(f64::NAN, 0.0, None),
+            at(0.0, f64::INFINITY, None),
+            at(0.0, 0.0, Some(-1.0)),
+            at(0.0, 0.0, Some(f64::INFINITY)),
+            zone(""),
+            zone("+05:30"),
+            zone(" Europe/Berlin"),
+            zone("Europe/Berlin\n"),
+        ] {
+            assert!(bad.clone().checked().is_err(), "{bad:?}");
+        }
     }
 
     #[test]
