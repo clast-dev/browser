@@ -4236,24 +4236,27 @@ impl Shared {
         device: DeviceEmulation,
         gone: impl Future<Output = ()>,
     ) -> Result<()> {
-        let has_size = async || {
+        let sizing = async || {
             let sizing = tab.sizing.lock().await;
-            (sizing.explicit == size, sizing.unsure)
+            (sizing.explicit, sizing.unsure)
         };
         tokio::pin!(gone);
         if size.is_none() {
             return self.override_device(tab, device).await;
         }
-        let now = tokio::select! {
+        let was = tokio::select! {
             biased;
             () = &mut gone => {
                 return Err(EngineError::Engine("nobody waits for the device".into()));
             }
-            now = has_size() => now,
+            was = sizing() => was,
         };
-        if now == (true, false) {
+        if was == (size, false) {
             return self.override_device(tab, device).await;
         }
+        let may_have = |(explicit, unsure)| explicit == size || unsure;
+        let has_device = || *tab.device.lock().unwrap_or_else(|e| e.into_inner());
+        let had = has_device();
         refuse_open(&tab.revision.dialog())?;
         // Chromium would take the size for the page that comes back.
         self.cdp.page_gone(&tab.session).map_err(engine)?;
@@ -4265,15 +4268,52 @@ impl Shared {
                 clast_browser_engine::checking_start(|| Ok(()), rest).await
             }
             // Kept by now, or sent when the dialog cut its reply short.
-            Err(e @ EngineError::DialogOpen(_)) if has_size().await.0 => Err(e),
-            Err(e @ EngineError::DialogOpened(_)) if has_size().await != (false, false) => Err(e),
-            Err(e) => return Err(e),
+            Err(e @ EngineError::DialogOpen(_)) if sizing().await.0 == size => Err(e),
+            Err(e @ EngineError::DialogOpened(_)) if may_have(sizing().await) => Err(e),
+            Err(e) => {
+                if may_have(sizing().await) {
+                    self.undo_size_of_crashed(tab, was.0).await;
+                }
+                return Err(e);
+            }
         };
-        rest.map_err(|e| {
-            EngineError::Engine(format!(
-                "the size changed, but touch and the user agent may not have: {e}"
-            ))
-        })
+        let Err(e) = rest else {
+            return Ok(());
+        };
+        let said = match self.undo_size_of_crashed(tab, was.0).await {
+            true if had == has_device() => return Err(e),
+            true => "the page keeps its size, but touch and the user agent may have changed",
+            false => "the size changed, but touch and the user agent may not have",
+        };
+        Err(EngineError::Engine(format!("{said}: {e}")))
+    }
+
+    /// Puts the size back to `was` if the page crashed: Chromium takes a size
+    /// without the page and would give it to the one that comes back. Whether
+    /// it did.
+    async fn undo_size_of_crashed(&self, tab: &Tab, was: Option<Viewport>) -> bool {
+        if !self.found_crashed(tab).await {
+            return false;
+        }
+        let back = async {
+            if was.is_none() {
+                // Without a page to size, the end of an override leaves its
+                // size: this one leaves the right one.
+                let sizing = tab.sizing.lock().await;
+                let view = *tab.view_size.lock().unwrap_or_else(|e| e.into_inner());
+                let own = Scaled {
+                    scale: 1.0,
+                    css: view.unwrap_or(sizing.initial_css),
+                };
+                self.set_density(tab, Some(own), false).await?;
+            }
+            self.override_viewport(tab, was, std::future::pending())
+                .await
+        };
+        // It ends with the crash, once Chromium has the size.
+        let _ = clast_browser_engine::checking_start(|| Ok(()), back).await;
+        let sizing = tab.sizing.lock().await;
+        (sizing.explicit, sizing.unsure) == (was, false)
     }
 
     async fn override_media(&self, tab: &Tab, update: MediaFeatures) -> Result<()> {
@@ -11246,6 +11286,60 @@ mod tests {
         assert_eq!(live.sizing.lock().await.explicit, Some(view(500)));
     }
 
+    /// #1143: the page crashes while a preset waits for a screenshot, or once
+    /// Chromium was sent the size. The one that comes back has the old size.
+    #[tokio::test]
+    async fn a_preset_refused_by_a_crash_leaves_the_size() {
+        const PAGE: &str = "data:text/html,<title>-</title>";
+        let (_chromium, context) = launched().await;
+        let tab = context.open_tab(Some(PAGE)).await.unwrap();
+        let live = context.tab(&tab).await.unwrap();
+        let phone = DeviceEmulation {
+            touch: Some(Touch::On),
+            user_agent: Some(UserAgent::Mobile),
+        };
+        let size = Some(Viewport::new(400, 800, 1.0));
+        for was in [None, Some(Viewport::new(1000, 700, 1.0))] {
+            for waits in [true, false] {
+                let step = format!("{was:?}, waits: {waits}");
+                context.set_viewport(&tab, was).await.unwrap();
+                let width = context.viewport_sample(&live).await.unwrap()[0];
+                let capture = live.capture.lock().await;
+                let crash = async {
+                    // Long enough for the preset to get to the screenshot.
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    assert!(live.sizing.try_lock().is_err(), "{step}");
+                    let mut capture = Some(capture);
+                    if !waits {
+                        capture = None;
+                        let sent = || {
+                            live.scaled
+                                .lock()
+                                .unwrap()
+                                .is_some_and(|s| s.css[0] == 400.0)
+                        };
+                        while !sent() {
+                            tokio::task::yield_now().await;
+                        }
+                    }
+                    context
+                        .cdp
+                        .send_and_forget(Some(&live.session), "Page.crash", json!({}));
+                    while !context.cdp.crashed(&live.session) {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                    drop(capture);
+                };
+                let (refused, ()) = tokio::join!(context.emulate_device(&tab, size, phone), crash);
+                assert!(refused.is_err(), "{step}");
+                assert_eq!(live.sizing.lock().await.explicit, was, "{step}");
+                context.navigate(&tab, PAGE).await.unwrap();
+                let now = context.viewport_sample(&live).await.unwrap()[0];
+                assert_eq!(now, width, "{step}: {refused:?}");
+            }
+        }
+    }
+
     /// A dialog that opens while a swipe rests at its end keeps the lift from
     /// the page, which gets a cancelled touch once the dialog is gone. The
     /// wheel beside a held finger leaves the finger where it is.
@@ -11253,12 +11347,10 @@ mod tests {
     async fn a_dialog_or_the_wheel_leaves_a_finger_right() {
         const PAGE: &str = "data:text/html,<title>-</title><style>body{margin:0}</style>\
             <button style='width:300px;height:300px'>B</button><script>\
-            const said = []; let asked = false;\
+            const said = [];\
             const say = (e) => { said.push(e.type + Math.round(e.changedTouches[0].clientX));\
                 document.title = said.join() };\
-            addEventListener('touchend', say); addEventListener('touchcancel', say);\
-            addEventListener('touchmove', (e) => { if (e.touches[0].clientY < 25 && !asked) {\
-                asked = true; setTimeout(() => alert('now'), 70) } })</script>";
+            addEventListener('touchend', say); addEventListener('touchcancel', say)</script>";
         let (_chromium, context) = launched().await;
         let tab = context.open_tab(None).await.unwrap();
         let touch = DeviceEmulation {
@@ -11285,7 +11377,23 @@ mod tests {
             }
             panic!("no {wanted} in {title}");
         };
-        let stopped = point(Pointer::Drag(vec![[50.0, 250.0], [50.0, 20.0]])).await;
+        // The last rest ends once the dialog is there. By the clock, the finger
+        // of a slow machine can lift before a page asks (#1149).
+        let live = context.tab(&tab).await.unwrap();
+        let rests = std::sync::atomic::AtomicUsize::new(0);
+        let rest = async || {
+            if rests.fetch_add(1, Ordering::Relaxed) == 1 {
+                let ask = json!({ "expression": "setTimeout(() => alert('now'))" });
+                let _ = context.call(&live, "Runtime.evaluate", ask).await;
+                let mut shown = live.revision.dialog();
+                let shown = shown.wait_for(Option::is_some);
+                let shown = tokio::time::timeout(Duration::from_secs(10), shown).await;
+                drop(shown.expect("the page asks").unwrap());
+            }
+        };
+        let stopped = context
+            .swipe(&live, &[[50.0, 250.0], [50.0, 20.0]], 0, rest)
+            .await;
         assert!(
             matches!(
                 stopped,
