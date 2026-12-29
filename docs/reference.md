@@ -1363,8 +1363,9 @@ back.
   worker, so its own requests fail or slow down for all of them. It is offline
   while any tab that shows its site, or is on its way there, is offline, and back
   once none is. That goes for each worker of the site, whatever its scope. A
-  site's first worker cannot register meanwhile either, as its script does not load. When several of them are slow, it has the longest `latency_ms` and
-  the lowest speeds of all.
+  site's first worker cannot register meanwhile either, as its script does not
+  load. When several of them are slow, it has the longest `latency_ms` and the
+  lowest speeds of all.
 - **Other tabs** keep their network otherwise, but Chromium keeps
   `navigator.onLine` for each process. A page's popup of the same site shares the
   page's, unless it opened with `noopener`. It can read false as well, and when it
