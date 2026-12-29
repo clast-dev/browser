@@ -19,18 +19,16 @@ use tokio::sync::mpsc;
 
 use super::composing::Place;
 use super::files::Files;
-use super::history::HistoryWindow;
 use super::leave::{HandedBack, Target};
 use super::own::{self, OwnTabs};
+use super::screens::Open;
 use super::session_list::{self, Connection};
-use super::settings::SettingsWindow;
-use super::usage::UsageWindow;
-use super::{Link, WatchWindow, content_size, hint, replace_view, session_tabs};
+use super::{Link, WatchWindow, content_size, hint, session_tabs};
 use crate::address_prefix::Prefix;
 use crate::history::{self, Change};
 use crate::search::{search_engine, search_url, submission_url};
 use crate::sessions::{self, clean, cut};
-use crate::settings_search::{self, Entry};
+use crate::settings_search;
 use crate::suggest::{self, Remote, Suggestion};
 use crate::ui::address::{
     AddressEvent, AddressView, Destination, SuggestionFacts, SuggestionUpdate,
@@ -38,13 +36,14 @@ use crate::ui::address::{
 use crate::ui::home::{HomeEvent, HomeView, page_title};
 use crate::ui::servers::{Chosen, app_servers};
 use crate::ui::sessions::{Hint, NamedTab};
-use crate::ui::sidebar::{Selected, SidebarEvent, SidebarFacts, SidebarView, Watched};
+use crate::ui::sidebar::{OpenScreen, Selected, SidebarEvent, SidebarFacts, SidebarView, Watched};
 use crate::ui::tabs::{TabAction, TabItem, TabsEvent, TabsView};
 use crate::ui::theme;
 use crate::watched_input::visible_char;
 use crate::{TabCommand, TabRow};
 
-const NARROW_BELOW: f32 = 640.;
+/// A narrower window has a rail for a sidebar.
+pub(super) const NARROW_BELOW: f32 = 640.;
 /// Longer page titles are cut in the window's title.
 const MAX_TITLE: usize = 80;
 /// An address of an agent's tab that is longer shows cut off, and an edit of
@@ -72,43 +71,6 @@ pub(super) enum Showing {
     Agent(Entity<WatchWindow>),
 }
 
-/// Where a screen that takes the whole window goes back to.
-#[derive(Clone)]
-pub(super) struct Back {
-    pub to: Target,
-    /// What was marked in the sidebar's list.
-    pub selected: Option<Selected>,
-}
-
-impl Back {
-    pub fn label(&self) -> &'static str {
-        match self.to {
-            Target::Tab(..) => "Back to the agent's tab",
-            Target::OwnTabs => "Back to your tabs",
-            _ => "Back to the start page",
-        }
-    }
-
-    pub fn open(
-        &self,
-        endpoint: Endpoint,
-        tasks: tokio::runtime::Handle,
-        svg: SvgRenderer,
-        window: &mut Window,
-        cx: &mut gpui::App,
-    ) {
-        let Self { mut to, selected } = self.clone();
-        // They may have ended since, and coming back makes no new workspace.
-        let own = own::own_tabs(&endpoint, &tasks, cx);
-        if matches!(to, Target::OwnTabs) && !own.read(cx).has_tabs() {
-            to = Target::Home;
-        }
-        replace_view(window, cx, |window, cx| {
-            BrowserWindow::new(endpoint, tasks, svg, Some(to), selected, window, cx)
-        });
-    }
-}
-
 pub(super) struct BrowserWindow {
     focus: FocusHandle,
     pub(super) endpoint: Endpoint,
@@ -120,12 +82,17 @@ pub(super) struct BrowserWindow {
     home: Entity<HomeView>,
     files: Entity<Files>,
     pub(super) showing: Showing,
+    /// Settings, History or Usage over the start page, which is on show then.
+    pub(super) screen: Option<Open>,
+    /// A tab on its way back after a screen, for which the field has what the
+    /// person typed before.
+    pub(super) drafted: Option<Tab>,
     /// The person's tab on show, and its page once it has one to show.
     pub(super) shown: Option<Tab>,
     pub(super) page: Option<Entity<WatchWindow>>,
     /// The person chose this one of their tabs while the window showed
     /// something else, and it is not on show among theirs yet.
-    wanted: Option<Tab>,
+    pub(super) wanted: Option<Tab>,
     /// A tab the person asked for is on its way. The start page shows for it
     /// already.
     pub(super) expecting: bool,
@@ -156,13 +123,12 @@ pub(super) struct BrowserWindow {
 
 impl BrowserWindow {
     /// Without `first` it shows the person's tab shown last, or the start page
-    /// when they have none. `selected` is marked in the sidebar's list.
+    /// when they have none.
     pub fn new(
         endpoint: Endpoint,
         tasks: tokio::runtime::Handle,
         svg: SvgRenderer,
         first: Option<Target>,
-        selected: Option<Selected>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -184,7 +150,7 @@ impl BrowserWindow {
             .with_one_engine();
             let hint: Hint =
                 Rc::new(|text, _, window, cx| hint(text.to_owned().into(), window, cx));
-            SidebarView::new(tabs, servers, selected, hint, window, cx)
+            SidebarView::new(tabs, servers, hint, window, cx)
         });
         let address = cx.new(|cx| {
             let hint = |text: &str, window: &mut Window, cx: &mut gpui::App| {
@@ -242,7 +208,8 @@ impl BrowserWindow {
                         let why = format!("Could not save the layout: {error}");
                         view.error = Some(why.into());
                     }
-                    view.focus_address(false, window, cx);
+                    // A press there can end after a screen opened.
+                    view.focus_page(window, cx);
                 }
             }),
             cx.observe(&files, |_, _, cx| cx.notify()),
@@ -263,8 +230,16 @@ impl BrowserWindow {
             }),
         ];
         let (asks, listener) = session_list::listen(&endpoint, &tasks, cx);
+        let focus = cx.focus_handle();
+        // A press beside a screen, on nothing that takes the keys. They stay.
+        cx.on_focus(&focus, window, |view, window, cx| {
+            if let Some(open) = &view.screen {
+                open.focus(window, cx);
+            }
+        })
+        .detach();
         let mut view = Self {
-            focus: cx.focus_handle(),
+            focus,
             endpoint,
             tasks,
             svg,
@@ -274,6 +249,8 @@ impl BrowserWindow {
             home,
             files,
             showing: Showing::Home,
+            screen: None,
+            drafted: None,
             shown: None,
             page: None,
             wanted: None,
@@ -310,8 +287,7 @@ impl BrowserWindow {
         view
     }
 
-    /// The same for a window that the person opens, and not one they come back
-    /// to from a screen.
+    /// The same for a window that the person opens, which looks at their servers.
     pub fn opened(self, cx: &mut Context<Self>) -> Self {
         self.sidebar.update(cx, |view, _| view.opened());
         self
@@ -329,6 +305,7 @@ impl BrowserWindow {
     /// while they have none.
     pub(super) fn shows_home(&self, cx: &gpui::App) -> bool {
         match self.showing {
+            _ if self.screen.is_some() => false,
             Showing::Home => true,
             Showing::Agent(_) => false,
             Showing::Own => {
@@ -341,7 +318,8 @@ impl BrowserWindow {
     }
 
     /// Shows `target`, unless the agent's tab on show has to be handed back or
-    /// something in it saved first. That tab says so then.
+    /// something in it saved first. That tab says so then, and Settings does of
+    /// what it refuses.
     pub(super) fn go_to(&mut self, target: Target, window: &mut Window, cx: &mut Context<Self>) {
         // Also when the tab on show says why the person stays there.
         self.sidebar.update(cx, |view, cx| view.close_panel(cx));
@@ -361,6 +339,9 @@ impl BrowserWindow {
                 self.agent_changed(window, cx);
                 return;
             }
+        }
+        if !self.screen_lets_go(window, cx) {
+            return;
         }
         let own = matches!(self.showing, Showing::Own);
         match target {
@@ -398,22 +379,8 @@ impl BrowserWindow {
                     view.enter(window, cx);
                 });
             }
-            Target::Settings(entry) => self.show_settings(entry, window, cx),
-            Target::History { by_keys } => {
-                let back = self.leave_for_screen(window, cx);
-                let (endpoint, tasks) = (self.endpoint.clone(), self.tasks.clone());
-                let svg = self.svg.clone();
-                replace_view(window, cx, |window, cx| {
-                    HistoryWindow::new(endpoint, tasks, svg, back, by_keys, window, cx)
-                });
-            }
-            Target::Usage => {
-                let back = self.leave_for_screen(window, cx);
-                let (endpoint, tasks) = (self.endpoint.clone(), self.tasks.clone());
-                let svg = self.svg.clone();
-                replace_view(window, cx, |window, cx| {
-                    UsageWindow::new(endpoint, tasks, svg, back, window, cx)
-                });
+            Target::Settings(_) | Target::History { .. } | Target::Usage => {
+                self.show_screen(&target, window, cx);
             }
         }
         cx.notify();
@@ -421,7 +388,8 @@ impl BrowserWindow {
 
     /// Lets go of what the page area shows, for the start page. The person's
     /// tabs stay open, and the list marks the session they leave.
-    fn leave(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn leave(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        (self.screen, self.drafted) = (None, None);
         self.agent_events.clear();
         match std::mem::replace(&mut self.showing, Showing::Home) {
             Showing::Home => {}
@@ -442,21 +410,6 @@ impl BrowserWindow {
             }
         }
         self.error = None;
-    }
-
-    /// The same for a screen in place of the whole window, with the way back.
-    fn leave_for_screen(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Back {
-        let to = match &self.showing {
-            Showing::Home => Target::Home,
-            Showing::Own => Target::OwnTabs,
-            Showing::Agent(page) => {
-                let page = page.read(cx);
-                Target::Tab(page.link.clone().into(), page.tab.clone())
-            }
-        };
-        self.leave(window, cx);
-        let selected = self.sidebar.read(cx).selected(cx);
-        Back { to, selected }
     }
 
     fn start_home(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -643,11 +596,16 @@ impl BrowserWindow {
                 self.sidebar.read(cx).scroll_to_tab(at, cx);
             }
         }
+        let drafted = switched
+            && self
+                .drafted
+                .take()
+                .is_some_and(|tab| self.shown == Some(tab));
         let back = (self.shown.clone().filter(|_| switched && !self.expecting))
             .and_then(|tab| self.own.update(cx, |own, _| own.take_back(&tab)));
         if let Some((url, going)) = &back {
             self.address.update(cx, |view, cx| {
-                view.sync(url, true, true, window, cx);
+                view.sync(url, !drafted, true, window, cx);
             });
             if *going {
                 self.leaving = Leaving::Loading;
@@ -680,7 +638,7 @@ impl BrowserWindow {
             self.focus_address(false, window, cx);
         } else if first.is_none() && self.leaving == Leaving::No && !self.expecting {
             // What the person typed for the new tab meanwhile stays.
-            let replaces = switched && arrival.is_none();
+            let replaces = switched && arrival.is_none() && !drafted;
             self.address.update(cx, |view, cx| {
                 view.sync(url, replaces, true, window, cx);
             });
@@ -702,7 +660,7 @@ impl BrowserWindow {
                 self.focus_page(window, cx);
             }
         }
-        if switched && arrival.is_none() && !self.expecting {
+        if switched && arrival.is_none() && !self.expecting && !drafted {
             self.focus_page(window, cx);
         } else if self.shows_home(cx) && self.page_has_keys(window, cx) {
             // Back at the start page, which covers the tab's page.
@@ -724,7 +682,7 @@ impl BrowserWindow {
         }
     }
 
-    fn sync_home(&self, cx: &mut Context<Self>) {
+    pub(super) fn sync_home(&self, cx: &mut Context<Self>) {
         let own = self.own.read(cx);
         // The service finds the sites for the person's own workspace alone.
         if !own.is_started() {
@@ -832,6 +790,9 @@ impl BrowserWindow {
 
     /// Gives the page the keys, or the address while the start page shows.
     fn focus_page(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(open) = &self.screen {
+            return open.focus(window, cx);
+        }
         match self.agent().or(self.page.as_ref()) {
             _ if self.shows_home(cx) => self.focus_address(false, window, cx),
             Some(page) => page.read(cx).focus.clone().focus(window, cx),
@@ -844,7 +805,7 @@ impl BrowserWindow {
         page.is_some_and(|page| page.read(cx).focus.is_focused(window))
     }
 
-    fn focus_address(&self, select: bool, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn focus_address(&self, select: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.address
             .update(cx, |view, cx| view.focus(select, window, cx));
     }
@@ -868,6 +829,7 @@ impl BrowserWindow {
     /// Opens a tab that goes to `address`, or to the start page. One is on its
     /// way at a time, and an address meanwhile is for that one.
     fn open_tab(&mut self, address: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        self.drafted = None;
         if address.is_none() && !self.expecting {
             self.address.update(cx, |view, cx| {
                 view.sync("", true, true, window, cx);
@@ -1023,6 +985,8 @@ impl BrowserWindow {
                 if hit.is_none() && !text.is_empty() {
                     return Err("No matching settings.".into());
                 }
+                // It was for the settings, and not an address to come back to.
+                self.restore_address(window, cx);
                 self.go_to(Target::Settings(hit), window, cx);
             }
             Prefix::Chromium => {
@@ -1225,14 +1189,16 @@ impl BrowserWindow {
         }
         let stroke = &event.keystroke;
         let control = stroke.modifiers == Modifiers::control();
-        let forward = tab_shortcut(stroke);
-        let address = address_shortcut(stroke).filter(|_| {
+        // A screen has no tab and no address to act on.
+        let page = self.screen.is_none();
+        let forward = tab_shortcut(stroke).filter(|_| page);
+        let address = address_shortcut(stroke).filter(|_| page).filter(|_| {
             (agent.as_ref()).is_none_or(|page| page.read(cx).lends_shortcuts(window, cx))
         });
         let named = control
             && match stroke.key.as_str() {
                 "t" | "," => true,
-                "w" => agent.is_none(),
+                "w" => page && agent.is_none(),
                 _ => false,
             };
         if !named && forward.is_none() && address.is_none() {
@@ -1265,8 +1231,9 @@ impl BrowserWindow {
     }
 
     /// From a button of the window the agent's page hears of the keys, too: it
-    /// takes Escape for what is open over it.
+    /// takes Escape for what is open over it. So does a screen, which closes.
     fn key_for_page(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.key_for_screen(event, window, cx);
         if let Some(page) = self.agent().cloned()
             && !page.read(cx).focus.contains_focused(window, cx)
         {
@@ -1316,24 +1283,6 @@ impl BrowserWindow {
                 DriveInput::Forward => row.can_go_forward,
                 _ => !self.shows_home(cx),
             }
-    }
-
-    fn show_settings(
-        &mut self,
-        entry: Option<&'static Entry>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        // A service reached without its files has no settings to change here.
-        let Some(state_dir) = self.endpoint.state_dir.clone() else {
-            return;
-        };
-        let back = self.leave_for_screen(window, cx);
-        let (endpoint, tasks) = (self.endpoint.clone(), self.tasks.clone());
-        let svg = self.svg.clone();
-        replace_view(window, cx, |window, cx| {
-            SettingsWindow::new(endpoint, state_dir, tasks, svg, back, window, cx).at(entry)
-        });
     }
 
     fn sidebar_event(
@@ -1387,6 +1336,7 @@ impl BrowserWindow {
     /// Whether the person did nothing since the list opened on `server`.
     pub(super) fn rests_on(&self, server: &Chosen, cx: &gpui::App) -> bool {
         matches!(self.showing, Showing::Home)
+            && self.screen.is_none()
             && !self.address.read(cx).is_edited(cx)
             && self.sidebar.read(cx).rests_on(server, cx)
     }
@@ -1420,12 +1370,14 @@ impl BrowserWindow {
                 tabs: named.collect(),
             }
         });
+        let screen = self.screen.as_ref();
         let facts = SidebarFacts {
             opening: self.expecting,
-            home: matches!(self.showing, Showing::Home),
+            home: screen.is_none() && matches!(self.showing, Showing::Home),
             settings: self.endpoint.state_dir.is_some(),
             narrow,
             window,
+            screen: screen.map_or(OpenScreen::None, |open| open.in_sidebar(cx)),
         };
         self.sidebar
             .update(cx, |view, cx| view.show(rows, watched, facts, cx));
@@ -1573,6 +1525,7 @@ impl Render for BrowserWindow {
         // An agent's page draws the questions about its files itself.
         let files = matches!(self.showing, Showing::Own).then(|| self.files.clone());
         let viewer = (self.agent()).and_then(|page| page.read(cx).capture_viewer());
+        let beside = div().flex_1().min_w_0().h_full().flex().flex_col();
         div()
             .relative()
             .size_full()
@@ -1601,13 +1554,9 @@ impl Render for BrowserWindow {
                     .h_full()
                     .child(self.sidebar.clone()),
             )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .flex()
-                    .flex_col()
+            .child(match &self.screen {
+                Some(open) => beside.tab_group().tab_index(1).child(open.view()),
+                None => beside
                     .child(
                         div()
                             .tab_group()
@@ -1626,7 +1575,7 @@ impl Render for BrowserWindow {
                             .children(below)
                             .children(files),
                     ),
-            )
+            })
             .children(viewer)
     }
 }
@@ -1646,12 +1595,13 @@ mod tests {
     use super::super::files::News;
     use super::super::leave::CLOSED_MEANWHILE;
     use super::super::own::tests::Asked;
+    use super::super::screens::Screen;
     use super::super::session_tabs::SessionTab;
     use super::super::tests::{asked, empty_page, frame};
-    use super::super::{Connection, Control, Feed, shown};
+    use super::super::{Connection, Control, Feed};
     use super::*;
-    use crate::Frame;
     use crate::search_engines::{self, Fields};
+    use crate::{DevServers, Frame};
 
     struct Opened<'a> {
         view: Entity<BrowserWindow>,
@@ -1680,7 +1630,7 @@ mod tests {
             let own = cx.new(|cx| {
                 let tasks = runtime.handle().clone();
                 let first = Some(Target::OwnTabs);
-                BrowserWindow::new(endpoint, tasks, svg, first, None, window, cx)
+                BrowserWindow::new(endpoint, tasks, svg, first, window, cx)
             });
             view = Some(own.clone());
             Root::new(own, window, cx)
@@ -1754,6 +1704,21 @@ mod tests {
             })
         }
 
+        fn screen(&mut self) -> &'static str {
+            self.view.read_with(self.cx, |view, _| {
+                match view.screen.as_ref().map(|open| &open.screen) {
+                    Some(Screen::Settings(_)) => "settings",
+                    Some(Screen::History(_)) => "history",
+                    Some(Screen::Usage(_)) => "usage",
+                    None => "",
+                }
+            })
+        }
+
+        fn has_screen(&mut self) -> bool {
+            (self.view).read_with(self.cx, |view, _| view.screen.is_some())
+        }
+
         fn has_page(&mut self) -> bool {
             self.view.read_with(self.cx, |view, _| view.page.is_some())
         }
@@ -1789,8 +1754,8 @@ mod tests {
             meanwhile(self);
             let view = self.cx.update(|window, cx| {
                 let (endpoint, tasks, svg) = link;
-                let view = cx
-                    .new(|cx| BrowserWindow::new(endpoint, tasks, svg, Some(to), None, window, cx));
+                let view =
+                    cx.new(|cx| BrowserWindow::new(endpoint, tasks, svg, Some(to), window, cx));
                 let shown = view.clone();
                 window.replace_root(cx, |window, cx| Root::new(shown, window, cx));
                 view
@@ -2492,12 +2457,10 @@ mod tests {
             window.enter(text);
             window.cx.simulate_keystrokes("enter");
             window.cx.run_until_parked();
-            let settings = window.cx.update(|window, cx| {
-                let root = window.root::<Root>().flatten().unwrap();
-                shown::<SettingsWindow>(root.into(), cx).is_some()
-            });
-            assert_eq!(settings, text == "set:", "{text}");
+            assert_eq!(window.has_screen(), text == "set:", "{text}");
         }
+        window.cx.simulate_keystrokes("escape");
+        assert_eq!(window.address(), ONE, "that was no address");
     }
 
     fn blank_frame(image: Arc<gpui::RenderImage>, url: &str) -> super::super::Frame {
@@ -2715,24 +2678,199 @@ mod tests {
     }
 
     #[gpui::test]
-    fn closing_a_screen_shows_the_agents_tab_again(cx: &mut TestAppContext) {
+    fn closing_a_screen_shows_the_same_tab_again(cx: &mut TestAppContext) {
+        let mut window = open(cx, &[ONE, TWO]);
+        for screen in ["settings", "history", "usage"] {
+            window.click(screen);
+            assert_eq!(window.screen(), screen);
+            assert_eq!(frame(window.cx), window.view, "the one root view");
+            window.click(screen);
+            assert_eq!(window.screen(), "");
+            assert_eq!(frame(window.cx), window.view);
+            assert!(window.page_has_keys());
+            assert_eq!(window.address(), ONE);
+        }
+        for screen in ["settings", "history", "usage"] {
+            window.watch("t7");
+            window.click(screen);
+            assert_eq!(window.screen(), screen);
+            assert!(window.watched().is_none(), "nothing watches it meanwhile");
+            window.click(screen);
+            let page = window.watched().expect("the agent's tab");
+            page.read_with(window.cx, |page, _| {
+                assert_eq!(
+                    (page.link.session.as_str(), page.tab.0.as_str()),
+                    ("w1", "t7")
+                );
+            });
+        }
+    }
+
+    #[gpui::test]
+    fn a_press_beside_a_screen_leaves_it_the_keys(cx: &mut TestAppContext) {
         let mut window = open(cx, &[ONE]);
-        window.watch("t7");
+        window.activate();
+        window.click("usage");
+        let sidebar = window.cx.debug_bounds("sidebar").unwrap();
+        let nothing = point(sidebar.center().x, gpui::px(200.));
+        window.cx.simulate_click(nothing, Modifiers::none());
+        window.cx.run_until_parked();
+        window.cx.simulate_keystrokes("3");
+        let kept = std::fs::read_to_string(window.state.path().join("usage-indicator"));
+        assert_eq!(kept.unwrap(), "Both false\n");
+    }
+
+    #[gpui::test]
+    fn the_frame_stays_around_a_screen(cx: &mut TestAppContext) {
+        let mut window = open(cx, &[ONE, TWO]);
+        let place = |window: &mut Opened, part| window.cx.debug_bounds(part);
+        let sidebar = place(&mut window, "sidebar").unwrap();
+        for button in ["history", "usage", "settings"] {
+            window.click(button);
+            assert!(window.has_screen(), "{button}");
+            assert!(!window.has_page(), "nothing drives the tab meanwhile");
+            assert_eq!(place(&mut window, "sidebar").unwrap(), sidebar);
+            assert_eq!(place(&mut window, "address"), None);
+            // Settings has its sections there.
+            assert_eq!(place(&mut window, "tab-t0").is_some(), button != "settings");
+        }
+        // Each took over the way back.
+        window.click("settings");
+        assert!(!window.has_screen() && window.page_has_keys());
+        assert_eq!(window.address(), ONE);
+
+        window.click("history");
+        window.asked.commands();
+        window.click("tab-t1");
+        assert!(!window.has_screen());
+        let select = TabCommand::Select(Tab("t1".into()));
+        assert_eq!(window.asked.commands(), [select]);
+        window.change(|frame| assert!(frame.tabs.select(&Tab("t1".into()))));
+        assert!(window.page_has_keys());
+        assert_eq!(window.address(), TWO);
+    }
+
+    #[gpui::test]
+    fn an_unsent_address_is_there_after_a_screen(cx: &mut TestAppContext) {
+        let mut window = open(cx, &[ONE]);
+        // On the start page of a new tab, before and after it is open.
+        window.cx.simulate_keystrokes("ctrl-t");
+        window.cx.simulate_input("two");
+        window.cx.simulate_keystrokes("ctrl-, ctrl-,");
+        assert_eq!(window.address(), "two");
+        window.open_arrives("t1");
         window.cx.simulate_keystrokes("ctrl-,");
-        let settings = window.cx.update(|window, cx| {
-            let root = window.root::<Root>().flatten().unwrap();
-            shown::<SettingsWindow>(root.into(), cx).is_some()
-        });
-        assert!(settings);
+        assert!(window.has_screen());
         window.cx.simulate_keystrokes("escape");
-        let back = frame(window.cx);
-        back.read_with(window.cx, |view, cx| {
-            let page = view.agent().expect("the agent's tab").read(cx);
-            assert_eq!(
-                (page.link.session.as_str(), page.tab.0.as_str()),
-                ("w1", "t7")
-            );
+        assert!(!window.has_screen());
+        window.cx.simulate_input(" more");
+        assert_eq!(window.address(), "two more", "the keys go on there");
+
+        // The tab came while the screen was open.
+        window.cx.simulate_keystrokes("ctrl-t");
+        window.cx.simulate_input("three");
+        window.cx.simulate_keystrokes("ctrl-,");
+        window.open_arrives("t2");
+        window.cx.simulate_keystrokes("escape");
+        assert_eq!(window.address(), "three");
+
+        // It came, and another one is on show by then.
+        window.cx.simulate_keystrokes("ctrl-t");
+        window.cx.simulate_input("lost");
+        window.cx.simulate_keystrokes("ctrl-,");
+        window.open_arrives("t3");
+        window.change(|frame| assert!(frame.tabs.select(&Tab("t0".into()))));
+        window.cx.simulate_keystrokes("escape");
+        assert_eq!(window.address(), ONE);
+
+        // An accepted prefix belongs to the address.
+        window.enter("ch");
+        window.cx.simulate_keystrokes("tab");
+        window.cx.simulate_input("five.test");
+        window.cx.simulate_keystrokes("ctrl-, escape");
+        window.asked.commands();
+        window.cx.simulate_keystrokes("enter");
+        assert_eq!(window.asked.commands(), [TabCommand::Open(None)]);
+        window.answer(TabCommand::Open(None), Some("No room."));
+        assert_eq!(window.loads(), 0, "it is for a new tab");
+        window.change(|frame| assert!(frame.tabs.select(&Tab("t2".into()))));
+        window.cx.simulate_keystrokes("ctrl-l");
+        window.enter("three");
+
+        // A page brought up another tab meanwhile.
+        window.cx.simulate_keystrokes("ctrl-,");
+        window.change(|frame| assert!(frame.tabs.select(&Tab("t0".into()))));
+        window.asked.commands();
+        window.cx.simulate_keystrokes("escape");
+        let select = TabCommand::Select(Tab("t2".into()));
+        assert_eq!(window.asked.commands(), [select]);
+        assert_eq!(window.address(), "three", "at once");
+        // Another screen before the tab is there.
+        window.cx.simulate_keystrokes("ctrl-, escape");
+        assert_eq!(window.address(), "three", "again");
+        window.cx.simulate_input("+");
+        window.change(|_| {});
+        window.change(|frame| assert!(frame.tabs.select(&Tab("t2".into()))));
+        window.cx.simulate_input("1");
+        assert_eq!(window.address(), "three+1", "also what comes meanwhile");
+
+        // Ctrl+T before that tab is there.
+        window.cx.simulate_keystrokes("ctrl-,");
+        window.change(|frame| assert!(frame.tabs.select(&Tab("t0".into()))));
+        window.cx.simulate_keystrokes("escape ctrl-t");
+        assert_eq!(window.address(), "");
+        window.open_arrives("t4");
+        assert_eq!(window.address(), "", "it is for another tab");
+        window.change(|frame| assert!(frame.tabs.select(&Tab("t2".into()))));
+        window.enter("three");
+
+        // Without its tab it goes: another one has its own address.
+        window.cx.simulate_keystrokes("ctrl-,");
+        window.change(|frame| {
+            frame.apply(&Event::TabClosed { tab: "t2".into() });
+            assert!(frame.tabs.select(&Tab("t0".into())));
         });
+        window.cx.simulate_keystrokes("escape");
+        assert_eq!(window.address(), ONE);
+        assert!(window.page_has_keys());
+
+        // And the start page apart from any tab.
+        window.click("home-entry");
+        window.cx.simulate_input("four");
+        window.click("usage");
+        window.click("history");
+        window.click("history");
+        assert!(!window.has_screen());
+        assert_eq!(window.address(), "four");
+        window.go_to(Target::OwnTabs);
+        assert_eq!(window.loads(), 0, "nobody sent any of them");
+    }
+
+    #[gpui::test]
+    fn a_screen_has_no_tab_or_address_for_the_keys(cx: &mut TestAppContext) {
+        let mut window = open(cx, &[ONE, TWO]);
+        for screen in ["settings", "history", "usage"] {
+            window.click(screen);
+            window.asked.commands();
+            window
+                .cx
+                .simulate_keystrokes("ctrl-l ctrl-w ctrl-tab ctrl-r alt-left");
+            assert!(window.has_screen(), "{screen}");
+            assert_eq!(window.asked.commands(), [], "{screen}");
+            let typing = window.view.update_in(window.cx, |view, window, cx| {
+                view.address.read(cx).has_focus(window, cx)
+            });
+            assert!(!typing, "nobody sees the address on {screen}");
+            // Also from what is beside the screen.
+            window.cx.update(|window, cx| {
+                window.focus_prev(cx);
+                window.focus_prev(cx);
+            });
+            window.cx.simulate_keystrokes("ctrl-t");
+            assert!(!window.has_screen(), "{screen}");
+            assert_eq!(window.asked.commands(), [TabCommand::Open(None)]);
+            window.answer(TabCommand::Open(None), Some("No room."));
+        }
     }
 
     /// Its workspace would be a session that nobody asked for, and keep the
@@ -2749,7 +2887,6 @@ mod tests {
         window.cx.run_until_parked();
         window.cx.simulate_keystrokes("ctrl-,");
         window.cx.simulate_keystrokes("escape");
-        window.view = frame(window.cx);
         assert!(!started(window.cx), "they come back to no tab");
         assert!(window.cx.debug_bounds("notice").is_some(), "it cost a tab");
 
@@ -2777,7 +2914,6 @@ mod tests {
         own.update(window.cx, |own, cx| own.stop(cx));
         window.cx.run_until_parked();
         window.cx.simulate_keystrokes("escape");
-        window.view = frame(window.cx);
         window.cx.run_until_parked();
         let started = |cx: &mut VisualTestContext| own.read_with(cx, |own, _| own.is_started());
         assert!(!started(window.cx));
@@ -2843,6 +2979,62 @@ mod tests {
         assert!(line.sent.try_recv().is_err(), "nobody handed it back");
         window.click("hand-back-and-watch");
         assert!(matches!(line.sent.try_recv(), Ok(Command::HandBack)));
+    }
+
+    #[gpui::test]
+    fn a_press_on_the_start_page_ends_nothing_in_a_screen(cx: &mut TestAppContext) {
+        let mut window = open(cx, &["about:blank"]);
+        window.change(|frame| {
+            let site = serde_json::json!([{
+                "project": null,
+                "servers": [{ "label": "Shop", "url": "http://localhost:3000/", "up": true }],
+            }]);
+            frame.dev_servers = DevServers::Available(serde_json::from_value(site).unwrap());
+        });
+        let typing = |window: &mut Opened| {
+            window.view.update_in(window.cx, |view, window, cx| {
+                view.address.read(cx).has_focus(window, cx)
+            })
+        };
+        click_undrawn(&mut window, "home-url-0", |view, window, cx| {
+            view.go_to(Target::Settings(None), window, cx);
+        });
+        assert!(window.has_screen());
+        assert_eq!(window.asked.commands(), []);
+        // The same for a press on Grid or List.
+        window.view.update(window.cx, |view, cx| {
+            view.home.update(cx, |_, cx| {
+                cx.emit(HomeEvent::Layout {
+                    layout: crate::ui::home::Layout::Grid,
+                    changed: false,
+                });
+            });
+        });
+        window.cx.run_until_parked();
+        assert!(!typing(&mut window), "nobody sees the address");
+        window.cx.simulate_keystrokes("escape");
+        assert!(window.shows_home() && typing(&mut window));
+        window.click("home-url-0");
+        assert_eq!(window.loads(), 1, "a whole click opens it");
+    }
+
+    #[gpui::test]
+    fn the_keys_of_a_screen_close_it_from_the_sidebar_too(cx: &mut TestAppContext) {
+        let mut window = open(cx, &[ONE]);
+        for (screen, keys) in [
+            ("history", "ctrl-h"),
+            ("usage", "ctrl-u"),
+            ("usage", "escape"),
+            ("settings", "escape"),
+        ] {
+            window.click(screen);
+            window.cx.update(|window, cx| {
+                window.focus_prev(cx);
+            });
+            window.cx.simulate_keystrokes(keys);
+            assert!(!window.has_screen(), "{screen}: {keys}");
+            assert!(window.page_has_keys());
+        }
     }
 
     /// A click on `selector` whose release comes after `change` and before the

@@ -466,8 +466,8 @@ impl AddressView {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn prefix(&self) -> Option<&Prefix> {
+    /// The one the person accepted.
+    pub fn prefix(&self) -> Option<&Prefix> {
         self.prefix.as_ref()
     }
 }

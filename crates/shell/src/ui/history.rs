@@ -91,9 +91,9 @@ impl HistoryView {
 
     /// The search field, the Clear ranges and Close, for the window's top
     /// strip. `wraps` lets a strip that can grow keep the search field usable
-    /// in a narrow window.
+    /// in a narrow window. Close stays at the end of the first row.
     pub fn toolbar(&self, wraps: bool, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        div()
+        let controls = div()
             .flex_1()
             .min_w_0()
             .flex()
@@ -124,16 +124,31 @@ impl HistoryView {
                     .on_click(cx.listener(move |view, _, _, cx| {
                         view.ask(Change::Clear(range.since(unix_ms())), cx);
                     }))
-            }))
+            }));
+        let close = Button::new("close-history")
+            .ghost()
+            .small()
+            .icon(IconName::Close)
+            .tooltip(format!("{} ({})", self.back.label, self.back.shortcut))
+            .tooltip_placement(Placement::Bottom)
+            .accessibility_label(self.back.label)
+            .on_click(cx.listener(|_, _, _, cx| cx.emit(HistoryEvent::Close)));
+        div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .items_start()
+            .gap(theme::ui(8.))
+            .child(controls)
             .child(
-                Button::new("close-history")
-                    .ghost()
-                    .small()
-                    .icon(IconName::Close)
-                    .tooltip(format!("{} ({})", self.back.label, self.back.shortcut))
-                    .tooltip_placement(Placement::Bottom)
-                    .accessibility_label(self.back.label)
-                    .on_click(cx.listener(|_, _, _, cx| cx.emit(HistoryEvent::Close))),
+                div()
+                    .debug_selector(|| "close-history".to_owned())
+                    .flex_none()
+                    // As high as the search field, beside which it is.
+                    .h_8()
+                    .flex()
+                    .items_center()
+                    .child(close),
             )
     }
 
@@ -354,6 +369,10 @@ mod tests {
             let field = window.debug_bounds("history-search").unwrap();
             assert!(field.size.width >= gpui::px(180.), "{width}: {field:?}");
             assert!(field.right() <= gpui::px(width), "{width}: {field:?}");
+            // Not among the ranges that clear, which wrap.
+            let close = window.debug_bounds("close-history").unwrap();
+            assert_eq!(close.right(), gpui::px(width), "{width}");
+            assert_eq!(close.center().y, field.center().y, "{width}");
         }
     }
 
