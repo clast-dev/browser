@@ -2,18 +2,17 @@
 //! this computer and under them the servers with theirs, and the way to the
 //! window's other screens.
 //!
-//! The sessions here and on servers scroll as one list. They do not depend on
-//! each other: a server can be used while this computer's service is stopped,
-//! and the reverse. In a narrow window the sidebar is a rail, and the list
-//! opens beside it, over the page.
+//! The window gives the lists separate foldable sections or one scrolling
+//! page. Only the latter opens beside the rail, over the page.
 
-use clast_browser_sdk::Tab;
+use clast_browser_sdk::{Tab, Usage};
 use gpui::{
-    Context, Entity, EventEmitter, FocusHandle, KeyDownEvent, Modifiers, MouseDownEvent, Pixels,
-    ScrollHandle, SharedString, Subscription, WeakEntity, Window, deferred, div, prelude::*,
+    App, ClickEvent, Context, Div, Entity, EventEmitter, FocusHandle, KeyDownEvent, Modifiers,
+    MouseDownEvent, Pixels, ScrollHandle, SharedString, Stateful, Subscription, WeakEntity, Window,
+    deferred, div, prelude::*,
 };
 use gpui_component::{
-    Icon, Selectable as _, Sizable as _,
+    Disableable as _, Icon, Selectable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
 };
 use gpui_kit_assets::IconName;
@@ -109,10 +108,250 @@ pub(crate) struct SidebarFacts {
     pub screen: OpenScreen,
 }
 
+/// The frame around the lists. The window keeps the tab actions.
 pub(crate) struct SidebarView {
-    /// Of the list with the sessions and the servers.
+    pub tabs: Entity<TabsView>,
+    _events: Subscription,
+}
+
+/// Separate, foldable lists under a draggable title instead of one scrolling page.
+pub(crate) struct Sections {
+    pub title: Stateful<Div>,
+    pub resize: Option<gpui::AnyElement>,
+    pub update: Option<Stateful<Div>>,
+    pub hint: Hint,
+    pub settings_key: &'static str,
+    pub height: Option<Pixels>,
+    pub screen: OpenScreen,
+    pub home: bool,
+    pub tabs: TabsFacts,
+    pub sessions: Entity<SessionsView>,
+    pub servers: Option<Entity<ServersView>>,
+    pub open: bool,
+    pub nothing: &'static str,
+    pub watched: Option<(String, Tab)>,
+    pub remote: Option<(ServerId, String, Tab)>,
+    pub usage: Option<Usage>,
+}
+
+impl SidebarView {
+    pub fn new(tabs: Entity<TabsView>, events: Subscription) -> Self {
+        Self {
+            tabs,
+            _events: events,
+        }
+    }
+
+    pub fn scroll_to_tab(&self, place: usize, cx: &gpui::App) {
+        self.tabs.read(cx).scroll_to_item(place);
+    }
+
+    fn frame(width: Pixels) -> Div {
+        div()
+            .debug_selector(|| "sidebar".into())
+            .relative()
+            .flex_shrink_0()
+            .w(width)
+            .h_full()
+            .flex()
+            .flex_col()
+            .border_r_1()
+            .border_color(theme::LINE)
+    }
+
+    fn home(narrow: bool, selected: bool) -> Button {
+        entry(narrow, "home-entry", "Home", IconName::House).selected(selected)
+    }
+
+    fn body(
+        &self,
+        frame: Div,
+        screen: &OpenScreen,
+        layout: Layout,
+        narrow: bool,
+        rows: usize,
+        cx: &mut App,
+    ) -> Div {
+        if let OpenScreen::Settings { sections, .. } = screen {
+            let column = || div().flex_1().min_h_0().flex().flex_col();
+            let nav = sections.as_ref().and_then(WeakEntity::upgrade).map(|view| {
+                view.update(cx, |view, cx| {
+                    let nav = view.nav(narrow, cx);
+                    if layout == Layout::Section {
+                        return nav.into_any_element();
+                    }
+                    column()
+                        .relative()
+                        .child(nav)
+                        .child(scrollbar(view.nav_scroll.clone()))
+                        .into_any_element()
+                })
+            });
+            let title = section_header("SETTINGS", narrow);
+            return match layout {
+                Layout::Section => frame.child(title).children(nav),
+                Layout::Page => {
+                    frame.child(column().children((!narrow).then_some(title)).children(nav))
+                }
+            };
+        }
+        // In a low window the sessions give way first, and up to three tabs
+        // only once those have.
+        let kept = rows.min(3) as f32 * (ROW_HEIGHT + 2.);
+        frame.child(
+            div()
+                .flex_grow_1()
+                .flex_basis(theme::ui(SECTION_HEIGHT + kept))
+                .min_h(theme::ui(SECTION_HEIGHT))
+                .flex()
+                .flex_col()
+                .child(self.tabs.clone()),
+        )
+    }
+
+    pub fn sections(
+        &self,
+        facts: Sections,
+        home: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+        settings: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+        cx: &mut App,
+    ) -> Stateful<Div> {
+        let narrow = facts.tabs.collapsed;
+        let hinted = |id: &'static str, label: SharedString, button: Button| {
+            let hint = facts.hint.clone();
+            div()
+                .id(id)
+                .flex_shrink_0()
+                .tooltip(move |window, cx| hint(&label, None, window, cx))
+                .child(button)
+        };
+        let mut frame = Self::frame(gpui::px(facts.tabs.width)).child(facts.title);
+        let (label, icon) = match facts.screen {
+            OpenScreen::Settings { back, .. } => (back, IconName::ArrowLeft),
+            _ => {
+                let button = Self::home(narrow, facts.home)
+                    .disabled(!facts.tabs.can_act)
+                    .on_click(home);
+                frame = frame.child(hinted("home-entry-hint", "Home".into(), button));
+                ("Settings", IconName::Settings)
+            }
+        };
+        let rows = facts.tabs.rows.len();
+        frame = self.body(frame, &facts.screen, Layout::Section, narrow, rows, cx);
+        if !matches!(facts.screen, OpenScreen::Settings { .. }) {
+            let acts = facts.tabs.can_act;
+            self.tabs.update(cx, |view, _| view.set_facts(facts.tabs));
+            if !narrow {
+                let height = |most| {
+                    let most = theme::ui(most);
+                    facts.height.map_or(most, |height| most.min(height * 0.35))
+                };
+                facts.sessions.update(cx, |view, _| {
+                    view.open = facts.open;
+                    view.acts = acts;
+                    view.nothing = facts.nothing.into();
+                    view.watched = facts.watched;
+                    view.max_height = height(super::sessions::SECTION_HEIGHT);
+                    view.hint = facts.hint.clone();
+                });
+                frame = frame.child(facts.sessions);
+                if let Some(servers) = facts.servers.filter(|view| !view.read(cx).is_empty(cx)) {
+                    servers.update(cx, |view, _| {
+                        view.watched = facts.remote;
+                        view.max_height = height(1.5 * super::sessions::SECTION_HEIGHT);
+                        view.hint = facts.hint.clone();
+                    });
+                    frame = frame.child(servers);
+                }
+            }
+        }
+        let button = footer_button("settings", label, narrow)
+            .icon(icon)
+            .on_click(settings);
+        let tooltip = format!("{label} ({})", facts.settings_key);
+        let button = hinted("settings-hint", tooltip.into(), button)
+            .debug_selector(|| "settings-entry".to_owned());
+        frame
+            .id("sidebar")
+            .child(usage_footer(facts.usage.as_ref(), narrow, facts.hint))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_col()
+                    .gap(theme::ui(4.))
+                    .px(theme::ui(6.))
+                    .py(theme::ui(2.))
+                    .border_t_1()
+                    .border_color(theme::LINE)
+                    .children(facts.update)
+                    .child(button),
+            )
+            .children(facts.resize)
+    }
+}
+
+pub(crate) fn footer_button(id: &'static str, label: &'static str, narrow: bool) -> Button {
+    Button::new(id)
+        .ghost()
+        .w_full()
+        .h(theme::ui(32.))
+        .rounded(theme::RADIUS_SM)
+        .accessibility_label(label)
+        .when(!narrow, |button| button.justify_start().label(label))
+}
+
+fn usage_footer(usage: Option<&Usage>, narrow: bool, hint: Hint) -> impl IntoElement + use<> {
+    div()
+        .id("usage")
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .gap_2()
+        .h(theme::ui(32.))
+        .px(theme::ui(10.))
+        .border_t_1()
+        .border_color(theme::LINE)
+        .text_size(theme::ui(theme::TEXT_XS))
+        .text_color(theme::FG_3)
+        .whitespace_nowrap()
+        .overflow_hidden()
+        .when(narrow, |footer| footer.justify_center())
+        .when_some(usage, |footer, usage| {
+            let label = crate::usage_label(usage);
+            let text = if narrow {
+                usage.loaded_tabs.to_string()
+            } else {
+                label.clone()
+            };
+            footer
+                .child(
+                    div()
+                        .debug_selector(|| "usage-dot".to_owned())
+                        .size(theme::ui(6.))
+                        .flex_shrink_0()
+                        .rounded_full()
+                        .bg(theme::POSITIVE),
+                )
+                .child(text)
+                .tooltip(move |window, cx| hint(&label, None, window, cx))
+        })
+}
+
+fn entry(narrow: bool, id: &'static str, label: &'static str, icon: IconName) -> Button {
+    Button::new(id)
+        .ghost()
+        .small()
+        .w_full()
+        .icon(icon)
+        .when(!narrow, |button| button.label(label))
+        .accessibility_label(label)
+}
+
+/// A single scrolling list with keyboard navigation and a panel beside the rail.
+pub(crate) struct PageSidebar {
     focus: FocusHandle,
-    tabs: Entity<TabsView>,
+    sidebar: SidebarView,
     sessions: Entity<SessionsView>,
     servers: Entity<ServersView>,
     /// Scrolls the sessions here and the servers together.
@@ -133,12 +372,12 @@ pub(crate) struct SidebarView {
     pub message: Option<SharedString>,
     /// Why the last change to one of them did not happen.
     pub refused: Option<SharedString>,
-    _events: [Subscription; 4],
+    _events: [Subscription; 3],
 }
 
-impl EventEmitter<SidebarEvent> for SidebarView {}
+impl EventEmitter<SidebarEvent> for PageSidebar {}
 
-impl SidebarView {
+impl PageSidebar {
     pub fn new(
         tabs: TabsView,
         servers: Entity<Servers>,
@@ -157,6 +396,10 @@ impl SidebarView {
         let servers =
             cx.new(|cx| ServersView::for_page(servers, hint.clone(), scroll.clone(), None, cx));
         let panel_focus = cx.focus_handle();
+        let tab_events = cx.subscribe(&tabs, |view, _, event, cx| {
+            view.panel = false;
+            cx.emit(SidebarEvent::Tabs(event.clone()));
+        });
         let events = [
             cx.on_focus_out(&panel_focus, window, |_, _, window, cx| {
                 // What had the keys may be gone alone, and the window finds
@@ -166,10 +409,6 @@ impl SidebarView {
                         view.close_panel(cx);
                     }
                 });
-            }),
-            cx.subscribe(&tabs, |view, _, event, cx| {
-                view.panel = false;
-                cx.emit(SidebarEvent::Tabs(event.clone()));
             }),
             cx.subscribe(&sessions, |view, _, event, cx| match event {
                 // Only a section has the header with these.
@@ -205,7 +444,7 @@ impl SidebarView {
         ];
         Self {
             focus: cx.focus_handle().tab_stop(true),
-            tabs,
+            sidebar: SidebarView::new(tabs, tab_events),
             sessions,
             servers,
             scroll,
@@ -243,7 +482,7 @@ impl SidebarView {
             starting_chromium: facts.opening,
         };
         self.facts = facts;
-        self.tabs.update(cx, |view, _| view.set_facts(tabs));
+        self.sidebar.tabs.update(cx, |view, _| view.set_facts(tabs));
         let (mut here, mut there, mut made, mut named) = (None, None, None, Vec::new());
         if let Some(on) = watched {
             (made, named) = (on.made, on.tabs);
@@ -279,7 +518,7 @@ impl SidebarView {
 
     /// Brings the person's tab at `place` into view.
     pub fn scroll_to_tab(&self, place: usize, cx: &gpui::App) {
-        self.tabs.read(cx).scroll_to_item(place);
+        self.sidebar.scroll_to_tab(place, cx);
     }
 
     /// Gives the list the keys, and opens it where there is only the rail.
@@ -453,17 +692,6 @@ impl SidebarView {
         self.sessions.read(cx).needs_you(cx) || there.any(|view| view.read(cx).needs_you(cx))
     }
 
-    /// A button as wide as the sidebar, with its icon alone on the rail.
-    fn entry(&self, id: &'static str, label: &'static str, icon: IconName) -> Button {
-        Button::new(id)
-            .ghost()
-            .small()
-            .w_full()
-            .icon(icon)
-            .when(!self.facts.narrow, |button| button.label(label))
-            .accessibility_label(label)
-    }
-
     /// This computer's sessions, or why there are none, and the servers.
     fn page(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let named = !self.servers.read(cx).is_empty(cx);
@@ -576,25 +804,13 @@ impl SidebarView {
             }))
     }
 
-    fn tabs_and_sessions(
+    fn session_list(
         &self,
         sidebar: gpui::Div,
         narrow: bool,
         has_keys: bool,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
-        // In a low window the sessions give way first, and up to three tabs
-        // only once those have.
-        let kept = self.rows.min(3) as f32 * (ROW_HEIGHT + 2.);
-        let sidebar = sidebar.child(
-            div()
-                .flex_grow_1()
-                .flex_basis(theme::ui(SECTION_HEIGHT + kept))
-                .min_h(theme::ui(SECTION_HEIGHT))
-                .flex()
-                .flex_col()
-                .child(self.tabs.clone()),
-        );
         match narrow {
             true => sidebar
                 .child(
@@ -710,7 +926,7 @@ impl SidebarView {
             .tooltip(move |window, cx| hint(label, None, window, cx))
             .child(
                 // By what it does, which a key can change under a press.
-                self.entry(id, "Agent sessions", IconName::Bot)
+                entry(self.facts.narrow, id, "Agent sessions", IconName::Bot)
                     .accessibility_label(label)
                     .selected(self.panel || self.watching)
                     .on_click(cx.listener(|view, _, window, cx| match view.panel {
@@ -752,42 +968,30 @@ fn line(text: &SharedString) -> gpui::Div {
         .child(text.clone())
 }
 
-impl Render for SidebarView {
+impl Render for PageSidebar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let narrow = self.facts.narrow;
         let has_keys = self.focus.is_focused(window);
         self.panel &= narrow;
-        let home = self
-            .entry("home-entry", "Home", IconName::House)
-            .selected(self.facts.home)
+        let home = SidebarView::home(narrow, self.facts.home)
             .tooltip("Home")
             .on_click(cx.listener(|_, _, _, cx| cx.emit(SidebarEvent::Home)));
-        let (sections, back) = match &self.facts.screen {
-            OpenScreen::Settings { sections, back } => (Some(sections.clone()), Some(*back)),
-            _ => (None, None),
+        let back = match &self.facts.screen {
+            OpenScreen::Settings { back, .. } => Some(*back),
+            _ => None,
         };
         let settings = self.facts.settings.then(|| {
             let entry = match back {
-                Some(back) => self
-                    .entry("leave-settings", "Back", IconName::ArrowLeft)
+                Some(back) => entry(narrow, "leave-settings", "Back", IconName::ArrowLeft)
                     .accessibility_label(back)
                     .tooltip(format!("{back} (Ctrl+,)")),
-                None => self
-                    .entry("settings", "Settings", IconName::Settings)
+                None => entry(narrow, "settings", "Settings", IconName::Settings)
                     .tooltip("Settings (Ctrl+,)"),
             };
             entry.on_click(cx.listener(|_, _, _, cx| cx.emit(SidebarEvent::Settings)))
         });
-        div()
-            .debug_selector(|| "sidebar".into())
-            .relative()
+        SidebarView::frame(Self::width(narrow))
             .flex_none()
-            .w(Self::width(narrow))
-            .h_full()
-            .flex()
-            .flex_col()
-            .border_r_1()
-            .border_color(theme::LINE)
             .child(
                 div()
                     .debug_selector(|| "home-entry".into())
@@ -798,31 +1002,13 @@ impl Render for SidebarView {
                     .items_center()
                     .child(home),
             )
-            .map(|sidebar| match sections {
-                Some(sections) => {
-                    let nav = sections.and_then(|view| view.upgrade()).map(|view| {
-                        view.update(cx, |view, cx| {
-                            div()
-                                .relative()
-                                .flex_1()
-                                .min_h_0()
-                                .flex()
-                                .flex_col()
-                                .child(view.nav(narrow, cx))
-                                .child(scrollbar(view.nav_scroll.clone()))
-                        })
-                    });
-                    sidebar.child(
-                        div()
-                            .flex_1()
-                            .min_h_0()
-                            .flex()
-                            .flex_col()
-                            .children((!narrow).then(|| section_header("SETTINGS", false)))
-                            .children(nav),
-                    )
-                }
-                None => self.tabs_and_sessions(sidebar, narrow, has_keys, cx),
+            .map(|frame| {
+                let screen = &self.facts.screen;
+                self.sidebar
+                    .body(frame, screen, Layout::Page, narrow, self.rows, cx)
+            })
+            .when(back.is_none(), |frame| {
+                self.session_list(frame, narrow, has_keys, cx)
             })
             .child(
                 div()

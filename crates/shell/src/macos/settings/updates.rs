@@ -222,7 +222,9 @@ impl Shell {
 
     /// Local builds have no update action.
     pub(in crate::macos) fn update_button(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
-        let button = |label| self.footer_button("check-updates", label);
+        let button = |label| {
+            crate::ui::sidebar::footer_button("check-updates", label, self.sidebar_collapsed)
+        };
         let (button, hint) = match self.updates.read(cx).button()? {
             UpdateButton::Checking => (
                 button("Checking…")

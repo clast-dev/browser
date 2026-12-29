@@ -1,20 +1,17 @@
 //! The Browser sessions section of the Mac window's sidebar: the shared view,
 //! and what it needs from the connection to the service.
 
-use std::rc::Rc;
-
 use clast_browser_sdk::{Endpoint, SessionInfo, Tab};
-use gpui::{App, Context, Entity, Pixels, SharedString, Subscription, Window, div, prelude::*};
+use gpui::{App, Context, Entity, SharedString, Subscription, Window, div, prelude::*};
 use gpui_component::{ActiveTheme as _, Sizable as _, button::Button};
 use tokio::sync::mpsc;
 
 use super::menu_bar::Banners;
-use super::sidebar_hint::{self, Place};
-use super::{Action, Command, Shell, Update, engine_host, theme};
+use super::{Action, Command, Shell, Update, engine_host};
 use crate::TabCommand;
 use crate::alerts::{self, Reveal, Target};
 use crate::sessions::{self, Change};
-use crate::ui::sessions::{Layout, SECTION_HEIGHT, SessionsEvent, SessionsView};
+use crate::ui::sessions::{Layout, SessionsEvent, SessionsView};
 
 pub(super) enum SessionCommand {
     /// Read the list again.
@@ -379,42 +376,6 @@ impl Shell {
         let groups = self.session_groups(cx);
         let mut rows = groups.active.into_iter().chain(groups.settled);
         rows.find(|row| row.id == id).map(|row| row.card)
-    }
-
-    /// The most that the sessions here, or those on servers, take of the
-    /// sidebar, which leaves room for tabs in a low window. Where the two
-    /// together do not, they shrink.
-    pub(super) fn section_height(&self, most: f32) -> Pixels {
-        let most = theme::ui(most);
-        self.viewport
-            .map_or(most, |viewport| most.min(viewport.height * 0.35))
-    }
-
-    /// The section above the sidebar's footer. The rail has no room for it.
-    pub(super) fn sessions_section(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let waking = self.sessions.waking.as_ref();
-        let watched = self
-            .watched_here()
-            .or_else(|| waking.map(|(session, tab, _)| (session.as_str(), tab)))
-            .map(|(session, tab)| (session.to_owned(), tab.clone()));
-        let max_height = self.section_height(SECTION_HEIGHT);
-        let place = Place::Sidebar(self.sidebar_width());
-        let (open, acts) = (self.sessions.open, self.can_act());
-        let nothing = match self.connected {
-            true => "No sessions",
-            false => "Not connected",
-        };
-        self.sessions.view.update(cx, |view, _| {
-            view.open = open;
-            view.acts = acts;
-            view.nothing = nothing.into();
-            view.watched = watched;
-            view.max_height = max_height;
-            view.hint = Rc::new(move |text, face, window, cx| {
-                sidebar_hint::build(text, face, place, window, cx)
-            });
-        });
-        self.sessions.view.clone()
     }
 }
 
