@@ -2936,8 +2936,14 @@ It cannot recognise:
 - anything in a binary body, or that the page encrypted, hashed or
   base64-encoded;
 - one that is split over several messages;
-- a password in a closed shadow root, or one a script sets and sends without
-  any input to the page.
+- a password in a closed shadow root;
+- one in an open shadow root that a script attaches to an element that was already
+  in the page, until the page has loaded or, after that, gets input;
+- one in a shadow root that is gone again while the page is still being read;
+- one that a script puts in a field and takes out again at once;
+- one that a script puts in a field that was already there, until the page adds or
+  removes a node, changes an input's `type` or `value` attribute, or gets input. In
+  a page with more than 64 password fields, a change counts after 50 ms.
 
 It also hides some harmless values, such as a paging token.
 
