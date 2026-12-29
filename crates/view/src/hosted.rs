@@ -33,7 +33,7 @@ use tokio::sync::{Mutex as AsyncMutex, Notify, broadcast, mpsc, oneshot};
 use tokio::task::JoinSet;
 
 use crate::actions::ActionLog;
-use crate::cursor::{AgentCursor, Pointer};
+use crate::cursor::{AgentCursor, Mark, Pointer};
 use crate::personal::files::Desk;
 use crate::relay::{self, Relay, Sending};
 use crate::wire::{
@@ -607,6 +607,12 @@ impl HostedViews {
                         self.answer_files(call, &sender).await?;
                         continue;
                     }
+                    // Goes before calls of that grant that still wait here.
+                    if let HostOp::GrantEnded { grant } = &call.call {
+                        self.cursor.end_grant(grant);
+                        sender.reply(call.id, 0, Ok(HostResult::Done)).await?;
+                        continue;
+                    }
                     // Asks no page, so it waits for nothing that does.
                     if matches!(call.call, HostOp::HideHeld { .. }) {
                         let (views, sender) = (self.clone(), sender.clone());
@@ -1152,7 +1158,7 @@ impl HostedViews {
         let ctx = &self.context;
         // Before the call first waits: a cursor cleared while it runs, at
         // whichever step, is not shown again by it.
-        let mark = self.cursor.mark(&call.tab);
+        let mark = self.cursor.mark(&call.tab).of(call.grant.as_deref());
         if let HostOp::OpenTab { url } = &call.call {
             return Ok(Answer::live(
                 self.open(url.as_deref(), 0).await?,
@@ -1637,6 +1643,7 @@ impl HostedViews {
             | HostOp::DeleteCookies { .. }
             | HostOp::AppsAttached { .. }
             | HostOp::AnswerAppRequest { .. }
+            | HostOp::GrantEnded { .. }
             | HostOp::HideHeld { .. }
             | HostOp::Network
             | HostOp::RequestDetails { .. }
@@ -1652,7 +1659,12 @@ impl HostedViews {
         Answer::after_page_call(tab, outcome, captured, ctx.tab_metadata(page).await)
     }
 
-    async fn aim_ref_cursor(&self, call: &HostCall, page: &TabId, mark: u64) -> Option<[f64; 2]> {
+    async fn aim_ref_cursor(
+        &self,
+        call: &HostCall,
+        page: &TabId,
+        mark: Mark<'_>,
+    ) -> Option<[f64; 2]> {
         let reference = match &call.call {
             HostOp::Click { r#ref }
             | HostOp::Type { r#ref, .. }
@@ -2079,6 +2091,7 @@ mod tests {
             remaining_ms: 60_000,
             received: std::time::Instant::now(),
             deadline_mono_ms: None,
+            grant: None,
             call: HostOp::SetMarkers {
                 markers: Vec::new(),
             },

@@ -182,6 +182,8 @@ pub struct OutgoingCall {
     pub id: u64,
     pub tab: String,
     pub revision: Option<u64>,
+    /// The grant of the agent it runs for ([`clast_browser_engine::acting_for`]).
+    pub grant: Option<String>,
     pub call: wire::HostOp,
     /// When the service stops waiting for the answer.
     expires: Instant,
@@ -218,9 +220,9 @@ impl Drop for Writing {
 }
 
 impl OutgoingCall {
-    /// The time left to send with this call. Expired overlay cleanup and
-    /// answers about files still go to the host with zero time left. Other
-    /// expired calls return `None`.
+    /// The time left to send with this call. Expired overlay cleanup, answers
+    /// about files and the ends of grants still go to the host with zero time
+    /// left. Other expired calls return `None`.
     pub fn remaining(&self) -> Option<Duration> {
         self.expires
             .checked_duration_since(Instant::now())
@@ -230,6 +232,7 @@ impl OutgoingCall {
                     wire::HostOp::ClearOverlay { .. }
                         | wire::HostOp::AppsAttached { .. }
                         | wire::HostOp::AnswerAppRequest { .. }
+                        | wire::HostOp::GrantEnded { .. }
                 );
                 must_send.then_some(Duration::ZERO)
             })
@@ -637,6 +640,7 @@ struct Host {
     generation: u64,
     ref_epoch: u64,
     pointer_hold: bool,
+    grant_ended: bool,
     /// The host puts the pages of idle tabs to rest by itself.
     freeze: bool,
     /// Woken when the host is dropped, so its connection can end.
@@ -904,6 +908,7 @@ impl HostedContext {
             generation,
             ref_epoch,
             pointer_hold,
+            grant_ended: declared.iter().any(|n| n == wire::GRANT_ENDED),
             freeze,
             gone: gone.clone(),
             calls: calls.clone(),
@@ -967,6 +972,7 @@ impl HostedContext {
                 id,
                 tab: tab.0.clone(),
                 revision: None,
+                grant: None,
                 call,
                 expires,
                 claim: claim.clone(),
@@ -1253,6 +1259,7 @@ impl Shared {
             id,
             tab: tab.0.clone(),
             revision,
+            grant: clast_browser_engine::acting_grant(),
             call: op,
             expires: Instant::now() + self.timing.deadline,
             claim: claim.clone(),
@@ -1296,6 +1303,16 @@ impl Shared {
 }
 
 impl HostedContext {
+    /// Tells the host that `grant` ended ([`wire::HostOp::GrantEnded`]). One
+    /// that attaches later never drew anything for it.
+    pub fn grant_ended(&self, grant: String) {
+        let mut st = self.shared.lock();
+        if st.host.as_ref().is_some_and(|host| host.grant_ended) {
+            let op = wire::HostOp::GrantEnded { grant };
+            let _ = (self.shared).enqueue_tabless(&mut st, op, Waiter::Cleanup);
+        }
+    }
+
     /// Waits for the answer to a queued call. A change that left for the host
     /// and got no answer is [`EngineError::OutcomeUnknown`], as is a clear
     /// that will still be sent. A read or a call taken back is
@@ -1757,7 +1774,9 @@ fn needed(op: &wire::HostOp) -> Capability {
         O::Describe { .. } => Capability::Describe,
         O::Inspect { .. } => Capability::Inspect,
         O::SelectTab => Capability::SelectTab,
-        O::Place { .. } | O::Mouse { .. } | O::ReleasePointer => Capability::Pointer,
+        O::Place { .. } | O::Mouse { .. } | O::ReleasePointer | O::GrantEnded { .. } => {
+            Capability::Pointer
+        }
         O::CopyCookies { .. } | O::DeleteCookies { .. } => Capability::SiteCookies,
         O::Drive { .. } | O::Viewport => Capability::Drive,
         O::AppsAttached { .. } | O::AnswerAppRequest { .. } => Capability::Downloads,

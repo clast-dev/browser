@@ -33,7 +33,9 @@ use clast_browser_sdk::{
     describe_notice, describe_receipt, exe_build, older_build, parse_workspace_engine, session_key,
 };
 use clast_browser_sdk::{Compared, describe_compared};
-use clast_browser_sdk::{HUMAN_DETAIL_MAX, HumanReason, MediaFeatures, describe_certificate_hosts};
+use clast_browser_sdk::{
+    DeviceEmulation, HUMAN_DETAIL_MAX, HumanReason, MediaFeatures, describe_certificate_hosts,
+};
 use clast_browser_sdk::{MAX_SECRETS, SECRET_MARK, SecretValue};
 use clast_browser_sdk::{
     MessageFilter, REQUEST_RULE_FORM, RequestRule, describe_messages, describe_network,
@@ -521,6 +523,18 @@ fn parse_call(id: Value, params: &Value) -> Incoming {
         {
             Err("give color_scheme or reduced_motion".to_owned())
         }
+        _ if name == "emulate_device"
+            && ["preset", "touch", "user_agent"]
+                .iter()
+                .all(|key| rest.get(*key).is_none()) =>
+        {
+            Err("give a preset, touch or user_agent".to_owned())
+        }
+        _ if name == "emulate_device" && rest["preset"].is_string() => check_args(&rest, spec)
+            .and_then(|()| {
+                let preset = DeviceEmulation::default().with_preset(rest["preset"].as_str());
+                preset.map(drop)
+            }),
         Some(_)
             if matches!(name, "test_setup" | "certificate_hosts")
                 && !["add", "remove", "clear"]
@@ -610,6 +624,8 @@ const NOTES: Arg = ("notes", Kind::Notes, false);
 const LEVELS: &[&str] = &["debug", "info", "warning", "error"];
 const COLOR_SCHEMES: &[&str] = &["dark", "light", "default"];
 const REDUCED_MOTIONS: &[&str] = &["reduce", "no-preference", "default"];
+const TOUCH: &[&str] = &["on", "default"];
+const USER_AGENTS: &[&str] = &["mobile", "default"];
 const ORIGINS: &[&str] = &["content", "border"];
 const UNITS: &[&str] = &["px", "frac"];
 const HUMAN_REASONS: &[&str] = &["login", "captcha", "confirm", "other"];
@@ -624,6 +640,7 @@ const CHANGE_TOOLS: &[&str] = &[
     "certificate_hosts",
     "request_rules",
     "run_page_script",
+    "emulate_device",
     "click",
     "type",
     "press",
@@ -745,6 +762,12 @@ fn signature(tool: &str) -> Option<&'static [Arg]> {
             TAB,
             ("source", Kind::Str, true),
             ("timeout_ms", Kind::Count, false),
+        ],
+        "emulate_device" => &[
+            TAB,
+            ("preset", Kind::Str, false),
+            ("touch", Kind::OneOf(TOUCH), false),
+            ("user_agent", Kind::OneOf(USER_AGENTS), false),
         ],
         "test_setup" => &[
             TAB,
@@ -2090,6 +2113,18 @@ impl Session {
                     value.content.marked()
                 ))]
             }
+            "emulate_device" => {
+                let device = serde_json::from_value::<DeviceEmulation>(args.clone())
+                    .expect("device arguments checked before connect");
+                let preset = args.get("preset").and_then(Value::as_str);
+                let done = c.emulate_device(&tab, preset, device).await;
+                main.capture(c);
+                done?;
+                vec![text_item(format!(
+                    "tab {} device updated; navigate or reload to request the page as it",
+                    tab.0
+                ))]
+            }
             "test_setup" => {
                 let automation = c.automation();
                 let changed = if let Some(item) = args.get("add") {
@@ -3177,9 +3212,9 @@ const HELP_TOPICS: &[&str] = &[
 /// 18 KiB since `run_page_script` (#615), 18.5 KiB since
 /// `accessibility` (#626), 19 KiB since `compare_screenshots` (#625),
 /// 19.5 KiB since `request_rules` (#617), 20 KiB since `test_sign_in` (#619),
-/// 20.5 KiB since `downloads` (#620).
+/// 20.5 KiB since `downloads` (#620), 21 KiB since `emulate_device` (#622).
 #[cfg(test)]
-const TOOLS_BUDGET: usize = 41 * 512;
+const TOOLS_BUDGET: usize = 42 * 512;
 
 /// The text `browser_help` answers for a topic of [`HELP_TOPICS`].
 fn help(topic: &str) -> Option<String> {
@@ -3214,7 +3249,7 @@ fn help(topic: &str) -> Option<String> {
         "request_rules" => "request_rules answers, stops or changes requests of one tab, only in a private test workspace (an MCP server started with --unattended) on Chromium. With only tab it lists the rules in the order they are tried, with how many requests each was chosen for: matched 0 means that none fit or a newer rule took them. add takes one rule:\n\n{\"url\":\"*/api/users\",\"method\":\"GET\",\"action\":{\"mock\":{\"status\":503,\"headers\":{\"content-type\":\"application/json\"},\"body\":\"{}\"}}} answers the page itself; {\"url\":\"*.png\",\"action\":\"block\"} fails the request; {\"url\":\"http://127.0.0.1:3000/save\",\"method\":\"POST\",\"action\":{\"modify\":{\"set_headers\":{\"x-test\":\"1\"},\"remove_headers\":[\"x-old\"],\"body\":\"{}\"}}} changes what the server gets. url is the whole http or https URL without its fragment; * stands for any text and ? is itself, so */api/users leaves out /api/users?page=1 and */api/users* takes both. method is optional and its case does not matter. A body is text. A modify rule names its origin without *, and with a body also its method. Cookies and headers only the browser sets cannot be changed.\n\nA rule applies to requests sent after it is added: for those of a page's first load, open a tab without a URL, add the rule, then navigate. The newest rule that matches applies, alone. Rules stay until remove (a rule's id) or clear, reach no other tab, and cover the page, its frames and its dedicated workers, not WebSockets, shared workers or CORS preflights. Each request of a redirect is matched on its own, and one that would carry a rule's body to another origin fails, unless it is a keepalive fetch or a beacon that outlives its tab or frame. A mocked answer to another origin needs CORS headers as a real one does. A frame from another site with its own process can send requests past the rules as it or its page goes away, or just after it navigates to the page's own site; so can a page that sends a beacon and closes itself at once. While a tab has rules its service workers are bypassed.".to_owned(),
         "test_sign_in" => "test_sign_in reuses a test account's sign-in in another private test workspace (an MCP server started with --unattended), on Chromium. Sign in with a page, then call it with save, a list of the site's origins such as [\"http://127.0.0.1:3000\"]; name each origin the app keeps something on. It answers an id. In a new workspace, call it with restore and that id before you open a tab, then open the protected page. delete removes it; the service also does after 7 days.\n\nKept: the cookies those origins are sent, HttpOnly ones and those of a parent domain included, with domain, path, expiry, Secure and SameSite, and each origin's localStorage. Cookies do not know ports, so those of another server on the same host come along. Not kept: sessionStorage, IndexedDB, Cache Storage, service workers, partitioned cookies and open tabs.\n\nA restore is whole or not at all: it is refused in a workspace that has or had a tab, or has a cookie or localStorage of these origins, and for a damaged file. The id is all it takes to restore the sign-in, so keep it out of logs; no reply shows a cookie or a stored value.".to_owned(),
         "viewport" => format!(
-            "set_viewport sets one tab's CSS size and device pixel ratio, as the page sees them and a viewport screenshot has them (CSS size times ratio); other tabs keep theirs, and touch and the user agent do not change. viewport is a preset name, WIDTHxHEIGHT with an optional @RATIO (sides 1 to 8192 CSS and 1 to 8192 device pixels, ratio above 0 and at most 4, default 1; such as 412x915@2.625), or reset for automatic sizing. A workflow step takes {{\"step\":\"set_viewport\",\"preset\":P}}, {{...,\"width\":W,\"height\":H,\"scale\":S}} or {{...,\"reset\":true}}. An unknown preset, a mix of these or a size out of range is bad_request and nothing is resized; an engine without it answers unsupported.\n\nPresets:\n{}",
+            "set_viewport sets one tab's CSS size and device pixel ratio, as the page sees them and a viewport screenshot has them (CSS size times ratio); other tabs keep theirs, and touch and the user agent do not change (emulate_device sets those). viewport is a preset name, WIDTHxHEIGHT with an optional @RATIO (sides 1 to 8192 CSS and 1 to 8192 device pixels, ratio above 0 and at most 4, default 1; such as 412x915@2.625), or reset for automatic sizing. A workflow step takes {{\"step\":\"set_viewport\",\"preset\":P}}, {{...,\"width\":W,\"height\":H,\"scale\":S}} or {{...,\"reset\":true}}. An unknown preset, a mix of these or a size out of range is bad_request and nothing is resized; an engine without it answers unsupported.\n\nemulate_device (Chromium) gives a tab touch and a phone's user agent, each alone or from a preset: a phone preset sets its size, touch and the mobile user agent; a tablet its size and touch; a desktop its size, clearing both. touch or user_agent in the same call wins over the preset, what a call without a preset leaves out stays, and default clears it. Call it before navigate: the page's request and scripts then see it from the start. With touch on, click taps and the pointer's click, drag, down, move and up are one finger's; hover, or move with no finger down, answers unsupported, and wheel stays a mouse wheel.\n\nPresets:\n{}",
             viewport_presets()
         ),
         "actions" => "Each change tool takes an optional action: your own id for that change, fresh for each one (1 to 64 letters, digits, _ or -). Should its reply be lost (a dropped connection, a timeout), receipt tells what became of it within 10 minutes: running, done, failed (saying whether it was refused before it reached the page, so repeating it is safe), interrupted, unknown or not_found. A done open names the tab it opened. Any session of the workspace can ask. To repeat a change whose receipt is not_found, send the same id again; reusing an id for another change answers duplicate_action.\n\nOn Chromium, network and network_messages take the same id as since, for what the tab sent and got after the change started. After is not because of: polling shows up as well, and each request's starting script helps to tell them apart.".to_owned(),
@@ -3245,6 +3280,17 @@ fn tools() -> Value {
         }),
         &["tab"],
     );
+    let mut device = schema(
+        json!({
+            "tab": tab,
+            "preset": string,
+            "touch": { "enum": TOUCH },
+            "user_agent": { "enum": USER_AGENTS }
+        }),
+        &["tab"],
+    );
+    device["anyOf"] =
+        json!([{"required": ["preset"]}, {"required": ["touch"]}, {"required": ["user_agent"]}]);
     let note_list = json!({ "type": "array", "minItems": 1, "items": { "type": "object", "required": ["note", "request_revision"] } });
     media["anyOf"] = json!([{"required": ["color_scheme"]}, {"required": ["reduced_motion"]}]);
     // Shapes are checked by the server, which names what is wrong; the
@@ -3273,7 +3319,7 @@ fn tools() -> Value {
         { "name": "select_tab", "description": "Show a tab to the person in the visible browser's window. Input does not need it: you can act in a tab that is not on screen. If input answers view_not_mounted, the tab sleeps: take a snapshot to wake it, then retry with its refs.", "inputSchema": on_tab.clone() },
         {
             "name": "pointer",
-            "description": "Mouse input at points in an element, for canvases and custom widgets: click, hover, drag, wheel, scroll_into_view, or down, move and up across calls. Points are CSS px from the box's top left. See browser_help pointer.",
+            "description": "Mouse or touch input at points in an element, for canvases and custom widgets: click, hover, drag, wheel, scroll_into_view, or down, move and up across calls. Points are CSS px from the box's top left. See browser_help pointer.",
             "inputSchema": tab_ref(json!({
                 "gesture": gesture,
                 "origin": { "enum": ORIGINS },
@@ -3303,6 +3349,11 @@ fn tools() -> Value {
         },
         { "name": "certificate_hosts", "description": "Accept self-signed certificates of one local host (add), in a private test workspace. Without add, remove or clear: list the hosts. browser_help certificate_hosts.", "inputSchema": schema(json!({ "add": string, "remove": string, "clear": { "type": "boolean" } }), &[]) },
         { "name": "run_page_script", "description": "Run JS in a private test tab.", "inputSchema": schema(json!({ "tab": tab, "source": string, "timeout_ms": { "type": "integer", "minimum": PAGE_SCRIPT_MIN_TIMEOUT_MS, "maximum": PAGE_SCRIPT_MAX_TIMEOUT_MS } }), &["tab", "source"]) },
+        {
+            "name": "emulate_device",
+            "description": "Give a Chromium tab touch input or a phone's user agent; default clears one. A set_viewport preset sets both and the size. See browser_help viewport.",
+            "inputSchema": device
+        },
         { "name": "close", "description": "Close a tab.", "inputSchema": on_tab.clone() },
         { "name": "console", "description": "The tab's console messages and uncaught exceptions, oldest first.", "inputSchema": schema(json!({ "tab": tab, "min_level": { "enum": LEVELS } }), &["tab"]) },
         { "name": "network", "description": "The tab's requests in order: id, method, status, type, MIME type, URL, starting script. since (Chromium) lists only what came after a cursor from an earlier reply or after a change's action id.", "inputSchema": schema(json!({ "tab": tab, "url_contains": string, "failed_only": { "type": "boolean" }, "since": string, "type": { "type": "string", "description": "Such as document, fetch, xhr, websocket." }, "method": string }), &["tab"]) },

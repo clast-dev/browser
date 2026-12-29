@@ -66,6 +66,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use clast_browser_os::local::{ReadHalf, Stream, WriteHalf};
+pub use clast_browser_protocol::GRANT_ENDED;
 pub use clast_browser_protocol::{
     AppAnswer, AppWant, DialogKind, FileActivity, FileOutcome, HostBriefRequest,
     HostConsoleMessage, HostDialog, HostElementShot, HostEvent, HostFile, HostHeld, HostOp,
@@ -103,6 +104,10 @@ pub struct HostCall {
     /// The deadline on the machine-wide monotonic clock
     /// ([`monotonic_now_ms`]); `None` from a service without one.
     pub deadline_mono_ms: Option<u64>,
+    /// The grant of the agent the call runs for, until
+    /// [`HostOp::GrantEnded`] names it. `None` for everyone else, such as an
+    /// agent with the workspace token.
+    pub grant: Option<String>,
     pub call: HostOp,
 }
 
@@ -178,11 +183,13 @@ impl Host {
         if reader.read_line(&mut line).await? == 0 {
             return Err(Error::Protocol("service closed the connection".into()));
         }
+        let mut ends_grants = false;
         let workspace = match serde_json::from_str(&line) {
             Ok(ServerMessage::Welcome {
                 role: Role::Host { workspace, events },
             }) => {
                 sender.popup_refused = events.iter().any(|event| event == POPUP_REFUSED);
+                ends_grants = events.iter().any(|event| event == GRANT_ENDED);
                 Some(workspace)
             }
             Ok(ServerMessage::Welcome { .. }) => None,
@@ -194,6 +201,7 @@ impl Host {
             reader,
             partial: Vec::new(),
             workspace,
+            ends_grants,
         };
         Ok((calls, sender))
     }
@@ -206,6 +214,7 @@ pub struct HostCalls {
     /// [`HostCalls::next_call`] loses nothing.
     partial: Vec<u8>,
     workspace: Option<String>,
+    ends_grants: bool,
 }
 
 impl HostCalls {
@@ -213,6 +222,12 @@ impl HostCalls {
     /// welcome named it.
     pub fn workspace(&self) -> Option<&str> {
         self.workspace.as_deref()
+    }
+
+    /// Whether the service names the grant of a call ([`HostCall::grant`])
+    /// and sends [`HostOp::GrantEnded`]. An older one does neither.
+    pub fn ends_grants(&self) -> bool {
+        self.ends_grants
     }
 
     /// The next call; `None` once the service closed the connection (the
@@ -235,6 +250,7 @@ impl HostCalls {
                 deadline_unix_ms,
                 remaining_ms,
                 deadline_mono_ms,
+                grant,
                 call,
             } => Ok(Some(HostCall {
                 id,
@@ -244,6 +260,7 @@ impl HostCalls {
                 remaining_ms,
                 received: Instant::now(),
                 deadline_mono_ms,
+                grant,
                 call,
             })),
             ServerMessage::Rejected { error } => Err(Error::Rejected(error)),
@@ -339,6 +356,7 @@ mod tests {
             remaining_ms,
             received,
             deadline_mono_ms: None,
+            grant: None,
             call: HostOp::Snapshot {
                 root: None,
                 show_revealed_passwords: None,

@@ -55,6 +55,7 @@ const CORE: &[&str] = &[
     "stop",
     "set_viewport",
     "emulate_media",
+    "emulate_device",
     // Input and dialogs.
     "click",
     "type_text",

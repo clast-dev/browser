@@ -29,10 +29,10 @@ pub mod test_setup;
 pub use clast_browser_protocol::{
     AccessibilityFinding, AccessibilityReport, AccessibilityRule, AccessibilitySkip,
     AccessibilitySkipReason, AnchorMatch, AppAnswer, AppWant, Capability, CertificateHosts,
-    ColorScheme, CookieSameSite, FileActivity, FileOutcome, HostText as ShownText,
+    ColorScheme, CookieSameSite, DeviceEmulation, FileActivity, FileOutcome, HostText as ShownText,
     MAX_ACCESSIBILITY_ITEMS, MAX_CERTIFICATE_HOSTS, MediaFeatures, ModifyRequest, OverlayItem,
     OverlayPlacement, ReducedMotion, RequestAction, RequestRule, RequestRules, SecretValue,
-    SetupCookie, SetupItem, SetupScript, SetupStorage, TestSetup, Viewport,
+    SetupCookie, SetupItem, SetupScript, SetupStorage, TestSetup, Touch, UserAgent, Viewport,
 };
 pub use dyn_engine::{DynContext, DynEngine};
 pub use keys::{ALT, CONTROL, Chord, HeldKey, Key, META, SHIFT};
@@ -1027,6 +1027,8 @@ pub struct Carried {
     pub media: Vec<(TabId, MediaFeatures)>,
     /// Hosts whose self-signed certificates the context accepts.
     pub certificate_hosts: Vec<String>,
+    /// Touch and user agent overrides to restore before their tabs load.
+    pub devices: Vec<(TabId, DeviceEmulation)>,
     /// Test setup that still waits, to give to their pages before they load.
     pub setup: Vec<(TabId, test_setup::Setup)>,
     /// Request rules, in place before their tabs load.
@@ -1567,6 +1569,10 @@ pub enum EngineError {
     /// says why and names the input path.
     #[error("pointer on {0} refused: {2}")]
     PointRefused(String, Refusal, String),
+    /// A [`Pointer`] a finger cannot do, on a tab with touch on. No event
+    /// was sent.
+    #[error("touch is on in this tab, and {0}")]
+    NeedsMouse(&'static str),
     /// A gesture that stopped part way, such as a drag whose page navigated
     /// to another document. It stopped after the event in flight and
     /// released the button; the text says why and names the input path.
@@ -1663,6 +1669,20 @@ impl StartCheck {
     pub fn run(&self) -> Result<()> {
         self.0.as_ref().map_or(Ok(()), |check| check())
     }
+}
+
+tokio::task_local! {
+    static ACTING: Option<String>;
+}
+
+/// Runs an operation for the agent of `grant`, if it has one.
+pub async fn acting_for<F: Future>(grant: Option<String>, op: F) -> F::Output {
+    ACTING.scope(grant, op).await
+}
+
+/// The grant the running operation acts for. `None` outside [`acting_for`].
+pub fn acting_grant() -> Option<String> {
+    ACTING.try_with(Clone::clone).ok().flatten()
 }
 
 /// Engines call this right before they send a page load, a stop or a tab's
@@ -1806,6 +1826,21 @@ pub trait Context: Send + Sync + 'static {
     /// Wait for cleanup after dropping a page script during takeover.
     fn wait_page_script_idle(&self, _tab: &TabId) -> impl Future<Output = Result<()>> + Send {
         async { Ok(()) }
+    }
+
+    /// Sets or clears the supplied touch and user agent overrides on one tab,
+    /// after its `size` if one is given; no other call on the tab runs between.
+    /// With touch on, [`Context::click`] taps and [`Context::pointer`] acts
+    /// with one finger; one that needs a mouse fails with
+    /// [`EngineError::NeedsMouse`].
+    fn emulate_device(
+        &self,
+        tab: &TabId,
+        size: Option<Viewport>,
+        device: DeviceEmulation,
+    ) -> impl Future<Output = Result<()>> + Send {
+        let _ = (tab, size, device);
+        async { Err(EngineError::Unsupported(Capability::EmulateDevice)) }
     }
 
     /// Changes or lists what waits for the tab's next documents, or sets a

@@ -82,6 +82,67 @@ pub enum ReducedMotion {
     Default,
 }
 
+/// Updates the device a tab poses as (#622). An omitted field keeps its
+/// current override, and `default` restores the browser's own.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceEmulation {
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub touch: Option<Touch>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub user_agent: Option<UserAgent>,
+}
+
+impl DeviceEmulation {
+    pub fn is_empty(self) -> bool {
+        self.touch.is_none() && self.user_agent.is_none()
+    }
+
+    /// What an [`Op::EmulateDevice`] with `preset` changes: the preset's size
+    /// and device, with the fields given here in place of the preset's.
+    pub fn with_preset(self, preset: Option<&str>) -> Result<(Option<Viewport>, Self), String> {
+        let Some(name) = preset else {
+            if self.is_empty() {
+                return Err("give a preset, touch or user_agent".into());
+            }
+            return Ok((None, self));
+        };
+        let preset = find_preset(name)?;
+        let device = preset.device();
+        let device = Self {
+            touch: self.touch.or(device.touch),
+            user_agent: self.user_agent.or(device.user_agent),
+        };
+        Ok((Some(preset.viewport), device))
+    }
+}
+
+/// Whether a tab has a touch screen. With one, an agent's click is a tap and
+/// a [`Gesture`] is one finger's; one only a mouse can make fails with
+/// [`ErrorCode::Unsupported`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Touch {
+    On,
+    Default,
+}
+
+/// The browser a tab says it is, in requests and to its page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum UserAgent {
+    /// This Chromium version on an Android phone.
+    Mobile,
+    Default,
+}
+
 /// A tab's size in CSS pixels and its device pixel ratio.
 ///
 /// The service accepts dimensions from 1 to 8192, scale greater than 0 and
@@ -114,13 +175,33 @@ impl Viewport {
 
 /// A named viewport size and density for testing a layout (#612): what
 /// MCP's `viewport_presets`, the CLI's `viewport-presets` and a workflow's
-/// `set_viewport` step offer. Touch and the user agent stay as they are.
+/// `set_viewport` step offer. Those set only the size; an
+/// [`Op::EmulateDevice`] also sets what [`ViewportPreset::device`] names.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ViewportPreset {
     pub name: &'static str,
     /// `phone`, `tablet` or `desktop`.
     pub kind: &'static str,
     pub viewport: Viewport,
+}
+
+impl ViewportPreset {
+    /// Phones and tablets have touch, and phones a mobile user agent. Tablet
+    /// browsers ask for desktop pages, so a tablet keeps the browser's own.
+    pub fn device(&self) -> DeviceEmulation {
+        let touch = match self.kind {
+            "phone" | "tablet" => Touch::On,
+            _ => Touch::Default,
+        };
+        let user_agent = match self.kind {
+            "phone" => UserAgent::Mobile,
+            _ => UserAgent::Default,
+        };
+        DeviceEmulation {
+            touch: Some(touch),
+            user_agent: Some(user_agent),
+        }
+    }
 }
 
 const fn preset(
@@ -166,13 +247,7 @@ pub fn viewport_choice(
 ) -> Result<Option<Viewport>, String> {
     let sized = width.is_some() || height.is_some() || scale.is_some();
     let size = match (preset, sized, reset) {
-        (Some(name), false, None) => viewport_preset(name).ok_or_else(|| {
-            let names: Vec<_> = VIEWPORT_PRESETS.iter().map(|p| p.name).collect();
-            format!(
-                "unknown viewport preset {name:?}; use one of {}",
-                names.join(", ")
-            )
-        })?,
+        (Some(name), false, None) => find_preset(name)?.viewport,
         (None, true, None) => match (width, height) {
             (Some(width), Some(height)) => Viewport {
                 width,
@@ -225,6 +300,17 @@ pub fn viewport_text(viewport: Option<Viewport>) -> String {
         Some(v) => format!("{}x{}@{}", v.width, v.height, v.scale),
         None => "reset".into(),
     }
+}
+
+fn find_preset(name: &str) -> Result<&'static ViewportPreset, String> {
+    let named = VIEWPORT_PRESETS.iter().find(|p| p.name == name);
+    named.ok_or_else(|| {
+        let names: Vec<_> = VIEWPORT_PRESETS.iter().map(|p| p.name).collect();
+        format!(
+            "unknown viewport preset {name:?}; use one of {}",
+            names.join(", ")
+        )
+    })
 }
 
 /// The preset named `name`, if any.
@@ -552,7 +638,8 @@ pub enum ServerMessage {
     /// clock, which no clock step moves, so time in the socket counts even
     /// when the wall clock steps back; absent when the service has no such
     /// clock. A host skips a call once any of the three bounds passes, except
-    /// queued [overlay cleanup](HostOp::ClearOverlay).
+    /// queued [overlay cleanup](HostOp::ClearOverlay) and
+    /// [the end of a grant](HostOp::GrantEnded).
     /// `revision` is the page revision
     /// the caller expects, in the host's own numbering: the host answers
     /// [`ErrorCode::StaleRevision`] instead of acting on a newer page.
@@ -565,6 +652,11 @@ pub enum ServerMessage {
         remaining_ms: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         deadline_mono_ms: Option<u64>,
+        /// The grant of the agent the call runs for, until
+        /// [`HostOp::GrantEnded`] names it. Absent for everyone else, such as
+        /// an agent with the workspace token.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        grant: Option<String>,
         call: HostOp,
     },
 }
@@ -940,6 +1032,13 @@ pub enum HostOp {
         request: u64,
         answer: AppAnswer,
     },
+    /// The grant of an agent that made a call ended. What the host shows of
+    /// that agent, such as its pointer, goes in every tab, and a call of its
+    /// `grant` that still runs brings none of it back. Names no tab. Hosts
+    /// that declare [`GRANT_ENDED`].
+    GrantEnded {
+        grant: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -1301,6 +1400,10 @@ pub struct HostConsoleMessage {
 
 /// [`HostEvent::PopupRefused`] in the events of [`Role::Host`].
 pub const POPUP_REFUSED: &str = "popup_refused";
+
+/// [`HostOp::GrantEnded`] in a host's capabilities, and in the events of
+/// [`Role::Host`] from a service that sends it.
+pub const GRANT_ENDED: &str = "grant_ended";
 
 /// What happened in a hosted tab's view, in order. The service turns each
 /// into the matching [`Event`] and keeps the tab's URL, title and page
@@ -1907,7 +2010,8 @@ pub enum Role {
     Host {
         workspace: String,
         /// The [`HostEvent`] kinds the service reads that not every version
-        /// does, such as [`POPUP_REFUSED`]. Only on a host's connection.
+        /// does, such as [`POPUP_REFUSED`], and [`GRANT_ENDED`]. Only on a
+        /// host's connection.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         events: Vec<String>,
     },
@@ -2159,6 +2263,20 @@ pub enum Op {
     },
     /// The hosts whose self-signed certificates this workspace accepts.
     ListCertificateHosts,
+    /// Set or clear the tab's touch input and user agent (#622). A `preset`
+    /// from [`VIEWPORT_PRESETS`] also sets the size, and what `device` leaves
+    /// out ([`DeviceEmulation::with_preset`]).
+    EmulateDevice {
+        tab: String,
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        preset: Option<String>,
+        #[serde(flatten)]
+        device: DeviceEmulation,
+    },
     /// Adds what the tab's next documents start with ([`SetupItem`]), or
     /// sets a cookie in the workspace. Only in a private test workspace:
     /// elsewhere [`ErrorCode::Forbidden`]. The reply is
@@ -7457,12 +7575,13 @@ mod tests {
             deadline_unix_ms: 1_700_000_000_000,
             remaining_ms: 30000,
             deadline_mono_ms: Some(5_030_000),
+            grant: Some("g1".into()),
             call: HostOp::Click { r#ref: "e1".into() },
         };
         let line = serde_json::to_string(&call).unwrap();
         assert_eq!(
             line,
-            r#"{"type":"host_call","id":4,"tab":"t1","revision":2,"deadline_unix_ms":1700000000000,"remaining_ms":30000,"deadline_mono_ms":5030000,"call":{"kind":"click","ref":"e1"}}"#
+            r#"{"type":"host_call","id":4,"tab":"t1","revision":2,"deadline_unix_ms":1700000000000,"remaining_ms":30000,"deadline_mono_ms":5030000,"grant":"g1","call":{"kind":"click","ref":"e1"}}"#
         );
         assert_eq!(serde_json::from_str::<ServerMessage>(&line).unwrap(), call);
         let open = ServerMessage::HostCall {
@@ -7472,15 +7591,20 @@ mod tests {
             deadline_unix_ms: 1,
             remaining_ms: 1,
             deadline_mono_ms: None,
+            grant: None,
             call: HostOp::OpenTab { url: None },
         };
         let line = serde_json::to_string(&open).unwrap();
-        // A version 3 host from before `deadline_mono_ms` reads it unchanged.
-        assert!(
-            !line.contains("revision") && !line.contains("url") && !line.contains("mono"),
-            "{line}"
-        );
+        // A version 3 host from before these fields reads it unchanged.
+        for absent in ["revision", "url", "mono", "grant"] {
+            assert!(!line.contains(absent), "{line}");
+        }
         assert_eq!(serde_json::from_str::<ServerMessage>(&line).unwrap(), open);
+        let ended = HostOp::GrantEnded { grant: "g1".into() };
+        assert_eq!(
+            serde_json::to_string(&ended).unwrap(),
+            format!(r#"{{"kind":"{GRANT_ENDED}","grant":"g1"}}"#)
+        );
 
         for (outcome, json) in [
             (

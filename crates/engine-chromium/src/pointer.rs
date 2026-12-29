@@ -30,7 +30,10 @@ const PARSE_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
 /// for it, and the page never saw the button go up (#328). `events` was
 /// subscribed before the drag, so the commit and its `DOMContentLoaded` are
 /// in it, unless a busy stream dropped them: then the wait runs out.
-async fn parsed(events: &mut tokio::sync::broadcast::Receiver<crate::cdp::Event>, tab: &Tab) {
+pub(crate) async fn parsed(
+    events: &mut tokio::sync::broadcast::Receiver<crate::cdp::Event>,
+    tab: &Tab,
+) {
     use tokio::sync::broadcast::error::RecvError;
     let mut loader: Option<String> = None;
     let parsed = async {
@@ -77,6 +80,8 @@ async fn parsed(events: &mut tokio::sync::broadcast::Receiver<crate::cdp::Event>
 pub(crate) struct Button {
     pub(crate) down: bool,
     pub(crate) at: [f64; 2],
+    /// It is a finger on the screen, not a mouse button.
+    pub(crate) touch: bool,
 }
 
 /// Run on an element in an isolated world, for an element screenshot: its
@@ -175,7 +180,11 @@ impl ChromiumContext {
             Mouse::Down(at) => {
                 // Recorded before the press: a call dropped midway still
                 // gets the button released with the keys.
-                *lock_button(&tab) = Button { down: true, at };
+                *lock_button(&tab) = Button {
+                    down: true,
+                    at,
+                    touch: false,
+                };
                 let pressed = send(json!({
                     "type": "mousePressed", "x": at[0], "y": at[1], "button": "left",
                     "buttons": 1, "clickCount": 1, "modifiers": modifiers,
@@ -187,7 +196,11 @@ impl ChromiumContext {
                 pressed.map(drop)
             }
             Mouse::Up(at) => {
-                *lock_button(&tab) = Button { down: true, at };
+                *lock_button(&tab) = Button {
+                    down: true,
+                    at,
+                    touch: false,
+                };
                 self.release_button(&tab).await
             }
             Mouse::Wheel(at, [dx, dy]) => {
@@ -290,6 +303,7 @@ impl Shared {
         pointer: &Pointer,
         frame: PointFrame,
     ) -> Result<()> {
+        let finger = self.finger(tab, pointer)?;
         let element = self
             .page_element(tab, r)
             .await
@@ -336,7 +350,10 @@ impl Shared {
             }
         };
         let geometry = |place: bool| json!([points, frame.border, frame.frac, place]);
-        self.reveal(tab, r, &element, geometry(false)).await?;
+        // Under a held finger that would undo what it scrolled.
+        if !(finger && matches!(pointer, Pointer::Move(_) | Pointer::Up(_))) {
+            self.reveal(tab, r, &element, geometry(false)).await?;
+        }
         // Scrolling can change the layout (a scroll handler resizing the
         // element): map the points again, and place them, hit-test them and
         // read the frame they rest on in that same run.
@@ -348,12 +365,17 @@ impl Shared {
         if placed.frame.as_ref().is_some_and(&stale) {
             return Err(unobserved("only the scroll ran, no pointer event was sent"));
         }
+        if finger {
+            return self.touch(tab, pointer, &placed.points).await;
+        }
         let held = keys::modifiers(&lock_held(tab));
-        // A button held across calls stays down in every move.
-        let buttons = u8::from(lock_button(tab).down);
+        // A button held across calls stays down in every move. A finger is
+        // none: the wheel turns beside it.
+        let pressed = |button: &Button| button.down && !button.touch;
+        let buttons = u8::from(pressed(&lock_button(tab)));
         let track = |p: [f64; 2]| {
             let mut button = lock_button(tab);
-            if button.down {
+            if pressed(&button) {
                 button.at = p;
             }
         };
@@ -475,6 +497,7 @@ impl Shared {
                 *lock_button(tab) = Button {
                     down: true,
                     at: first,
+                    touch: false,
                 };
                 let pressed = self
                     .call(

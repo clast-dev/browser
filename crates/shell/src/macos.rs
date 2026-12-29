@@ -638,8 +638,10 @@ async fn drive(
                         if let Event::TakenOver { tab } = event {
                             host.clear_agent_cursor(&Tab(tab.clone()));
                         }
-                        // Nor once the agent's grant ended, as on Stop Sharing.
-                        if let Event::TabAgent { tab, agent: None } = event {
+                        // Nor, from an older service, that the agent's grant ended.
+                        if let Event::TabAgent { tab, agent: None } = event
+                            && !host.ends_agent_cursors()
+                        {
                             host.clear_agent_cursor(&Tab(tab.clone()));
                         }
                         if matches!(event, Event::Lagged { .. }) {

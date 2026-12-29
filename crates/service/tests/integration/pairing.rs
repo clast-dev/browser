@@ -2158,10 +2158,18 @@ async fn hosted_tab(env: &Env) -> (WorkspaceGrant, Client, HostCalls, HostSender
         &env.socket,
         &grant.host_token,
         "webkit",
-        &["open", "navigate", "snapshot", "input", "takeover"],
+        &[
+            "open",
+            "navigate",
+            "snapshot",
+            "input",
+            "takeover",
+            "grant_ended",
+        ],
     )
     .await
     .unwrap();
+    assert!(calls.ends_grants());
     let host = env.client(&grant.host_token).await;
     let mut events = env.client(&grant.token).await.subscribe().await.unwrap();
     let tab = Tab("fixture-shared".into());
@@ -2232,6 +2240,72 @@ async fn a_tab_the_shared_one_opened_shows_the_agent_once_it_acts_there() {
         marked(&mut window).await,
         (child.0.clone(), Some(grants[0].grant.clone()))
     );
+}
+
+/// #603: the app that hosts the tabs can tell whose pointer it draws, and
+/// hears when that agent's grant ends, also for a tab the agent's mark never
+/// reached.
+#[tokio::test]
+async fn a_host_call_names_its_grant_until_the_host_hears_that_it_ended() {
+    let env = start().await;
+    let (grant, mut host, mut calls, send, tab) = hosted_tab(&env).await;
+    let person = env.client(&grant.host_token).await;
+    let mut window = person.subscribe().await.unwrap();
+    let mut other = env.client(&grant.token).await;
+    let shared = host.browser().share_tab(&tab).await.unwrap();
+    let mut agent = Client::claim_tab(&env.socket, &shared.code).await.unwrap();
+    let id = host.browser().grants(None).await.unwrap()[0].grant.clone();
+    let child = Tab("fixture-child".into());
+    let opened = HostEvent::Opened {
+        opener: Some(tab.0.clone()),
+    };
+    send.event(&child.0, opened).await.unwrap();
+    while !matches!(next(&mut window).await, Event::TabOpened { tab, .. } if tab == child.0) {}
+
+    let going = child.clone();
+    let running = tokio::spawn(async move { agent.navigate(&going, "http://a.test/").await });
+    let call = calls.next_call().await.unwrap().unwrap();
+    assert_eq!((call.tab, call.grant), (child.0.clone(), Some(id.clone())));
+    // The call never ends, so the tab has no mark.
+    let listed = host.list_tabs().await.unwrap();
+    let listed = listed.iter().find(|entry| entry.tab == child).unwrap();
+    assert_eq!(listed.agent, None);
+    host.browser().stop_sharing(&tab).await.unwrap();
+    assert!(running.await.unwrap().is_err());
+    let ended = async |calls: &mut HostCalls, grant: String| {
+        let ended = HostOp::GrantEnded { grant };
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while calls.next_call().await.unwrap().unwrap().call != ended {}
+        })
+        .await
+        .expect("the host hears that the grant ended");
+    };
+    ended(&mut calls, id).await;
+
+    let going = tab.clone();
+    let running = tokio::spawn(async move { other.navigate(&going, "http://b.test/").await });
+    let call = calls.next_call().await.unwrap().unwrap();
+    assert!(matches!(call.call, HostOp::Navigate { .. }));
+    assert_eq!(call.grant, None, "a workspace token is no grant");
+    send.reply(call.id, 1, Ok(HostResult::Done)).await.unwrap();
+    running.await.unwrap().unwrap();
+
+    // A feature marks no tab, but the host draws its pointer all the same.
+    let mut owner = env.client(&env.owner).await;
+    let issued = owner
+        .browser()
+        .issue_grant(&grant.workspace, "Reporter", JoinRole::Feature)
+        .await
+        .unwrap();
+    let mut feature = env.client(&issued.token).await;
+    let running = tokio::spawn(async move { feature.navigate(&tab, "http://c.test/").await });
+    let call = calls.next_call().await.unwrap().unwrap();
+    assert_eq!(call.grant.as_ref(), Some(&issued.grant));
+    send.reply(call.id, 1, Ok(HostResult::Done)).await.unwrap();
+    running.await.unwrap().unwrap();
+    let revoked = host.browser().revoke_grant(None, &issued.grant).await;
+    revoked.unwrap();
+    ended(&mut calls, issued.grant).await;
 }
 
 /// #782: a tab lists every agent that has it from a code, whoever acted last,
