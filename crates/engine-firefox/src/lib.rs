@@ -265,9 +265,13 @@ impl Page {
     /// that is the one the tab waits for.
     fn keeps(&mut self, event: &Value) -> bool {
         let ended = event["navigation"].as_str();
-        self.opening
+        let waited = self
+            .opening
             .take_if(|opening| ended == Some(&opening.navigation))
-            .is_some()
+            .is_some();
+        // Its start stopped the load of the page that stays.
+        self.unfinished &= !waited;
+        waited
     }
 
     /// Tells whoever reads the console of a link that opened nothing. Only its

@@ -2560,6 +2560,11 @@ async fn slow_server() -> String {
                          <button onclick=\"this.textContent += '!'\">Count</button>"
                     }
                     Some("/slow") => "<body>Slow<img src=/never>",
+                    Some("/unfinished") => {
+                        "<body style='margin:0'><style>a {display: block; height: 40px}</style>\
+                         <a href=/204>Nothing</a><a href='data:text/html,x'>Blocked</a>\
+                         <img src=/never>"
+                    }
                     Some("/204") => "",
                     _ => return std::future::pending().await,
                 };
@@ -2650,6 +2655,23 @@ async fn a_tab_knows_that_it_loads_and_a_person_can_stop_it() {
     let refused = DriveInput::Navigate("http://127.0.0.1:1/".into());
     let _ = context.drive_popups(&tab, &refused).await;
     loads(&context, &tab, false, false).await;
+}
+
+/// A link stops the load of its page, also when no other page comes.
+#[tokio::test]
+async fn a_link_without_a_page_ends_the_load_of_its_own() {
+    let base = slow_server().await;
+    let firefox = firefox().await;
+    let context = firefox.create_context().await.unwrap();
+    let tab = context.open_tab(None).await.unwrap();
+    for y in [20.0, 60.0] {
+        let page = DriveInput::Navigate(format!("{base}/unfinished"));
+        send(&context, &tab, page).await;
+        until(&context, &tab, "Blocked").await;
+        loads(&context, &tab, false, true).await;
+        press(&context, &tab, [10.0, y], 1).await;
+        loads(&context, &tab, false, false).await;
+    }
 }
 
 /// A page with one link in each row of 40 pixels, and a button that counts its
