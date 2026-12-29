@@ -100,11 +100,16 @@ enum Waiter {
     Answered(Box<dyn FnOnce() + Send>),
 }
 
+const SIZES: &str = "Emulation.setDeviceMetricsOverride";
+
 /// A call waiting for its reply, with the session it was sent on.
 struct Entry {
     session: Option<String>,
     /// Only the page's renderer can answer it ([`needs_renderer`]).
     in_renderer: bool,
+    /// Sets the page's size. Chromium answers that at once without a renderer,
+    /// but not at all if the renderer dies before it has the size.
+    sizes: bool,
     waiter: Waiter,
 }
 
@@ -374,14 +379,20 @@ impl Press {
     }
 }
 
-/// The last press or key in a page, which lets it open one tab. Chromium
+/// The input in a page that lets it open a tab.
+#[derive(Debug, Default)]
+struct Gesture {
+    last: Pressed,
+    /// A finger is down and has not moved: a tap once it lifts there.
+    tapping: bool,
+}
+
+/// The last press, tap or key in a page, which lets it open one tab. Chromium
 /// counts that for `window.open` only.
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
-enum Gesture {
+enum Pressed {
     #[default]
     None,
-    /// A finger is down and has not moved: a tap once it lifts there.
-    Touching,
     /// When it came, and whether its tab stays behind the shown one.
     Fresh(Instant, bool),
     /// When a link used it up.
@@ -391,59 +402,68 @@ enum Gesture {
 impl Gesture {
     /// Takes in the command, if it is input. A release goes with its press.
     fn sent(&mut self, method: &str, params: &Value) {
+        if method == crate::touch::METHOD {
+            // Only a tap is a press, as in Chromium: no touch that is still
+            // down, moved or was cancelled. A key beside it counts by itself.
+            let kind = params["type"].as_str();
+            let was = std::mem::replace(&mut self.tapping, kind == Some("touchStart"));
+            match kind {
+                Some("touchStart") => self.last = Pressed::None,
+                Some("touchEnd") if was => self.last = Pressed::now(params),
+                _ => {}
+            }
+            return;
+        }
         let modifier = matches!(
             params["key"].as_str(),
             Some("Alt" | "Control" | "Meta" | "Shift")
         );
-        let behind = asks_for_tab(params) && held_with(params) & SHIFT == 0;
-        *self = match (method, params["type"].as_str(), *self) {
-            ("Input.dispatchMouseEvent", Some("mousePressed"), _) => {
-                Self::Fresh(Instant::now(), behind)
-            }
+        self.last = match (method, params["type"].as_str(), self.last) {
+            ("Input.dispatchMouseEvent", Some("mousePressed"), _) => Pressed::now(params),
             ("Input.dispatchKeyEvent", Some("rawKeyDown" | "keyDown"), _) if !modifier => {
-                Self::Fresh(Instant::now(), behind)
+                Pressed::now(params)
             }
             // The keys held then are the click's.
-            ("Input.dispatchMouseEvent", Some("mouseReleased"), Self::Fresh(..)) => {
-                Self::Fresh(Instant::now(), behind)
+            ("Input.dispatchMouseEvent", Some("mouseReleased"), Pressed::Fresh(..)) => {
+                Pressed::now(params)
             }
-            // Only a tap lets a page open a tab, as in Chromium: no touch
-            // that is still down, moved or was cancelled.
-            (crate::touch::METHOD, Some("touchStart"), _) => Self::Touching,
-            // A key pressed beside the finger may have made it fresh already.
-            (crate::touch::METHOD, Some("touchEnd"), Self::Touching | Self::Fresh(..)) => {
-                Self::Fresh(Instant::now(), behind)
-            }
-            (crate::touch::METHOD, ..) => Self::None,
-            ("Input.dispatchKeyEvent", Some("char" | "keyUp"), Self::Fresh(_, behind))
+            ("Input.dispatchKeyEvent", Some("char" | "keyUp"), Pressed::Fresh(_, behind))
                 if !modifier =>
             {
-                Self::Fresh(Instant::now(), behind)
+                Pressed::Fresh(Instant::now(), behind)
             }
             ("Input.dispatchMouseEvent" | "Input.dispatchKeyEvent", _, same) => same,
             // Text, say, for which Chromium allows a popup of its own.
-            (_, _, Self::Linked(_)) => Self::None,
+            (_, _, Pressed::Linked(_)) => Pressed::None,
             (_, _, same) => same,
         };
     }
 
     /// Whether a link had the tab that the last press or key allows.
     fn is_linked(&self) -> bool {
-        matches!(self, Self::Linked(at) if at.elapsed() < GESTURE_LASTS)
+        matches!(self.last, Pressed::Linked(at) if at.elapsed() < GESTURE_LASTS)
     }
 
     /// Uses it up for a tab; whether that one stays behind. `None` when the
     /// page may open none.
     fn take(&mut self, link: bool) -> Option<bool> {
-        let (at, behind) = match *self {
-            Self::Fresh(at, behind) => (at, behind),
+        let (at, behind) = match self.last {
+            Pressed::Fresh(at, behind) => (at, behind),
             _ => return None,
         };
-        *self = match link {
-            true => Self::Linked(Instant::now()),
-            false => Self::None,
+        self.last = match link {
+            true => Pressed::Linked(Instant::now()),
+            false => Pressed::None,
         };
         (at.elapsed() < GESTURE_LASTS).then_some(behind)
+    }
+}
+
+impl Pressed {
+    /// By the input command `params`.
+    fn now(params: &Value) -> Self {
+        let behind = asks_for_tab(params) && held_with(params) & SHIFT == 0;
+        Self::Fresh(Instant::now(), behind)
     }
 }
 
@@ -616,6 +636,7 @@ impl Cdp {
                 let entry = Entry {
                     session: session.map(str::to_owned),
                     in_renderer,
+                    sizes: method == SIZES,
                     waiter: Waiter::Caller(tx),
                 };
                 calls.waiting.insert(id, entry);
@@ -830,7 +851,7 @@ impl Cdp {
             replaced: HashMap::new(),
             detached: false,
             intercept_picker: false,
-            gesture: Gesture::None,
+            gesture: Gesture::default(),
             notes: notes.clone(),
         };
         lock(&self.revisions).insert(session.to_owned(), tracked);
@@ -2050,6 +2071,7 @@ fn send_from_reader(
         let entry = Entry {
             session: Some(session.to_owned()),
             in_renderer: needs_renderer(method),
+            sizes: method == SIZES,
             waiter,
         };
         calls.waiting.insert(id, entry);
@@ -2484,7 +2506,7 @@ fn fail_crashed(pending: &Pending, session: &str) {
         calls.crashed.insert(session.to_owned());
         calls.stuck.remove(session);
         calls.fail(&CdpError::crashed(), |e| {
-            e.in_renderer && e.session.as_deref() == Some(session)
+            (e.in_renderer || e.sizes) && e.session.as_deref() == Some(session)
         });
     }
 }
@@ -2598,6 +2620,10 @@ pub(crate) mod tests {
             gesture.sent(release.0, &release.1);
             assert_eq!(gesture.take(true), None, "{release:?}");
         }
+        let pressed = |at| Gesture {
+            last: Pressed::Fresh(at, false),
+            ..Gesture::default()
+        };
         // Of a finger's touches only a tap is one, once it is over.
         for (kinds, opens) in [
             (&["touchStart", "touchEnd"][..], Some(true)),
@@ -2605,23 +2631,34 @@ pub(crate) mod tests {
             (&["touchStart", "touchCancel"], None),
             (&["touchStart", "touchMove", "touchEnd"], None),
         ] {
-            let mut gesture = Gesture::Fresh(Instant::now(), false);
+            let mut gesture = pressed(Instant::now());
             for kind in kinds {
                 let (method, params) = touch(kind, platform);
                 gesture.sent(method, &params);
             }
             assert_eq!(gesture.take(true), opens, "{kinds:?}");
         }
-        let mut gesture = Gesture::default();
-        for (method, params) in [
-            touch("touchStart", 0),
-            key("rawKeyDown", 0),
-            touch("touchEnd", platform),
+        // A key beside the finger is a press by itself: it neither ends the
+        // tap nor makes one of a finger that moved, before the key or after.
+        let down = touch("touchStart", 0);
+        let (moves, letter) = (touch("touchMove", 0), key("rawKeyDown", 0));
+        let long_ago = Instant::now() - GESTURE_LASTS;
+        for (beside, opens) in [
+            (&[&letter][..], Some(true)),
+            (&[&letter, &moves], None),
+            (&[&moves, &letter], None),
         ] {
+            let mut gesture = Gesture::default();
+            for (method, params) in [&[&down], beside].concat() {
+                gesture.sent(method, params);
+            }
+            assert!(matches!(gesture.last, Pressed::Fresh(..)), "the key's own");
+            gesture.last = Pressed::Fresh(long_ago, false);
+            let (method, params) = touch("touchEnd", platform);
             gesture.sent(method, &params);
+            assert_eq!(gesture.take(true), opens, "{beside:?}");
         }
-        assert_eq!(gesture.take(true), Some(true), "a key beside the finger");
-        let mut old = Gesture::Fresh(Instant::now() - GESTURE_LASTS, false);
+        let mut old = pressed(Instant::now() - GESTURE_LASTS);
         old.sent("Input.dispatchMouseEvent", &json!({ "type": "mouseMoved" }));
         assert_eq!(old.take(true), None);
 
