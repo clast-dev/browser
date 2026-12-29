@@ -210,6 +210,7 @@ impl Shell {
             screen,
             home: self.home_visible(),
             tabs: self.tab_facts(),
+            // The traffic lights sit in this strip; it also moves the window.
             title: self
                 .window_drag_area("sidebar-titlebar", cx)
                 .h(theme::ui(TOOLBAR_HEIGHT)),
@@ -289,11 +290,7 @@ impl Shell {
             }
         });
         TabsFacts {
-            rows: if self.settings_open() {
-                Vec::new()
-            } else {
-                window_rows.chain(personal_rows).collect()
-            },
+            rows: window_rows.chain(personal_rows).collect(),
             width: self.sidebar_width(),
             collapsed: self.sidebar_collapsed,
             can_act,

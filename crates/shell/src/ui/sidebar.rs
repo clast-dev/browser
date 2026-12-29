@@ -242,6 +242,9 @@ impl SidebarView {
             let acts = facts.tabs.can_act;
             self.tabs.update(cx, |view, _| view.set_facts(facts.tabs));
             if !narrow {
+                // The most that the sessions here, or those on servers, take,
+                // which leaves room for tabs in a low window. Where the two
+                // together do not, they shrink.
                 let height = |most| {
                     let most = theme::ui(most);
                     facts.height.map_or(most, |height| most.min(height * 0.35))
@@ -258,6 +261,7 @@ impl SidebarView {
                 if let Some(servers) = facts.servers.filter(|view| !view.read(cx).is_empty(cx)) {
                     servers.update(cx, |view, _| {
                         view.watched = facts.remote;
+                        // Room for two servers.
                         view.max_height = height(1.5 * super::sessions::SECTION_HEIGHT);
                         view.hint = facts.hint.clone();
                     });
@@ -350,6 +354,7 @@ fn entry(narrow: bool, id: &'static str, label: &'static str, icon: IconName) ->
 
 /// A single scrolling list with keyboard navigation and a panel beside the rail.
 pub(crate) struct PageSidebar {
+    /// Of the list with the sessions and the servers.
     focus: FocusHandle,
     sidebar: SidebarView,
     sessions: Entity<SessionsView>,
