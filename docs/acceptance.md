@@ -74,6 +74,12 @@ merging, including changes from dependency updates.
 | --- | --- | --- | --- | --- | --- |
 | Mock, block or change a test tab's requests | Open two tabs in a private test workspace on a local fixture that logs its requests | The page sees the mocked status, header and body, and the blocked image fails; neither reaches the server. The changed POST does, with its new header and body. The other tab and unmatched requests go on. After `clear` all do. | `crates/engine-chromium/tests/request_rules.rs`, `only_a_private_test_workspace_takes_rules`, `the_cli_and_mcp_change_the_same_rules` | Make a workspace with `clast-browser workspace --unattended`, add the rules with `request-rules` and compare the page with the server's log. In an ordinary workspace the same command answers `forbidden`. | `crates/engine-chromium/src/request_rules.rs`, `crates/engine/src/request_rules.rs`, `crates/protocol/src/request_rules.rs` |
 
+## Offline and slow connections
+
+| Journey | Start | Success signal | Test | Real check | Paths |
+| --- | --- | --- | --- | --- | --- |
+| Take one test tab offline, slow it down and bring it back | Open two tabs in a private test workspace on a local fixture that fetches uncached data in its page, a worker and a frame of another site | Offline, all three fetches and a navigation fail and the page hears `offline`. Slow, a transfer takes as long as its limits say. Back online both are gone. The other tab keeps its network all along, and a tab opened after an offline one closed is online. Limits that cannot be are refused and change nothing. | `crates/engine-chromium/tests/network_conditions.rs`, `an_offline_tab_stays_so_after_a_crash`, `the_cli_and_mcp_take_a_tab_offline_and_back`, `only_a_private_test_workspace_goes_offline` | Make a workspace with `clast-browser workspace --unattended`, run `emulate-network TAB offline`, fetch and navigate, then `slow --download-kbps 400` and time a 50 kB fetch (about 1 s), then `online`. In an ordinary workspace the same command answers `forbidden`. | `crates/engine-chromium/src/network_conditions.rs`, `crates/engine-chromium/src/cdp.rs`, `crates/protocol/src/network_conditions.rs` |
+
 ## Private page scripts
 
 | Journey | Start | Success signal | Test | Service check | Paths |

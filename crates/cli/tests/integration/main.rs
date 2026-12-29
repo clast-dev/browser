@@ -11,6 +11,7 @@ mod certificate_hosts;
 mod closed_output;
 mod config;
 mod control_characters;
+mod emulate_network;
 mod fill_login;
 mod join;
 mod local_files;

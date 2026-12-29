@@ -871,7 +871,9 @@ works in the one tab a person shared (see [An agent in a shared
 tab](#an-agent-in-a-shared-tab)). `test_setup` gives a tab cookies, web
 storage and scripts before its page starts, in a private test workspace (see
 [Test setup](#test-setup)). `request_rules` mocks, blocks or changes a
-tab's requests there too (see [Rules for requests](#rules-for-requests)). The evidence
+tab's requests there too (see [Rules for requests](#rules-for-requests)), and
+`emulate_network` puts it offline or on a slow connection (see [Offline and slow
+connections](#offline-and-slow-connections)). The evidence
 tools are `console`,
 `network`, `network_messages`, `request` and `response_body` (see
 [Requests](#requests)), `scripts` (see [Scripts](#scripts)),
@@ -1319,6 +1321,63 @@ A tab the page opens starts without these overrides. They last until the tab
 closes, also when it unloads and loads again. Check `workspace_capabilities`
 for `emulate_device`; other engines return `unsupported`. Journal events record
 the call, but `journal save` cannot replay it yet.
+
+## Offline and slow connections
+
+In a [private test workspace](#unattended-runs) on Chromium, put one tab
+offline or on a slow connection, and back online (#623):
+
+```sh
+clast-browser emulate-network t1 offline
+clast-browser emulate-network t1 slow --latency-ms 400 --download-kbps 1600 --upload-kbps 750
+clast-browser emulate-network t1 online
+```
+
+MCP has `emulate_network{tab, state, latency_ms, download_kbps, upload_kbps}` and
+the SDK `automation().emulate_network`. Each call replaces what the tab was on.
+Your connection to the service is not affected, so you can always bring the tab
+back.
+
+- **`offline`:** requests and navigations fail with `ERR_INTERNET_DISCONNECTED`
+  and new WebSockets fail. `navigator.onLine` is false, and the page gets its
+  `offline` event, then `online` once it is back. What the browser has cached can
+  still load.
+- **`slow`:** needs at least one limit. `latency_ms` (1 to 60000) is how long
+  each request waits for its answer at least. `download_kbps` and `upload_kbps`
+  (1 to 10000000) are kilobits per second, which the page's requests share, those
+  of its workers included. A frame of another site can have a share of its own.
+  What you leave out has no limit.
+- **Requests under way** are not cut off by `offline`: they finish. One that only
+  waits for its `latency_ms` goes on at once when the tab changes.
+- **Refused:** a limit out of range, or one with `online` or `offline`, is
+  `bad_request` and changes nothing. An ordinary workspace answers `forbidden`, an
+  engine without the `emulate_network` capability `unsupported`. A page that has
+  crashed or shows a dialog takes no change: load a page or answer the dialog
+  first.
+- **Reach:** the page, its frames, their dedicated workers and the page's service
+  workers, from the first request of each. Not shared workers. A WebSocket that
+  was open before stays open, but carries nothing while the tab is offline, and
+  has no `latency_ms`. A frame of another site can still read `navigator.onLine` as
+  true while its requests fail.
+- **Service workers:** the tabs of a site in one workspace share its service
+  worker, so its own requests fail or slow down for all of them. The tab that
+  changed first decides for it: when that one is slow, a second tab that goes
+  offline still gets answers through the worker. And a worker that already runs
+  takes a tab's conditions only once the tab shows a page of its site: until then
+  it can answer the tab's navigation to that site from the network. So to test a
+  page offline, use one tab for its site, and go offline while it shows the page.
+- **Other tabs** keep their network otherwise, but Chromium keeps
+  `navigator.onLine` for each process. A page's popup of the same site shares the
+  page's, unless it opened with `noopener`. It can read false as well, and when it
+  navigates or closes the offline page reads true again and gets an `online`
+  event, while its requests still fail. The same call again sets it right. Use a
+  second workspace for a tab that must not notice.
+- **Lifetime:** until the next change or until the tab closes, through navigations,
+  a crash and an idle unload. A change to an unloaded tab does not load it. An
+  unloaded tab that is offline comes back as the browser's error page, unless a
+  service worker answers for it: go online, then navigate. A tab the page opens starts online.
+
+Journal events record the call, but `journal save` cannot replay it yet.
 
 ## Test setup
 

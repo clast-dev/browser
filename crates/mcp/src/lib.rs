@@ -34,7 +34,8 @@ use clast_browser_sdk::{
 };
 use clast_browser_sdk::{Compared, describe_compared};
 use clast_browser_sdk::{
-    DeviceEmulation, HUMAN_DETAIL_MAX, HumanReason, MediaFeatures, describe_certificate_hosts,
+    DeviceEmulation, HUMAN_DETAIL_MAX, HumanReason, MAX_KBPS, MAX_LATENCY_MS, MediaFeatures,
+    NetworkConditions, describe_certificate_hosts,
 };
 use clast_browser_sdk::{MAX_SECRETS, SECRET_MARK, SecretValue};
 use clast_browser_sdk::{
@@ -535,6 +536,11 @@ fn parse_call(id: Value, params: &Value) -> Incoming {
                 let preset = DeviceEmulation::default().with_preset(rest["preset"].as_str());
                 preset.map(drop)
             }),
+        _ if name == "emulate_network" => check_args(&rest, spec).and_then(|()| {
+            let network = serde_json::from_value::<NetworkConditions>(rest.clone());
+            let network = network.map_err(|why| why.to_string())?;
+            network.checked().map(drop)
+        }),
         Some(_)
             if matches!(name, "test_setup" | "certificate_hosts")
                 && !["add", "remove", "clear"]
@@ -626,6 +632,7 @@ const COLOR_SCHEMES: &[&str] = &["dark", "light", "default"];
 const REDUCED_MOTIONS: &[&str] = &["reduce", "no-preference", "default"];
 const TOUCH: &[&str] = &["on", "default"];
 const USER_AGENTS: &[&str] = &["mobile", "default"];
+const NETWORK_STATES: &[&str] = &["online", "offline", "slow"];
 const ORIGINS: &[&str] = &["content", "border"];
 const UNITS: &[&str] = &["px", "frac"];
 const HUMAN_REASONS: &[&str] = &["login", "captcha", "confirm", "other"];
@@ -641,6 +648,7 @@ const CHANGE_TOOLS: &[&str] = &[
     "request_rules",
     "run_page_script",
     "emulate_device",
+    "emulate_network",
     "click",
     "type",
     "press",
@@ -768,6 +776,13 @@ fn signature(tool: &str) -> Option<&'static [Arg]> {
             ("preset", Kind::Str, false),
             ("touch", Kind::OneOf(TOUCH), false),
             ("user_agent", Kind::OneOf(USER_AGENTS), false),
+        ],
+        "emulate_network" => &[
+            TAB,
+            ("state", Kind::OneOf(NETWORK_STATES), true),
+            ("latency_ms", Kind::Count, false),
+            ("download_kbps", Kind::Count, false),
+            ("upload_kbps", Kind::Count, false),
         ],
         "test_setup" => &[
             TAB,
@@ -2125,6 +2140,15 @@ impl Session {
                     tab.0
                 ))]
             }
+            "emulate_network" => {
+                let network = serde_json::from_value::<NetworkConditions>(args.clone())
+                    .expect("network arguments checked before connect");
+                let done = c.automation().emulate_network(&tab, network).await;
+                main.capture(c);
+                done?;
+                let state = args["state"].as_str().unwrap_or_default();
+                vec![text_item(format!("tab {} is {state}", tab.0))]
+            }
             "test_setup" => {
                 let automation = c.automation();
                 let changed = if let Some(item) = args.get("add") {
@@ -3199,6 +3223,7 @@ const HELP_TOPICS: &[&str] = &[
     "test_setup",
     "captures",
     "request_rules",
+    "emulate_network",
     "test_sign_in",
 ];
 
@@ -3212,9 +3237,10 @@ const HELP_TOPICS: &[&str] = &[
 /// 18 KiB since `run_page_script` (#615), 18.5 KiB since
 /// `accessibility` (#626), 19 KiB since `compare_screenshots` (#625),
 /// 19.5 KiB since `request_rules` (#617), 20 KiB since `test_sign_in` (#619),
-/// 20.5 KiB since `downloads` (#620), 21 KiB since `emulate_device` (#622).
+/// 20.5 KiB since `downloads` (#620), 21 KiB since `emulate_device` (#622),
+/// 21.5 KiB since `emulate_network` (#623).
 #[cfg(test)]
-const TOOLS_BUDGET: usize = 42 * 512;
+const TOOLS_BUDGET: usize = 43 * 512;
 
 /// The text `browser_help` answers for a topic of [`HELP_TOPICS`].
 fn help(topic: &str) -> Option<String> {
@@ -3247,6 +3273,9 @@ fn help(topic: &str) -> Option<String> {
         "certificate_hosts" => "certificate_hosts lets this workspace open local HTTPS servers with a self-signed certificate, only in a private test workspace (an MCP server started with --unattended) on Chromium. add takes one exact host, for every port: localhost, a name under it such as app.localhost, a loopback address such as 127.0.0.1 or ::1, or a name that resolves to loopback alone. A scheme, port or *, and any other host, is bad_request. remove takes one host, clear is true for all, and without any of them the hosts are listed.\n\nAll the workspace's tabs accept them; other workspaces and the system's trust store do not. A redirect or a request to another host still fails with its certificate error, as does one on an accepted host for any reason but an unknown issuer. An unknown issuer covers an expired certificate or one for another name. A service worker's script still fails to load. After a removal, connections already open stay usable until they close: restart the server to be sure.".to_owned(),
         "test_setup" => "test_setup gives a tab what its next page starts with, before that page's first script, only in a private test workspace (an MCP server started with --unattended) on Chromium. Open a tab without a URL, add the items, then navigate. With only tab it lists what waits. add takes one item:\n\n{\"cookie\":{\"origin\":\"http://127.0.0.1:3000\",\"name\":\"sid\",\"value\":\"V\"}} sets a cookie at once for the whole workspace, so the first request carries it; optional domain, path, secure, http_only, same_site (strict, lax or none) and expires (seconds since 1970; in the past deletes the cookie). {\"local_storage\":{\"origin\":\"http://127.0.0.1:3000\",\"items\":{\"theme\":\"dark\"}}} and the same with session_storage are written once, into the tab's next page on that origin, over keys it has. {\"script\":{\"source\":\"window.ready = true\",\"origin\":\"http://127.0.0.1:3000\"}} runs as the body of a function in each new page of the tab, on every origin without origin, until removed. Nothing is written or run in frames and popups; what they share with the page by the browser's own rules, they share as always.\n\nItems apply in the order they were added. Scripts and unwritten storage are listed with an id such as s1: remove takes one, clear:true all; storage a page has, a cookie or a page a script ran in stays as it is. A script that does not parse is refused with the line; one that throws while it starts shows failed in the list and its message in console. An unloaded tab is not loaded for any of this. Lists show origins, storage keys and source sizes, never values or sources. Page code can read all of this, so use test credentials.".to_owned(),
         "request_rules" => "request_rules answers, stops or changes requests of one tab, only in a private test workspace (an MCP server started with --unattended) on Chromium. With only tab it lists the rules in the order they are tried, with how many requests each was chosen for: matched 0 means that none fit or a newer rule took them. add takes one rule:\n\n{\"url\":\"*/api/users\",\"method\":\"GET\",\"action\":{\"mock\":{\"status\":503,\"headers\":{\"content-type\":\"application/json\"},\"body\":\"{}\"}}} answers the page itself; {\"url\":\"*.png\",\"action\":\"block\"} fails the request; {\"url\":\"http://127.0.0.1:3000/save\",\"method\":\"POST\",\"action\":{\"modify\":{\"set_headers\":{\"x-test\":\"1\"},\"remove_headers\":[\"x-old\"],\"body\":\"{}\"}}} changes what the server gets. url is the whole http or https URL without its fragment; * stands for any text and ? is itself, so */api/users leaves out /api/users?page=1 and */api/users* takes both. method is optional and its case does not matter. A body is text. A modify rule names its origin without *, and with a body also its method. Cookies and headers only the browser sets cannot be changed.\n\nA rule applies to requests sent after it is added: for those of a page's first load, open a tab without a URL, add the rule, then navigate. The newest rule that matches applies, alone. Rules stay until remove (a rule's id) or clear, reach no other tab, and cover the page, its frames and its dedicated workers, not WebSockets, shared workers or CORS preflights. Each request of a redirect is matched on its own, and one that would carry a rule's body to another origin fails, unless it is a keepalive fetch or a beacon that outlives its tab or frame. A mocked answer to another origin needs CORS headers as a real one does. A frame from another site with its own process can send requests past the rules as it or its page goes away, or just after it navigates to the page's own site; so can a page that sends a beacon and closes itself at once. While a tab has rules its service workers are bypassed.".to_owned(),
+        "emulate_network" => format!(
+            "emulate_network puts one tab offline, on a slow connection or back online, only in a private test workspace (an MCP server started with --unattended) on Chromium. Each call replaces what the tab was on. slow takes one or more of latency_ms (1 to {MAX_LATENCY_MS}: how long each request waits for its answer at least), download_kbps and upload_kbps (1 to {MAX_KBPS}: kilobits per second, which the page and its workers share). What it leaves out is not limited. A value out of range, or one with online or offline, is bad_request and changes nothing.\n\nOffline, requests and navigations fail with ERR_INTERNET_DISCONNECTED, new WebSockets fail, navigator.onLine is false and the page gets its offline event. A resource the page has cached can still load. Requests under way still finish. Go back online with state online, which gives the page its online event. A page that has crashed or shows a dialog takes no change: load a page or answer the dialog first.\n\nIt covers the page, its frames, their dedicated workers and the page's service workers, from the first request of each. To test a page offline, use one tab for its site and go offline while it shows the page: tabs of a site share its service worker, which follows the tab that changed first and, when it already runs, can answer a tab's first navigation to the site from the network. Other tabs keep their network otherwise, except that the page's popup of the same site can read navigator.onLine as false too, or turn the page's back to true as it navigates or closes: repeat the call then. Shared workers are not covered; a WebSocket that is already open stalls while the tab is offline. It stays through navigations and an idle unload until changed or the tab closes; a tab the page opens starts online. An unloaded tab that is offline comes back as an error page: go online, then navigate."
+        ),
         "test_sign_in" => "test_sign_in reuses a test account's sign-in in another private test workspace (an MCP server started with --unattended), on Chromium. Sign in with a page, then call it with save, a list of the site's origins such as [\"http://127.0.0.1:3000\"]; name each origin the app keeps something on. It answers an id. In a new workspace, call it with restore and that id before you open a tab, then open the protected page. delete removes it; the service also does after 7 days.\n\nKept: the cookies those origins are sent, HttpOnly ones and those of a parent domain included, with domain, path, expiry, Secure and SameSite, and each origin's localStorage. Cookies do not know ports, so those of another server on the same host come along. Not kept: sessionStorage, IndexedDB, Cache Storage, service workers, partitioned cookies and open tabs.\n\nA restore is whole or not at all: it is refused in a workspace that has or had a tab, or has a cookie or localStorage of these origins, and for a damaged file. The id is all it takes to restore the sign-in, so keep it out of logs; no reply shows a cookie or a stored value.".to_owned(),
         "viewport" => format!(
             "set_viewport sets one tab's CSS size and device pixel ratio, as the page sees them and a viewport screenshot has them (CSS size times ratio); other tabs keep theirs, and touch and the user agent do not change (emulate_device sets those). viewport is a preset name, WIDTHxHEIGHT with an optional @RATIO (sides 1 to 8192 CSS and 1 to 8192 device pixels, ratio above 0 and at most 4, default 1; such as 412x915@2.625), or reset for automatic sizing. A workflow step takes {{\"step\":\"set_viewport\",\"preset\":P}}, {{...,\"width\":W,\"height\":H,\"scale\":S}} or {{...,\"reset\":true}}. An unknown preset, a mix of these or a size out of range is bad_request and nothing is resized; an engine without it answers unsupported.\n\nemulate_device (Chromium) gives a tab touch and a phone's user agent, each alone or from a preset: a phone preset sets its size, touch and the mobile user agent; a tablet its size and touch; a desktop its size, clearing both. touch or user_agent in the same call wins over the preset, what a call without a preset leaves out stays, and default clears it. Call it before navigate: the page's request and scripts then see it from the start. With touch on, click taps and the pointer's click, drag, down, move and up are one finger's; hover, or move with no finger down, answers unsupported, and wheel stays a mouse wheel.\n\nPresets:\n{}",
@@ -3265,6 +3294,7 @@ fn tools() -> Value {
     let schema = |props: Value, required: &[&str]| json!({ "type": "object", "properties": props, "required": required, "additionalProperties": false });
     let on_tab = schema(json!({ "tab": tab }), &["tab"]);
     let count = json!({ "type": "integer", "minimum": 0 });
+    let integer = json!({ "type": "integer" });
     let tab_ref = |extra: Value, required: &[&str]| {
         let mut props = json!({ "tab": tab, "ref": r#ref });
         for (key, value) in extra.as_object().into_iter().flatten() {
@@ -3354,6 +3384,7 @@ fn tools() -> Value {
             "description": "Give a Chromium tab touch input or a phone's user agent; default clears one. A set_viewport preset sets both and the size. See browser_help viewport.",
             "inputSchema": device
         },
+        { "name": "emulate_network", "description": "Put a private test tab offline, slow (give a limit) or back online. browser_help emulate_network.", "inputSchema": schema(json!({ "tab": tab, "state": { "enum": NETWORK_STATES }, "latency_ms": integer, "download_kbps": integer, "upload_kbps": integer }), &["tab", "state"]) },
         { "name": "close", "description": "Close a tab.", "inputSchema": on_tab.clone() },
         { "name": "console", "description": "The tab's console messages and uncaught exceptions, oldest first.", "inputSchema": schema(json!({ "tab": tab, "min_level": { "enum": LEVELS } }), &["tab"]) },
         { "name": "network", "description": "The tab's requests in order: id, method, status, type, MIME type, URL, starting script. since (Chromium) lists only what came after a cursor from an earlier reply or after a change's action id.", "inputSchema": schema(json!({ "tab": tab, "url_contains": string, "failed_only": { "type": "boolean" }, "since": string, "type": { "type": "string", "description": "Such as document, fetch, xhr, websocket." }, "method": string }), &["tab"]) },

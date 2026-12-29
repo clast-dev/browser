@@ -30,6 +30,8 @@
 //! clast-browser test-sign-in delete ID  # - for either ID reads it from stdin,
 //!     # out of the process list
 //! clast-browser device TAB [PRESET] [--touch on|default] [--user-agent mobile|default]  # touch input, a phone's user agent
+//! clast-browser emulate-network TAB online|offline      # only in a private test workspace
+//! clast-browser emulate-network TAB slow [--latency-ms N] [--download-kbps N] [--upload-kbps N]
 //! clast-browser navigate TAB URL
 //! clast-browser snapshot TAB [--ref REF | --selector CSS] [--depth N] [--interactive] [--max N]
 //!     [--since start|BASELINE]           # only what changed since an earlier one
@@ -186,9 +188,10 @@ use clast_browser_sdk::describe_compared;
 use clast_browser_sdk::host::BrowserApp;
 use clast_browser_sdk::{
     Area, BridgeOptions, Client, DeviceEmulation, Endpoint, Error, Evidence, EvidenceKind, Gesture,
-    HumanReason, JoinRole, MediaFeatures, Origin, Provenance, SecretValue, SessionState,
-    SnapshotScope, Tab, Target, Unit, WorkflowReport, WorkspaceEngine, WorkspaceOptions,
-    describe_notice, describe_receipt, parse_workspace_engine, settings, workspace_engine_from_env,
+    HumanReason, JoinRole, MediaFeatures, NetworkConditions, NetworkState, Origin, Provenance,
+    SecretValue, SessionState, SnapshotScope, Tab, Target, Unit, WorkflowReport, WorkspaceEngine,
+    WorkspaceOptions, describe_notice, describe_receipt, parse_workspace_engine, settings,
+    workspace_engine_from_env,
 };
 use clast_browser_sdk::{
     Level, MISSED_EVENTS, MessageFilter, NetworkFilter, REQUEST_RULE_FORM, RequestRule,
@@ -249,6 +252,7 @@ const USAGE: &str = concat!(
     "viewport-presets | ",
     "media TAB [--color-scheme dark|light|default] [--reduced-motion reduce|no-preference|default] | ",
     "device TAB [PRESET] [--touch on|default] [--user-agent mobile|default] | ",
+    "emulate-network TAB online|offline|slow [--latency-ms N] [--download-kbps N] [--upload-kbps N] | ",
     "request-rules TAB [add RULE|- | remove ID | clear] | ",
     "test-setup TAB [add JSON|- | remove ID | clear] | ",
     "certificate-hosts [add HOST | remove HOST | clear] | ",
@@ -564,6 +568,7 @@ fn valid(args: &[&str]) -> bool {
             | ["run-page-script", _, _]
             | ["run-page-script", _, _, "--timeout-ms", _]
             | ["device", _, ..]
+            | ["emulate-network", _, _, ..]
             | ["test-setup", _]
             | ["test-setup", _, "add" | "remove", _]
             | ["test-setup", _, "clear"]
@@ -719,6 +724,7 @@ fn takes_action(args: &[&str]) -> bool {
                     | "viewport"
                     | "media"
                     | "device"
+                    | "emulate-network"
                     | "click"
                     | "type"
                     | "press"
@@ -1017,6 +1023,31 @@ fn device_options<'a>(options: &[&'a str]) -> Result<(Option<&'a str>, DeviceEmu
     Ok((preset, device))
 }
 
+/// The conditions of an `emulate-network` call, checked before it connects.
+fn network_conditions(state: &str, options: &[&str]) -> Result<NetworkConditions, Error> {
+    let bad = |why: String| Error::Protocol(why);
+    let state = serde_json::from_value::<NetworkState>(state.into());
+    let state = state.map_err(|_| bad("give online, offline or slow".into()))?;
+    let mut network = NetworkConditions {
+        state,
+        ..Default::default()
+    };
+    for option in options.chunks(2) {
+        let value = match option[0] {
+            "--latency-ms" => &mut network.latency_ms,
+            "--download-kbps" => &mut network.download_kbps,
+            "--upload-kbps" => &mut network.upload_kbps,
+            other => return Err(bad(format!("unknown network option {other}"))),
+        };
+        if value.is_some() {
+            return Err(bad(format!("repeated network option {}", option[0])));
+        }
+        let given = option.get(1).and_then(|n| n.parse().ok());
+        *value = Some(given.ok_or_else(|| bad(format!("{} needs a whole number", option[0])))?);
+    }
+    network.checked().map_err(bad)
+}
+
 async fn run(args: &[&str], action: Option<&str>, file: Option<&Path>) -> Result<(), Failure> {
     if !valid(args) || (action.is_some() && !takes_action(args)) {
         return Err(Failure::Usage);
@@ -1058,6 +1089,10 @@ async fn run(args: &[&str], action: Option<&str>, file: Option<&Path>) -> Result
     let (preset, device) = match args {
         ["device", _, options @ ..] => device_options(options)?,
         _ => (None, DeviceEmulation::default()),
+    };
+    let network = match args {
+        ["emulate-network", _, state, options @ ..] => network_conditions(state, options)?,
+        _ => NetworkConditions::default(),
     };
     let item = match args {
         ["test-setup", _, "add", item] => Some(setup_item(item)?),
@@ -1483,6 +1518,7 @@ async fn run(args: &[&str], action: Option<&str>, file: Option<&Path>) -> Result
                 }
             }
             ["device", t, ..] => c.emulate_device(&tab(t), preset, device).await?,
+            ["emulate-network", t, ..] => c.automation().emulate_network(&tab(t), network).await?,
             ["test-setup", t, change @ ..] => {
                 let (tab, automation) = (tab(t), c.automation());
                 let cookie = matches!(item, Some(SetupItem::Cookie(_)));
@@ -2211,6 +2247,32 @@ mod tests {
             assert!(device_options(bad).is_err(), "{bad:?}");
         }
         let args = ["device", "t1", "phone"];
+        assert!(valid(&args));
+        assert!(takes_action(&args));
+    }
+
+    #[test]
+    fn emulate_network_takes_a_state_and_the_limits_of_a_slow_one() {
+        let slow = network_conditions("slow", &["--upload-kbps", "50", "--latency-ms", "400"]);
+        let slow = slow.unwrap();
+        assert_eq!(slow.state, NetworkState::Slow);
+        let limits = [slow.latency_ms, slow.download_kbps, slow.upload_kbps];
+        assert_eq!(limits, [Some(400), None, Some(50)]);
+        assert!(network_conditions("online", &[]).unwrap().is_online());
+        for (state, options) in [
+            ("fast", &[][..]),
+            ("slow", &[]),
+            ("slow", &["--latency-ms"]),
+            ("slow", &["--latency-ms", "-1"]),
+            ("slow", &["--latency-ms", "1.5"]),
+            ("slow", &["--download-kbps", "0"]),
+            ("slow", &["--latency-ms", "5", "--latency-ms", "6"]),
+            ("slow", &["--jitter", "5"]),
+            ("offline", &["--latency-ms", "5"]),
+        ] {
+            assert!(network_conditions(state, options).is_err(), "{options:?}");
+        }
+        let args = ["emulate-network", "t1", "offline"];
         assert!(valid(&args));
         assert!(takes_action(&args));
     }

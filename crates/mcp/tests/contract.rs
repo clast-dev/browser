@@ -1324,6 +1324,7 @@ async fn lists_the_tools() {
             "certificate_hosts",
             "run_page_script",
             "emulate_device",
+            "emulate_network",
             "close",
             "console",
             "network",
@@ -2001,6 +2002,11 @@ async fn bad_calls_never_reach_the_service() {
         ),
         ("emulate_device", json!({ "tab": "t1" })),
         ("emulate_device", json!({ "tab": "t1", "touch": "off" })),
+        ("emulate_network", json!({ "tab": "t1", "state": "slow" })),
+        (
+            "emulate_network",
+            json!({ "tab": "t1", "state": "slow", "latency_ms": -1 }),
+        ),
     ] {
         let err = mcp.err(tool, args.clone()).await;
         assert!(err.starts_with("bad_request: "), "{tool} {args}: {err}");

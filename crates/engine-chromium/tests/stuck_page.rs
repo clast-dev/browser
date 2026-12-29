@@ -6,7 +6,8 @@ use std::time::Duration;
 
 use clast_browser_engine::test_setup::SetupChange;
 use clast_browser_engine::{
-    Area, Context, DriveInput, Engine, EngineError, SetupItem, SetupScript, TabId, checking_start,
+    Area, Context, DriveInput, Engine, EngineError, NetworkConditions, NetworkState, SetupItem,
+    SetupScript, TabId, checking_start,
 };
 use clast_browser_engine_chromium::{
     Chromium, ChromiumContext, LaunchOptions, default_cache_dir, ensure_chrome,
@@ -275,6 +276,36 @@ async fn a_stuck_page_unloaded_to_make_room_loads_again() {
     });
     opened.await.expect("no room").unwrap();
     assert_eq!(context.snapshot(&tab).await.unwrap().url, url);
+}
+
+/// #623: a page that takes no network keeps the one it was on once it is back.
+#[tokio::test]
+async fn a_stuck_page_takes_no_other_network() {
+    let (_chromium, context) = context().await;
+    let pages = serve().await;
+    let url = pages.at("/first");
+    let tab = context.open_tab(Some(&url)).await.unwrap();
+    let stream = context.frames(&tab).await.unwrap();
+    context
+        .run_page_script(&tab, STUCK_LEAVING, Duration::from_secs(1))
+        .await
+        .unwrap_err();
+    let offline = NetworkConditions {
+        state: NetworkState::Offline,
+        ..Default::default()
+    };
+    let refused = context.emulate_network(&tab, offline).await;
+    assert!(
+        matches!(refused, Err(EngineError::Timeout(_))),
+        "{refused:?}"
+    );
+    drop(stream);
+    let loaded = timeout(Duration::from_secs(20), async {
+        while context.navigate(&tab, &url).await.is_err() {
+            sleep(Duration::from_millis(50)).await;
+        }
+    });
+    loaded.await.expect("the tab went offline");
 }
 
 /// Opens `/first` and its popup.

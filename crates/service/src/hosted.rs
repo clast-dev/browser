@@ -14,11 +14,12 @@ use clast_browser_engine::{
     AccessibilityReport, AnchorMatch, Area, Carried, CertificateHosts, Changes, Chord,
     ConsoleMessage, Context, Cookie, CookieCopy, CookieKey, Described, DeviceEmulation, Dialog,
     DriveInput, Driven, FrameStream, HeldKey, InspectOptions, InspectTarget, Inspected, Located,
-    LoginBinding, MarkerPlacement, MarkerTarget, MediaFeatures, Messages, NetworkRequest,
-    OverlayItem, OverlayPlacement, PageScriptValue, PageScripts, PageSnapshot, PointFrame, Pointer,
-    Press, Recorded, Recording, RequestDetails, RequestRules, ResponseBody, Result, Screenshot,
-    ScriptQuery, SelectedOption, ShownText, SignInState, TabEvent, TabId, TabInfo, TabObserver,
-    TabStats, TestSetup, TraceSummary, Traffic, TrafficPoint, UploadFile, Usage, Viewport,
+    LoginBinding, MarkerPlacement, MarkerTarget, MediaFeatures, Messages, NetworkConditions,
+    NetworkRequest, OverlayItem, OverlayPlacement, PageScriptValue, PageScripts, PageSnapshot,
+    PointFrame, Pointer, Press, Recorded, Recording, RequestDetails, RequestRules, ResponseBody,
+    Result, Screenshot, ScriptQuery, SelectedOption, ShownText, SignInState, TabEvent, TabId,
+    TabInfo, TabObserver, TabStats, TestSetup, TraceSummary, Traffic, TrafficPoint, UploadFile,
+    Usage, Viewport,
 };
 use clast_browser_engine_hosted::HostedContext;
 use std::sync::Arc;
@@ -85,6 +86,7 @@ impl<C: Context> Context for Ctx<C> {
         run_page_script(tab: &TabId, source: &str, timeout: Duration) -> (String, PageScriptValue);
         wait_page_script_idle(tab: &TabId) -> ();
         emulate_device(tab: &TabId, size: Option<Viewport>, device: DeviceEmulation) -> ();
+        emulate_network(tab: &TabId, conditions: NetworkConditions) -> ();
         change_setup(tab: &TabId, change: SetupChange) -> std::result::Result<TestSetup, String>;
         change_request_rules(tab: &TabId, change: RuleChange) -> std::result::Result<RequestRules, String>;
         back(tab: &TabId) -> ();

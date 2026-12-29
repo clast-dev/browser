@@ -143,8 +143,9 @@ pub use clast_browser_protocol::{
 pub use clast_browser_protocol::{BUILD_ID, BrowserMode, CloseReason, ReplyIdentity};
 pub use clast_browser_protocol::{BrowserStats, ProcessStats, SessionStats, Stats, TabStats};
 pub use clast_browser_protocol::{
-    Capability, CertificateHosts, ColorScheme, DeviceEmulation, MediaFeatures, Op, ReducedMotion,
-    Reply, Touch, UserAgent, Viewport, WorkspaceCapabilities,
+    Capability, CertificateHosts, ColorScheme, DeviceEmulation, MAX_KBPS, MAX_LATENCY_MS,
+    MediaFeatures, NetworkConditions, NetworkState, Op, ReducedMotion, Reply, Touch, UserAgent,
+    Viewport, WorkspaceCapabilities,
 };
 use clast_browser_protocol::{ClientMessage, Outcome, PROTOCOL_VERSION, ServerMessage};
 pub use clast_browser_protocol::{Compared, SNAPSHOT_START, WholeReason};
