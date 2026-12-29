@@ -139,37 +139,32 @@ async fn a_phone_preset_taps_swipes_and_asks_as_a_phone_in_one_tab() {
     let [own_agent, _] = asked(&requests, "/other");
     assert!(!own_agent.contains("Mobile"), "{own_agent}");
 
-    // On Linux, Chromium itself moves a mouse to (0, 0) in a tab's first page
-    // of a site. The page that must hear of no mouse is the second one.
-    let first = format!("{base}/first");
-    let tab = ws.open_tab(Some(&first)).await.unwrap();
-    shows(&mut ws, &tab, &["0 touch points"]).await;
+    let tab = ws.open_tab(None).await.unwrap();
     let none = DeviceEmulation::default();
     ws.emulate_device(&tab, Some("phone"), none).await.unwrap();
-    ws.navigate(&tab, &format!("{base}/phone")).await.unwrap();
-    let [agent, mobile] = asked(&requests, "/phone");
-    assert!(
-        agent.contains("Android") && agent.contains("Mobile Safari"),
-        "{agent}"
-    );
     let version = own_agent.split("Chrome/").nth(1).unwrap();
     let major = version.split('.').next().unwrap();
-    assert!(agent.contains(&format!("Chrome/{major}.0.0.0 ")), "{agent}");
-    assert_eq!(mobile, "?1");
-    let page = shows(
-        &mut ws,
-        &tab,
-        &[
-            "5 touch points",
+    // The tab's first request has the device already. On Linux, Chromium
+    // itself moves a mouse to (0, 0) in a tab's first page of a site, so the
+    // page that must hear of no mouse is the second one.
+    let mut page = String::new();
+    for path in ["/first", "/phone"] {
+        ws.navigate(&tab, &format!("{base}{path}")).await.unwrap();
+        let [agent, mobile] = asked(&requests, path);
+        assert!(
+            agent.contains("Android") && agent.contains("Mobile Safari"),
+            "{agent}"
+        );
+        assert!(agent.contains(&format!("Chrome/{major}.0.0.0 ")), "{agent}");
+        assert_eq!(mobile, "?1");
+        let agent = format!("page: {agent} (mobile hint), 5 touch points");
+        let phone = [
+            agent.as_str(),
             "touch events true, coarse pointer true",
             "393 wide",
-        ],
-    )
-    .await;
-    assert!(
-        page.contains(&format!("page: {agent} (mobile hint)")),
-        "{page}"
-    );
+        ];
+        page = shows(&mut ws, &tab, &phone).await;
+    }
 
     // A tap: the touch-only control hears it, and no mouse comes, not even
     // to hover.
