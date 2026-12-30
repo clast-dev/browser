@@ -1007,7 +1007,30 @@ async fn taking_a_tab_that_refuses_tells_the_person_and_keeps_the_notice_through
     // A poll that goes well is no answer to the person.
     state.settle(Step::Poll, false);
     assert_eq!(state.error.as_deref(), Some(refused));
-    state.settle(Step::Other, false);
+    state.settle(Step::Asked, false);
+    assert_eq!(state.error, None);
+}
+
+/// #1196: what the person sent before they could read it is no answer to it.
+#[tokio::test]
+async fn why_control_ended_outlasts_what_was_queued_behind_the_input_that_failed() {
+    let why = "The browser did not answer.";
+    let mut tab = FakeTab::of(true, [Err(DriveError::Failed(why.into()))]);
+    let window = FakeWindow::default();
+    let view = Command::View {
+        size: [900.0, 700.0],
+        scale: 1.0,
+    };
+    let queued = [input(up()), input(key("a")), view];
+    let commands = [Command::TakeControl, input(down())];
+    drive_in(&mut tab, &window, commands.into_iter().chain(queued)).await;
+    let state = window.state();
+    assert!(!state.driving);
+    assert_eq!(state.error.as_deref(), Some(why));
+
+    drive_in(&mut tab, &window, [Command::TakeControl]).await;
+    let state = window.state();
+    assert!(state.driving);
     assert_eq!(state.error, None);
 }
 
