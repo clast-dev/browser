@@ -109,6 +109,12 @@ fn kill_renderers(chromium: &Chromium) {
 }
 
 fn kill_renderers_of(browser: u32) {
+    let renderers = renderers_of(browser);
+    assert!(!renderers.is_empty());
+    signal("-KILL", &renderers);
+}
+
+fn renderers_of(browser: u32) -> Vec<String> {
     let ps = Command::new("ps")
         .args(["-axo", "pid=,ppid=,args="])
         .output()
@@ -129,16 +135,18 @@ fn kill_renderers_of(browser: u32) {
         below.extend(rows.iter().filter(|r| r.1 == parent).map(|r| r.0));
         next += 1;
     }
-    let renderers = rows
-        .iter()
+    rows.iter()
         .filter(|(pid, _, renderer)| *renderer && below.contains(pid))
-        .map(|(pid, ..)| *pid)
-        .collect::<Vec<_>>();
-    assert!(!renderers.is_empty());
-    // It fails when one ended by itself meanwhile, and kills the others.
+        .map(|(pid, ..)| (*pid).to_owned())
+        .collect()
+}
+
+/// Sends `signal` to all of `pids`. `kill` fails when one ended by itself
+/// meanwhile, and reaches the others.
+fn signal(signal: &str, pids: &[String]) {
     Command::new("kill")
-        .arg("-KILL")
-        .args(renderers)
+        .arg(signal)
+        .args(pids)
         .status()
         .unwrap();
 }
@@ -676,14 +684,12 @@ async fn a_service_worker_that_stopped_starts_with_the_network_of_its_tabs() {
     let load = async |tab: &TabId, url: &str| {
         let loads = async {
             // On a busy machine the crash may show only now, in the page or in
-            // the worker, for which the server answers then. A load that comes
-            // to a worker as it dies may never end.
+            // the worker, for which the server answers then.
             loop {
-                let once = Duration::from_secs(4);
-                match tokio::time::timeout(once, context.navigate(tab, url)).await {
-                    Ok(Ok(())) => {}
-                    Ok(Err(EngineError::NavigationFailed(_))) | Err(_) => continue,
-                    Ok(Err(e)) => panic!("{url}: {e:?}"),
+                match context.navigate(tab, url).await {
+                    Ok(()) => {}
+                    Err(EngineError::NavigationFailed(_)) => continue,
+                    Err(e) => panic!("{url}: {e:?}"),
                 }
                 let title = context.tab_info(tab).await.unwrap().title;
                 if title != "here" {
@@ -735,6 +741,56 @@ async fn a_service_worker_that_stopped_starts_with_the_network_of_its_tabs() {
         context.close_tab(&other).await.unwrap();
         assert_eq!(asked(&tab).await, "from the server", "{round}");
         on(&tab, NetworkState::Online).await;
+    }
+}
+
+/// #1161: Chromium hands a load to a worker whose process is about to die, and
+/// then loses it. Here that process hears nothing more before its end.
+#[tokio::test]
+async fn a_load_that_its_dying_service_worker_never_took_is_asked_again() {
+    let chromium = launch().await;
+    let context = chromium.create_context().await.unwrap();
+    let origin = format!("http://127.0.0.1:{}", serve().await);
+    let (worked, asks) = (format!("{origin}/worked"), format!("{origin}/asks"));
+    let titled = async |tab: &TabId, title: &str| {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while context.tab_info(tab).await.unwrap().title != title {
+            assert!(tokio::time::Instant::now() < deadline, "never {title}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    for back in [false, true] {
+        let site = context.open_tab(Some(&worked)).await.unwrap();
+        titled(&site, "from the worker").await;
+        let of_site = renderers_of(chromium.pid());
+        // In a process of its own, which stays.
+        let blank = "data:text/html,<title>blank</title>";
+        let tab = context
+            .open_tab(Some(if back { &asks } else { blank }))
+            .await
+            .unwrap();
+        if back {
+            context.navigate(&tab, blank).await.unwrap();
+        }
+        signal("-STOP", &of_site);
+        let dies = async {
+            crash_reported().await;
+            signal("-KILL", &of_site);
+        };
+        let load = async {
+            match back {
+                true => context.back(&tab).await,
+                false => context.navigate(&tab, &asks).await,
+            }
+        };
+        let load = tokio::time::timeout(Duration::from_secs(10), load);
+        let (loaded, ()) = tokio::join!(load, dies);
+        loaded.expect("the load still waits after 10 s").unwrap();
+        // The server answers for a worker that did not start.
+        let title = context.tab_info(&tab).await.unwrap().title;
+        assert!(["from the server", "here"].contains(&&*title), "{title}");
+        context.close_tab(&site).await.unwrap();
+        context.close_tab(&tab).await.unwrap();
     }
 }
 

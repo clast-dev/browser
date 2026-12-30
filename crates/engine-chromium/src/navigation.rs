@@ -543,23 +543,16 @@ impl Shared {
         // and nothing could answer for the page.
         let in_main = |p: &Value| p["frameId"] == tab.target.as_str();
         // Stops the load when dropped, once there is one.
-        let stop = Mutex::new(None);
+        let stop = Mutex::new(None::<GiveUp<'_>>);
         let lock_stop = || stop.lock().unwrap_or_else(|e| e.into_inner());
-        let run = async {
-            if leaves {
-                self.free_page(tab).await?;
-                // A person can have taken the tab over while the page was
-                // asked, also if it answered.
-                clast_browser_engine::may_start()?;
-            }
-            // Only now: what loads in the tab before is not this call's.
-            *lock_stop() = Some(GiveUp {
-                stop: Undo::new(&self.cdp, tab, "Page.stopLoading", json!({})),
-                sent: SentStop(&tab.stops),
-            });
+        let give_up = || GiveUp {
+            stop: Undo::new(&self.cdp, tab, "Page.stopLoading", json!({})),
+            sent: SentStop(&tab.stops),
+        };
+        let load = async || {
             let mut events = self.cdp.subscribe();
             let since = tab.log.lock().unwrap_or_else(|e| e.into_inner()).now();
-            let reply = self.call(tab, method, params).await?;
+            let reply = self.call(tab, method, params.clone()).await?;
             let mut loader = None;
             if let Navigation::Url(url) = navigation {
                 if reply["isDownload"] == true {
@@ -666,6 +659,26 @@ impl Shared {
                     _ => {}
                 }
             }
+        };
+        let run = async {
+            if leaves {
+                self.free_page(tab).await?;
+                // A person can have taken the tab over while the page was
+                // asked, also if it answered.
+                clast_browser_engine::may_start()?;
+            }
+            // Only now: what loads in the tab before is not this call's.
+            *lock_stop() = Some(give_up());
+            tokio::select! {
+                biased;
+                loaded = load() => return loaded,
+                () = self.load_lost(tab, self.cdp.subscribe()) => {}
+            }
+            // This stops it: Chromium takes no address again that it still loads.
+            *lock_stop() = None;
+            clast_browser_engine::may_start()?;
+            *lock_stop() = Some(give_up());
+            load().await
         };
         // A dropped client or an expired deadline must release the tab
         // even if the browser is still waiting for a response.
