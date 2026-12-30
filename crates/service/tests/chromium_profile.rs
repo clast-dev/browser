@@ -455,9 +455,25 @@ fn signal(pid: u32, name: &str) {
 #[cfg(unix)]
 const ENDS_WITHIN: Duration = Duration::from_secs(20);
 
+/// Browsers held by SIGSTOP. A failed test ends them: they would outlive it.
 #[cfg(unix)]
-async fn ends_in_time(service: &mut Service) {
-    processes::terminate(service.child.id());
+struct Stuck(Vec<u32>);
+
+#[cfg(unix)]
+impl Drop for Stuck {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            for pid in self.0.iter().map(u32::to_string) {
+                let _ = Command::new("kill").args(["-9", &pid]).status();
+            }
+        }
+    }
+}
+
+/// Stops the service, which has to end itself and the `stuck` browsers.
+#[cfg(unix)]
+async fn ends_in_time(service: &mut Service, stuck: &Stuck) {
+    signal(service.child.id(), "TERM");
     let deadline = Instant::now() + ENDS_WITHIN;
     let status = loop {
         if let Some(status) = service.child.try_wait().unwrap() {
@@ -467,6 +483,9 @@ async fn ends_in_time(service: &mut Service) {
         tokio::time::sleep(Duration::from_millis(50)).await;
     };
     assert!(status.success(), "{status}");
+    let left = processes::all().into_iter().map(|p| p.pid);
+    let left: Vec<_> = left.filter(|pid| stuck.0.contains(pid)).collect();
+    assert!(left.is_empty(), "browsers outlived their service: {left:?}");
 }
 
 /// Each stuck browser gets 10 s to quit, all of them the same ones (#1240).
@@ -477,15 +496,12 @@ async fn a_service_ends_in_time_with_several_stuck_browsers() {
     for _ in 0..3 {
         service.workspace().await.open_tab(None).await.unwrap();
     }
-    let stuck = service.browsers();
-    assert_eq!(stuck.len(), 3);
-    for pid in &stuck {
+    let stuck = Stuck(service.browsers());
+    assert_eq!(stuck.0.len(), 3);
+    for pid in &stuck.0 {
         signal(*pid, "STOP");
     }
-    ends_in_time(&mut service).await;
-    let left = processes::all().into_iter().map(|p| p.pid);
-    let left: Vec<_> = left.filter(|pid| stuck.contains(pid)).collect();
-    assert!(left.is_empty(), "browsers outlived their service: {left:?}");
+    ends_in_time(&mut service, &stuck).await;
 }
 
 #[cfg(unix)]
@@ -506,7 +522,8 @@ async fn a_service_ends_in_time_while_a_browser_hangs_as_it_starts() {
         assert!(Instant::now() < deadline, "no browser started");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    ends_in_time(&mut service).await;
+    let stuck = Stuck(service.browsers());
+    ends_in_time(&mut service, &stuck).await;
     assert!(opening.await.unwrap().is_err());
 }
 

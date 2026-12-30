@@ -133,11 +133,11 @@ state dir>` (`systemd-run --user`), so ending the agent's scope or process
   them).
 - The service exits on its own after `service.exit_idle_after` (default
   30 minutes, `off` never) with no session and no connected client.
-- A service that is told to stop, by a client, SIGTERM or Ctrl-C, ends within
-  about 15 seconds, however many sessions it has. It closes their browsers at
-  the same time: running downloads get up to 5 seconds to clean up, then
-  Chromium gets up to 10 seconds to write its profile and quit before it is
-  killed. A Chromium that is still starting is killed at once.
+- A service that is told to stop, by a client, SIGTERM or Ctrl-C, waits about
+  15 seconds at most for its browsers, however many sessions it has. It closes
+  them at the same time: running downloads get up to 5 seconds to clean up,
+  then Chromium gets up to 10 seconds to write its profile and quit before it
+  is killed. A Chromium that is still starting is killed at once.
 
 #### Installed: the OS starts it
 

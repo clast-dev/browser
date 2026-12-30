@@ -1596,10 +1596,11 @@ impl Service {
         // answer while it starts must not hold up the end of the service.
         let mut closed = self.browsers_closed.subscribe();
         let engine = tokio::select! {
-            engine = launch => engine.map_err(error)?,
+            biased;
             _ = closed.wait_for(|closed| *closed) => {
                 return Err(err(ErrorCode::Engine, "the service is stopping"));
             }
+            engine = launch => engine.map_err(error)?,
         };
         let _ = self.forget_cookies.set(engine.forget_cookies_fn());
         let running = Arc::new(Running {
@@ -1844,15 +1845,18 @@ impl Service {
             if !self.sleep(&served, r.generation, idle, empty_since).await {
                 return false;
             }
-            slot.running = None;
+            // In its slot until it is gone: the end of the service cuts this
+            // off, and `close_browsers` then ends it.
             r.engine.close().await;
+            slot.running = None;
             return true;
         }
-        slot.running = None;
         if r.engine.exited() {
+            slot.running = None;
             self.crashed_in(slot, &r).await;
         } else {
             r.engine.close().await;
+            slot.running = None;
             let exited = Event::BrowserExited { crashed: false };
             self.announce(r.generation, exited).await;
         }
