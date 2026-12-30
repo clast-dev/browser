@@ -3311,7 +3311,7 @@ connection that took it. While it lasts:
   has not started and gets `under_human_control`, also when the person handed
   the tab back before it could start. One that the service already sent to the
   Mac app for a WebKit tab still runs. The error's message says whether to wait
-  for `handed_back` or that the tab is free again.
+  for `handed_back` or that the person has already handed the tab back.
   A leased tab whose browser exited answers `unknown_tab` like any other.
 - Reads (snapshot, screenshot, tab info, console, network) still work.
 - The event stream says `taken_over`, then `handed_back` when the holder hands

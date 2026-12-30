@@ -4,42 +4,49 @@
 //! [`ErrorCode::UnderHumanControl`] and their reads still work.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use clast_browser_protocol::{ErrorBody, ErrorCode, Op};
 
 /// Leases by the tab id clients use.
 #[derive(Default)]
-pub(crate) struct Leases(std::sync::Mutex<HashMap<String, Tab>>);
+pub(crate) struct Leases {
+    tabs: std::sync::Mutex<HashMap<String, Tab>>,
+    /// The number of the last takeover, counted over all tabs. Changes with
+    /// `tabs` locked.
+    takeovers: AtomicU64,
+}
 
 #[derive(Default)]
 struct Tab {
     /// The connection holding the tab, if any.
     holder: Option<u64>,
-    /// How many times the tab was taken, and by whom last.
-    takeovers: u64,
+    /// The number of the tab's last takeover, and whose it was.
+    taken: u64,
     last: u64,
-    /// `takeovers` as of the last one by a connection other than `last`.
+    /// The number of the last one by a connection other than `last`.
     others: u64,
 }
 
 impl Tab {
-    /// `takeovers` as of the last one by a connection other than `conn`.
+    /// The number of the last takeover by a connection other than `conn`.
     fn taken_from(&self, conn: u64) -> u64 {
         if self.last == conn {
             self.others
         } else {
-            self.takeovers
+            self.taken
         }
     }
 }
 
-/// A tab's takeovers when a call started, for [`Leases::check_since`].
+/// The number of the last takeover when a call started, for
+/// [`Leases::check_since`].
 #[derive(Clone, Copy)]
 pub(crate) struct Mark(u64);
 
 impl Leases {
     fn map(&self) -> std::sync::MutexGuard<'_, HashMap<String, Tab>> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner())
+        self.tabs.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Fails when a connection other than `conn` holds `tab`.
@@ -51,7 +58,13 @@ impl Leases {
     }
 
     pub(crate) fn mark(&self, tab: &str) -> Mark {
-        Mark(self.map().get(tab).map_or(0, |t| t.takeovers))
+        Mark(self.map().get(tab).map_or(0, |t| t.taken))
+    }
+
+    /// The mark of the last takeover of any tab, for [`Leases::prune`].
+    pub(crate) fn latest(&self) -> Mark {
+        let _map = self.map();
+        Mark(self.takeovers.load(Ordering::Relaxed))
     }
 
     /// The mark of a call of `conn` that arrives now. While another
@@ -59,8 +72,8 @@ impl Leases {
     /// [`Leases::check_since`] refuses the call also after the hand-back.
     pub(crate) fn arrive(&self, conn: u64, tab: &str) -> Mark {
         Mark(self.map().get(tab).map_or(0, |t| match t.holder {
-            Some(holder) if holder != conn => t.takeovers - 1,
-            _ => t.takeovers,
+            Some(holder) if holder != conn => t.taken - 1,
+            _ => t.taken,
         }))
     }
 
@@ -87,7 +100,7 @@ impl Leases {
             None => {
                 t.holder = Some(conn);
                 t.others = t.taken_from(conn);
-                t.takeovers += 1;
+                t.taken = self.takeovers.fetch_add(1, Ordering::Relaxed) + 1;
                 t.last = conn;
                 taken();
                 Ok(())
@@ -100,7 +113,7 @@ impl Leases {
     }
 
     /// Ends the lease and calls `released` under the leases' lock, as for
-    /// [`Leases::take`]; the tab's takeover count stays.
+    /// [`Leases::take`]; what the tab's takeovers were stays.
     pub(crate) fn release(&self, tab: &str, released: impl FnOnce()) {
         let mut map = self.map();
         if let Some(t) = map.get_mut(tab) {
@@ -109,8 +122,8 @@ impl Leases {
         released();
     }
 
-    /// [`Leases::release`] for the lease `conn` took when the tab had been
-    /// taken `held` times: a later holder's lease stays. False when it did.
+    /// [`Leases::release`] for the lease `conn` took with the takeover
+    /// `held`: a later holder's lease stays. False when it did.
     pub(crate) fn release_held(
         &self,
         tab: &str,
@@ -122,7 +135,7 @@ impl Leases {
         let Some(t) = map.get_mut(tab) else {
             return false;
         };
-        if t.holder != Some(conn) || t.takeovers != held.0 {
+        if t.holder != Some(conn) || t.taken != held.0 {
             return false;
         }
         t.holder = None;
@@ -136,9 +149,11 @@ impl Leases {
     }
 
     /// Drops the records nobody holds whose tab `keep` rejects. Held leases
-    /// stay: one may be newer than the caller's view of the tabs.
-    pub(crate) fn prune(&self, keep: impl Fn(&str) -> bool) {
-        self.map().retain(|tab, t| t.holder.is_some() || keep(tab));
+    /// and takeovers after `listed` stay: they may be newer than the
+    /// caller's view of the tabs.
+    pub(crate) fn prune(&self, listed: Mark, keep: impl Fn(&str) -> bool) {
+        self.map()
+            .retain(|tab, t| t.holder.is_some() || t.taken > listed.0 || keep(tab));
     }
 
     /// Fails when a connection other than `conn` holds any tab `live`
@@ -198,8 +213,20 @@ fn was_under_control(tab: &str) -> ErrorBody {
     ErrorBody {
         code: ErrorCode::UnderHumanControl,
         message: format!(
-            "tab {tab} was under human control during this call and is free \
-             again; take a new snapshot and send again what did not run"
+            "a person had tab {tab} during this call and has handed it back; \
+             take a new snapshot and send again what did not run"
+        ),
+    }
+}
+
+/// The refusal of a call that a takeover or a pick stopped. Neither is in
+/// place yet, and a pick has no hand-back to wait for.
+pub(crate) fn interrupted(tab: &str) -> ErrorBody {
+    ErrorBody {
+        code: ErrorCode::UnderHumanControl,
+        message: format!(
+            "a person's takeover or pick on tab {tab} stopped this call; take \
+             a new snapshot before you send it again"
         ),
     }
 }
@@ -295,13 +322,39 @@ mod tests {
         leases.release("t2", || ());
         leases.take(1, "t3", || ()).unwrap();
         leases.release("t3", || ());
-        leases.prune(|t| t == "t3");
+        leases.prune(leases.latest(), |t| t == "t3");
         assert_eq!(leases.held_by(1), ["t1"], "a held lease stays");
         assert!(
             leases.map().contains_key("t3"),
             "an open tab's record stays"
         );
         assert!(!leases.map().contains_key("t2"));
+    }
+
+    /// A tab that opened while the tabs were listed is not in the list.
+    #[test]
+    fn pruning_keeps_a_takeover_newer_than_the_list() {
+        let leases = Leases::default();
+        let listed = leases.latest();
+        let call = leases.arrive(2, "t1");
+        leases.take(1, "t1", || ()).unwrap();
+        leases.release("t1", || ());
+        leases.prune(listed, |_| false);
+        assert!(leases.check_since(2, "t1", call).is_err());
+    }
+
+    #[test]
+    fn a_forgotten_tab_does_not_hide_its_next_takeover() {
+        let leases = Leases::default();
+        let take = || {
+            leases.take(1, "t1", || ()).unwrap();
+            leases.release("t1", || ());
+        };
+        take();
+        let call = leases.arrive(2, "t1");
+        leases.remove("t1");
+        take();
+        assert!(leases.check_since(2, "t1", call).is_err());
     }
 
     #[test]

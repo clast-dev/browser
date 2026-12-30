@@ -4687,7 +4687,9 @@ impl Service {
                             let open = context.list_tabs().await;
                             let gone = open.is_ok_and(|tabs| tabs.iter().all(|(t, _)| t.0 != id));
                             if !gone {
-                                return (Err(e), restarted);
+                                // The hand-back can come during the list.
+                                let now = ws.leases.check_since(conn, &client, arrived);
+                                return (Err(now.err().unwrap_or(e)), restarted);
                             }
                             ws.leases.remove(&client);
                             arrived = now();
@@ -5476,7 +5478,7 @@ impl Service {
                 let Some(done) = entry.holds.gestures.run(&client, call).await else {
                     // Finish any renderer interruption before the person can drive it.
                     let _ = ws.wait_page_script_idle(&tab).await;
-                    return Err(lease::under_control(&client).into());
+                    return Err(lease::interrupted(&client).into());
                 };
                 let (url, value) = done.map_err(fail)?;
                 let passwords = ws.typed_passwords(&tab).await.map_err(fail)?;
@@ -10518,6 +10520,7 @@ async fn take_tab<C: Context>(
     release_locked(entry, Some((ws, raw.clone())), &client, holds::Only::Any).await;
     // Free records of tabs that are gone (closed by the page, or in an
     // earlier browser) go, so they never pile up.
+    let listed = entry.leases.latest();
     let open: HashSet<String> = ws
         .list_tabs()
         .await
@@ -10525,7 +10528,7 @@ async fn take_tab<C: Context>(
         .into_iter()
         .map(|(t, _)| client_tab(t.0, epoch))
         .collect();
-    entry.leases.prune(|t| open.contains(t));
+    entry.leases.prune(listed, |t| open.contains(t));
     if !open.contains(&client) {
         return Err(fail(EngineError::UnknownTab(client.clone())));
     }
