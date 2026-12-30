@@ -1054,10 +1054,6 @@ mod tests {
         bytes.extend(16384u32.to_be_bytes());
         bytes.extend(16384u32.to_be_bytes());
         assert_eq!(dimensions(&bytes), Err("Capture too large to display"));
-        for (width, fits) in [(picture::MAX_SIDE, true), (picture::MAX_SIDE + 1, false)] {
-            bytes[16..24].copy_from_slice(&(u64::from(width) << 32 | 1).to_be_bytes());
-            assert_eq!(dimensions(&bytes).is_ok(), fits, "{width}");
-        }
     }
 
     #[test]

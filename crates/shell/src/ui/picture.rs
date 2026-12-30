@@ -13,26 +13,32 @@ use gpui::{
     Size, SvgRenderer, Window, canvas, div, prelude::*,
 };
 
-/// The longest side a picture can have: Metal's limit for a texture, less its
-/// edge.
-pub(crate) const MAX_SIDE: u32 = 16384 - 2;
-
 /// `picture` with its outermost pixels repeated around it.
 pub(crate) fn with_edge(picture: &RenderImage) -> Arc<RenderImage> {
     let size = picture.size(0).map(u32::from);
     let line = size.width as usize * 4;
     let pixels = picture.as_bytes(0).unwrap_or_default();
-    let (width, height) = (size.width + 2, size.height + 2);
+    let edge = size.map(edge_of);
+    let (width, height) = (size.width + 2 * edge.width, size.height + 2 * edge.height);
     let mut edged = Vec::with_capacity(width as usize * height as usize * 4);
     for y in 0..height {
-        let y = y.saturating_sub(1).min(size.height - 1) as usize;
+        let y = y.saturating_sub(edge.height).min(size.height - 1) as usize;
         let row = &pixels[y * line..][..line];
-        edged.extend_from_slice(&row[..4]);
+        let beside = edge.width as usize * 4;
+        edged.extend_from_slice(&row[..beside]);
         edged.extend_from_slice(row);
-        edged.extend_from_slice(&row[line - 4..]);
+        edged.extend_from_slice(&row[line - beside..]);
     }
     let edged = image::RgbaImage::from_raw(width, height, edged).expect("a pixel for each place");
     Arc::new(RenderImage::new([image::Frame::new(edged)]))
+}
+
+/// How much edge a `side` gets at each end. The longest side of a texture is
+/// 8192 or 16384 on most systems. A picture as long as that has its outermost
+/// pixels for an edge, and is drawn without them.
+fn edge_of(side: u32) -> u32 {
+    let too_long = |limit| side <= limit && side + 2 > limit;
+    u32::from(![8192, 16384].into_iter().any(too_long))
 }
 
 /// `image` with its edge.
@@ -57,7 +63,7 @@ impl Asset for Decoded {
     }
 }
 
-/// The size of `picture`, which comes from [`with_edge`], without the edge.
+/// The size `picture`, which comes from [`with_edge`], has without its edge.
 pub(crate) fn size(picture: &RenderImage) -> Size<DevicePixels> {
     picture.size(0).map(|side| side - DevicePixels(2))
 }
@@ -130,10 +136,38 @@ mod tests {
         ]);
     }
 
+    #[test]
+    fn an_edge_makes_no_picture_longer_than_a_texture_can_be() {
+        for (side, edged) in [
+            (8190, 8192),
+            (8191, 8191),
+            (8192, 8192),
+            (8193, 8195),
+            (16382, 16384),
+            (16384, 16384),
+        ] {
+            for turned in [false, true] {
+                let turn = |[a, b]: [u32; 2]| if turned { [b, a] } else { [a, b] };
+                let [width, height] = turn([side, 1]);
+                let picture = image::RgbaImage::new(width, height);
+                let picture = with_edge(&RenderImage::new([image::Frame::new(picture)]));
+                let [width, height] = turn([edged, 3]).map(|side| DevicePixels(side as i32));
+                assert_eq!(picture.size(0), gpui::size(width, height));
+            }
+        }
+    }
+
     /// Takes the part of the picture as GPUI's `paint_image` does.
     #[test]
     fn the_window_draws_the_picture_and_never_its_edge() {
-        for [width, height] in [[1280, 720], [760, 589], [300, 900], [3840, 2160], [1, 1]] {
+        for [width, height] in [
+            [1280, 720],
+            [760, 589],
+            [300, 900],
+            [3840, 2160],
+            [16382, 256],
+            [1, 1],
+        ] {
             let picture = gpui::size(width, height).map(DevicePixels);
             for step in 0..4000 {
                 let step = step as f32;

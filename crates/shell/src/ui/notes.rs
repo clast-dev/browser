@@ -2430,7 +2430,7 @@ pub(crate) fn dimensions(bytes: &[u8]) -> Result<(u32, u32), &'static str> {
         return Err("Capture unavailable");
     }
     // At most 128 MiB per frame and within Metal's 2D texture limit.
-    if w.max(h) > picture::MAX_SIDE || u64::from(w) * u64::from(h) > 32 * 1024 * 1024 {
+    if w.max(h) > 16384 || u64::from(w) * u64::from(h) > 32 * 1024 * 1024 {
         return Err("Capture too large to display");
     }
     Ok((w, h))
