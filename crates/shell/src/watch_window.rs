@@ -2329,7 +2329,7 @@ impl WatchWindow {
         // From a button of the window, only Escape for what is open over the
         // page works.
         let closes = event.keystroke.key == "escape"
-            && (self.control.dialog.is_some() || self.popup.is_some() || self.control.opening);
+            && (self.control.dialog.is_some() || self.popup.is_some() || self.control.loading);
         if !self.page_takes_keys(window) && !closes {
             return;
         }
@@ -2362,7 +2362,10 @@ impl WatchWindow {
             cx.stop_propagation();
             return;
         }
-        if self.control.opening && event.keystroke.key == "escape" {
+        if self.control.loading
+            && event.keystroke.key == "escape"
+            && self.composer.marked().is_empty()
+        {
             self.stop_loading();
             cx.stop_propagation();
             return;
@@ -3127,6 +3130,23 @@ mod tests {
         });
         cx.run_until_parked();
         (view, sent, cx)
+    }
+
+    #[gpui::test]
+    fn escape_stops_an_agents_tab_as_long_as_it_loads(cx: &mut TestAppContext) {
+        let (view, mut sent, cx) = driven(true, cx);
+        for (opening, loading) in [(true, true), (false, true), (false, false)] {
+            view.update_in(cx, |view, window, cx| {
+                (view.control.opening, view.control.loading) = (opening, loading);
+                view.focus.focus(window, cx);
+            });
+            cx.simulate_keystrokes("escape");
+            let stops = std::iter::from_fn(|| sent.try_recv().ok());
+            let stops = stops.filter(|command| {
+                matches!(command, Command::Load { input, .. } if *input == DriveInput::Stop)
+            });
+            assert_eq!(stops.count(), usize::from(loading));
+        }
     }
 
     #[gpui::test]

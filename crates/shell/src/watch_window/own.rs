@@ -311,6 +311,8 @@ pub(super) struct OwnTabs {
     closing: HashSet<String>,
     /// The tabs the person left on their way to an address, by id.
     departures: HashMap<String, Departure>,
+    /// Where each tab last set out for, by id.
+    headings: HashMap<String, String>,
     error: Option<String>,
     files: Entity<Files>,
     _listener: Option<Task<()>>,
@@ -354,6 +356,7 @@ pub(super) fn own_tabs(
             first_address: None,
             closing: HashSet::new(),
             departures: HashMap::new(),
+            headings: HashMap::new(),
             error: None,
             files: cx.new(|_| Files::new(clast_browser_os::files::downloads_folder())),
             _listener: None,
@@ -427,14 +430,24 @@ impl OwnTabs {
         let (url, going) = (left.url.clone(), left.going.load(Ordering::Relaxed));
         let ended = left.task.is_finished();
         if ended || !going {
-            self.end_departure(tab);
+            self.departures.remove(&tab.0);
         }
         (!ended).then_some((url, going))
     }
 
-    /// The person sends `tab` somewhere else, or closes it.
+    /// The person sends `tab` somewhere else, stops it or closes it.
     pub fn end_departure(&mut self, tab: &Tab) {
         self.departures.remove(&tab.0);
+        self.headings.remove(&tab.0);
+    }
+
+    /// Where the shown tab goes from the start page, while it loads.
+    pub fn first_heading(&self) -> Option<&str> {
+        let row = self.frame.active().filter(|row| row.loading)?;
+        // In a tab that a page opened, the address could pass for that of what
+        // the page wrote into it.
+        let heading = self.headings.get(&row.tab.0);
+        heading.filter(|_| self.starts_blank()).map(String::as_str)
     }
 
     pub fn is_closing(&self, tab: &Tab) -> bool {
@@ -540,6 +553,7 @@ impl OwnTabs {
                 let open = |id: &String| tabs.iter().any(|row| row.tab.0 == *id);
                 self.opened.retain(open);
                 self.closing.retain(open);
+                self.headings.retain(|id, _| open(id));
             }
             Told::Answered(command, error) => {
                 match &command {
@@ -564,6 +578,10 @@ impl OwnTabs {
                 {
                     left.going.store(true, Ordering::Relaxed);
                 }
+                match url.as_str() {
+                    "about:blank" => self.headings.remove(&tab),
+                    _ => self.headings.insert(tab, url),
+                };
             }
             Told::File(news) => self.files.update(cx, |files, cx| files.hear(news, cx)),
             Told::Ended(why) => {
@@ -573,6 +591,7 @@ impl OwnTabs {
                 self.asks = None;
                 self.closing.clear();
                 self.departures.clear();
+                self.headings.clear();
                 self.arrival = (std::mem::take(&mut self.opening) > 0).then_some(None);
                 if self.arrival.is_none() {
                     self.first_address = None;
@@ -910,6 +929,7 @@ fn readable(mut frame: Frame, started: &HashMap<String, String>) -> Frame {
         if is_error_page(&row.url) {
             row.url = started.get(&row.tab.0).cloned().unwrap_or_default();
             row.title = "Page did not load".into();
+            row.navigation_error = Some(row.title.clone());
         }
     }
     frame
@@ -1223,6 +1243,12 @@ pub(super) mod tests {
         };
         assert_eq!(shown(0), ("https://nowhere.test/", "Page did not load"));
         assert_eq!(shown(1), ("", "Page did not load"));
+        assert!(
+            frame
+                .tabs()
+                .iter()
+                .all(|row| row.navigation_error.is_some())
+        );
     }
 
     #[test]
@@ -1646,6 +1672,38 @@ pub(super) mod tests {
             let title = timeout(Duration::from_secs(10), title).await;
             title.expect("the page");
             server.is_not_asked_again().await;
+        }
+
+        #[tokio::test]
+        async fn a_tab_says_that_its_page_did_not_load_until_one_does() {
+            let (_daemon, endpoint) = daemon::start().await;
+            let mut worker = Worker::start(&endpoint).await;
+            let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let nowhere = format!("http://{}/", free.local_addr().unwrap());
+            drop(free);
+            let web = serve_web("<title>arrived</title>");
+            let frame = worker.act(TabCommand::Open(None)).await;
+            let tab = frame.active().unwrap().tab.clone();
+            for (url, fails) in [(nowhere, true), (web, false)] {
+                worker
+                    .act(TabCommand::Load(tab.clone(), Load::Address(url.clone())))
+                    .await;
+                let settled = async {
+                    loop {
+                        if let Told::Changed(frame) = worker.told.recv().await.expect("the worker")
+                        {
+                            let row = frame.active().unwrap();
+                            let failed = row.title == "Page did not load";
+                            let done = failed || row.title == "arrived";
+                            if row.url == url && !row.loading && done && failed == fails {
+                                return row.navigation_error.is_some();
+                            }
+                        }
+                    }
+                };
+                let failed = timeout(Duration::from_secs(20), settled).await;
+                assert_eq!(failed.expect("the end of the load"), fails, "{url}");
+            }
         }
 
         /// The driver of a tab that is left finishes what it is sending, so
