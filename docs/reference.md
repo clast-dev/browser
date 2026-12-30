@@ -3385,8 +3385,10 @@ macOS and Ctrl elsewhere. `compose` shows its `text` at the focus as text
 being composed, as a dead key or an input method does, replacing the last
 composition (empty text cancels it); an optional `selection`, `[start, end]`
 in UTF-16 units of `text`, is the input method's active segment, else the
-caret is at the end. `paste` pastes `text` from the person's
-clipboard with a `paste` event the page may cancel. `copy` sends the focused
+caret is at the end. In a Chromium page `text` and `compose` change nothing
+unless a text field, an editable element or a plugin has the focus; without one a
+single character of `text` is a key press instead. `paste` pastes `text` from
+the person's clipboard with a `paste` event the page may cancel. `copy` sends the focused
 element a cancelable `copy` (with `cut`, `cut`) event; a page that cancels it
 answers with the `text/plain` it set and nothing is deleted. One limit: a
 handler that opens a dialog blocks the page before its text can be read, so

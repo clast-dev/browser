@@ -6602,7 +6602,7 @@ impl ChromiumContext {
         }
         // A paste the page handled itself inserts nothing more, as in a
         // browser; neither does one with nothing in it.
-        if answer == "insert" && !text.is_empty() {
+        if answer == "insert" && !text.is_empty() && self.focus_takes_text(tab).await {
             self.insert_text(tab, r, &element, text).await?;
             // Inserted text commits a composition; a cancelled paste
             // leaves it open.
@@ -6835,6 +6835,18 @@ impl ChromiumContext {
                     return Ok(Driven::Done);
                 }
                 if !self.type_temporal(&tab, text).await? {
+                    if !self.focus_takes_text(&tab).await {
+                        // Leaving its field ended the composition.
+                        tab.composing.store(false, Ordering::Relaxed);
+                        // One character can still be a key for the page.
+                        if let Ok(typed) = text.parse::<char>()
+                            && !typed.is_control()
+                        {
+                            let events = keys::typing(typed, press.shift);
+                            self.press_events(&tab, events, busy, true, None).await?;
+                        }
+                        return Ok(Driven::Done);
+                    }
                     self.call(&tab, "Input.insertText", json!({ "text": text }))
                         .await?;
                 }
@@ -6856,6 +6868,11 @@ impl ChromiumContext {
             DriveInput::Compose { text, selection } => {
                 // Cancelling with none open would delete the selection.
                 if text.is_empty() && !tab.composing.load(Ordering::Relaxed) {
+                    return Ok(Driven::Done);
+                }
+                if !self.focus_takes_text(&tab).await {
+                    // Leaving its field ended the one before.
+                    tab.composing.store(false, Ordering::Relaxed);
                     return Ok(Driven::Done);
                 }
                 // The input method's segment, in UTF-16 units; else the

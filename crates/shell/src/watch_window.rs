@@ -2380,8 +2380,11 @@ impl WatchWindow {
             return;
         }
         // Windows reports AltGr as Ctrl and Alt, so its characters look like
-        // chords.
+        // chords. A dead key comes the same way without them, and the letter
+        // after it types with it.
         if event.prefer_character_input {
+            let modifiers = event.keystroke.modifiers;
+            self.in_sequence = modifiers.is_subset_of(&Modifiers::shift());
             return;
         }
         let after_sequence =
@@ -2680,13 +2683,20 @@ fn is_space(stroke: &Keystroke) -> bool {
 /// The character that the key alone types, in a page that composes nothing.
 /// On Windows an accent of a dead key before it shows only in the text, which
 /// then is not the key's own. The system must get that key, or the accent
-/// stays for the next one.
+/// stays for the next one. A letter of another script is the key's own, though
+/// GPUI names the key by its Latin one.
 fn typed(stroke: &Keystroke, windows: bool) -> Option<String> {
     let text = stroke.key_char.as_ref()?;
     let one = text.parse::<char>().is_ok_and(|c| !c.is_control());
-    let own = !windows || text.to_lowercase() == stroke.key.to_lowercase();
+    let own =
+        !windows || text.to_lowercase() == stroke.key.to_lowercase() || !text.chars().all(latin);
     (one && own && !is_space(stroke) && stroke.modifiers.is_subset_of(&Modifiers::shift()))
         .then(|| text.clone())
+}
+
+/// Whether `c` is no letter, or one of the Latin script.
+fn latin(c: char) -> bool {
+    !c.is_alphabetic() || c < '\u{250}' || ('\u{1e00}'..='\u{1eff}').contains(&c)
 }
 
 /// Whether the key types nothing yet, though it has a character of its own or
@@ -3486,6 +3496,20 @@ mod tests {
             });
             cx.update(|window, cx| window.dispatch_event(pressed, cx));
         };
+        // Windows tells of a dead key like this. Its letter can be of a script
+        // that otherwise types by itself.
+        let dead = gpui::PlatformInput::KeyDown(gpui::KeyDownEvent {
+            keystroke: stroke("'", "΄"),
+            is_held: false,
+            prefer_character_input: true,
+        });
+        cx.update(|window, cx| window.dispatch_event(dead, cx));
+        inputs(cx);
+        cx.update(|window, cx| window.dispatch_keystroke(stroke("a", "ά"), cx));
+        assert_eq!(inputs(cx), [text("ά", false, false)]);
+        cx.update(|window, cx| window.dispatch_keystroke(stroke("a", "α"), cx));
+        assert_eq!(inputs(cx), [text("α", true, false)], "the next one");
+
         compose(cx);
         assert_eq!(inputs(cx), []);
         let accented = Keystroke {
@@ -3562,6 +3586,10 @@ mod tests {
             ("a", "A", true, true),
             ("Ä", "ä", true, true),
             ("'", "ä", true, false),
+            // Russian, where the key is named by its Latin letter.
+            ("a", "ф", true, true),
+            ("q", "Й", true, true),
+            ("a", "ậ", true, false),
             // The number pad on Linux.
             ("add", "+", true, false),
             ("space", " ", false, false),
