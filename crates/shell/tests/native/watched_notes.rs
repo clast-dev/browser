@@ -5,8 +5,8 @@ use clast_browser_sdk::{Client, Endpoint, NoteStatus, Tab};
 use clast_browser_shell::{PickerState, Shell};
 use gpui::{AppContext as _, AsyncApp, Entity};
 use objc2::{MainThreadOnly as _, rc::Retained};
-use objc2_app_kit::{NSApplication, NSEventModifierFlags, NSView};
-use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
+use objc2_app_kit::{NSApplication, NSButton, NSEventModifierFlags, NSView, NSWindow};
+use objc2_foundation::{NSPoint, NSRange, NSRect, NSSize, NSString};
 
 use super::recording_clip::{button_frame, click_button, watched_view};
 use super::{
@@ -23,6 +23,63 @@ fn composer(view: &NSView) -> Option<Retained<NSView>> {
             composer(&child)
         }
     })
+}
+
+/// Clicks the editor where nothing answers, its greyed-out Undo and its
+/// heading: the text, the caret and the keys stay as they are.
+pub(super) async fn click_beside_the_field(cx: &mut AsyncApp, window: ShellWindow, view: &NSView) {
+    let native = view.window().unwrap();
+    let card = composer(view).expect("the note editor");
+    let undo = card.subviews().to_vec().into_iter().find_map(|child| {
+        let button = child.downcast::<NSButton>().ok()?;
+        (button.title().to_string() == "Undo").then_some(button)
+    });
+    let undo = undo.expect("Undo");
+    assert!(!undo.isEnabled(), "the note has not moved");
+    let writing = || {
+        let field = field_editor(&native)?;
+        Some((field.string().to_string(), field.selectedRange()))
+    };
+    let before = writing();
+    assert!(before.is_some(), "the field has the keys");
+    let size = undo.bounds().size;
+    click(&undo, size.width / 2., size.height / 2.);
+    wait_for_next_frame(cx, window).await;
+    assert_eq!(writing(), before, "after a click on Undo");
+    click(&card, card.bounds().size.width / 2., 16.);
+    wait_for_next_frame(cx, window).await;
+    assert_eq!(writing(), before, "after a click on the heading");
+}
+
+/// Adds the note and types on: until the answer the field takes nothing.
+pub(super) fn add_and_type_on(native: &NSWindow) {
+    let text = || field_editor(native).map(|field| field.string().to_string());
+    let before = text();
+    assert!(before.is_some(), "the field has the keys");
+    key(native, "\r", 36, NSEventModifierFlags::Command);
+    key(native, "q", 12, NSEventModifierFlags::empty());
+    assert!(text() == before, "the field took a key after Add");
+}
+
+/// An Add the service refuses gives the field back, with its words.
+pub(super) async fn refused_add_goes_on(cx: &mut AsyncApp, native: &NSWindow) {
+    let before = field_editor(native).unwrap().string().to_string();
+    // More than a note can hold.
+    let long = "z".repeat(5000);
+    field_editor(native)
+        .unwrap()
+        .setString(&NSString::from_str(&long));
+    add_and_type_on(native);
+    wait_for(cx, "the field takes words again", |_| {
+        field_editor(native)?.isEditable().then_some(())
+    })
+    .await;
+    let field = field_editor(native).unwrap();
+    assert_eq!(field.string().length(), long.len());
+    field.setSelectedRange(NSRange::new(0, long.len()));
+    key(native, "z", 6, NSEventModifierFlags::empty());
+    assert_eq!(field.string().to_string(), "z", "typed after the refusal");
+    field.setString(&NSString::from_str(&before));
 }
 
 /// The clicks the page itself got, as it counts them.
@@ -122,7 +179,9 @@ pub(super) async fn check(
     wait_for(cx, "the editor beside the watched target", |_| editing()).await;
     wait_for_next_frame(cx, window).await;
     capture(&native, "watched-note-composing");
+    click_beside_the_field(cx, window, view).await;
     key(&native, "x", 7, NSEventModifierFlags::empty());
+    assert_eq!(editing().as_deref(), Some("x"));
     key(
         &native,
         "p",
@@ -208,7 +267,7 @@ pub(super) async fn check(
     })
     .await;
     wait_for_next_frame(cx, window).await;
-    key(&native, "\r", 36, NSEventModifierFlags::Command);
+    add_and_type_on(&native);
     wait_for(cx, "the watched note is a private draft", |cx| {
         cx.read_entity(shell, |shell, _| {
             let notes = shell.notes_frame().notes();
@@ -319,6 +378,7 @@ pub(super) async fn check(
     click_at([0.5, 0.5]);
     wait_for(cx, "the editor of the second note", |_| editing()).await;
     key(&native, "z", 6, NSEventModifierFlags::empty());
+    refused_add_goes_on(cx, &native).await;
     cx.update_entity(shell, |shell, cx| {
         shell.stop_watching(cx);
         assert!(composer(view).is_none(), "the editor goes with the watch");

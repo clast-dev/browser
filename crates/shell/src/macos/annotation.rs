@@ -5,8 +5,8 @@ use objc2::{
     DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, rc::Retained, sel,
 };
 use objc2_app_kit::{
-    NSButton, NSEventMask, NSEventModifierFlags, NSEventType, NSTextField, NSTextView, NSView,
-    NSWindowOrderingMode,
+    NSButton, NSEvent, NSEventMask, NSEventModifierFlags, NSEventType, NSTextField, NSTextView,
+    NSView, NSWindowOrderingMode,
 };
 use objc2_foundation::{NSObjectProtocol, NSPoint, NSRange, NSRect, NSSize, NSString};
 use std::cell::{Cell, RefCell};
@@ -80,6 +80,14 @@ impl Editor {
         }
     }
 
+    fn set_editable(&self, editable: bool) {
+        self.field.setEditable(editable);
+        // The field editor of a field being written in keeps its own flag.
+        if let Some(editor) = self.field.currentEditor() {
+            editor.setEditable(editable);
+        }
+    }
+
     fn focus(&self) -> bool {
         if !self
             .field
@@ -119,6 +127,10 @@ define_class!(
         fn undo(&self, _: &NSButton) {
             (self.ivars().send)(NotesAction::UndoMove(self.ivars().tab.clone()));
         }
+        // A press no control takes, as on the greyed-out Undo, would go on to
+        // the window behind, which takes the keys from the field.
+        #[unsafe(method(mouseDown:))]
+        fn mouse_down(&self, _: &NSEvent) {}
     }
 );
 
@@ -131,7 +143,7 @@ pub(super) struct Composer {
     picks: u64,
     docked: bool,
     /// The person chose Add or Cancel for its words.
-    pub(super) settled: bool,
+    settled: bool,
     outline: Rc<Cell<Option<Bounds>>>,
     observer: Rc<dyn Fn([f64; 4])>,
     _keys: Option<InputMonitor>,
@@ -144,6 +156,16 @@ impl Drop for Composer {
 }
 
 impl Composer {
+    /// The person chose Add or Cancel, or an Add did not go through. Nothing
+    /// typed in between would be in the note, so the field takes nothing.
+    pub(super) fn settle(&mut self, settled: bool) {
+        self.settled = settled;
+        // The next layout gives a field back.
+        if settled {
+            self.card.ivars().set_editable(false);
+        }
+    }
+
     /// The words of a note not added yet.
     pub(super) fn unfinished(&self) -> Option<String> {
         if self.settled {
@@ -425,8 +447,9 @@ impl Shell {
             editor.outline.set(None);
             editor.target.clone_from(&target);
         }
-        if controls.field.isEditable() == partly_added {
-            controls.field.setEditable(!partly_added);
+        let editable = !partly_added && !editor.settled;
+        if controls.field.isEditable() != editable {
+            controls.set_editable(editable);
         }
         editor
             .header
