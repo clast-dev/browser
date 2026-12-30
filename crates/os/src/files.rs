@@ -292,7 +292,13 @@ mod tests {
         drop(held);
         assert!(open_alone(&path).unwrap().is_none(), "one is still open");
         drop(shared);
-        assert!(open_alone(&path).unwrap().is_some());
+        // A process that a test beside this one starts has a copy of the open
+        // file until it runs its own program.
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while open_alone(&path).unwrap().is_none() {
+            assert!(std::time::Instant::now() < until, "nobody has it any more");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
     }
 
     #[test]
