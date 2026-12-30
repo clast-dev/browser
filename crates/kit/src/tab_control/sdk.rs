@@ -692,7 +692,9 @@ fn failure_of<'a>(requests: &'a [NetworkRequest], url: &str) -> Option<(&'a str,
     };
     // By its server: the log hides credentials in the rest of an address. A
     // frame of the page before can load from there, too, and fails alike.
-    let asked = |request: &&NetworkRequest| host(&request.url) == host(url);
+    let server = |url: &str| url::Url::parse(url).ok().map(|url| url.origin());
+    let to = server(url);
+    let asked = |request: &&NetworkRequest| server(&request.url) == to;
     let mut newest = requests.iter().rev().filter(asked);
     newest.find_map(|request| {
         // A redirect goes on as one more request with the same id.
@@ -751,6 +753,7 @@ mod tests {
             request("3", frame, None, Some(reset)),
             request("4", "http://a.test/frame", Some(200), None),
             request("5", "http://a.test/frame", None, Some("net::ERR_ABORTED")),
+            request("6", "https://a.test/", None, Some(reset)),
         ];
         assert_eq!(failure_of(&failed, page), Some((hidden, refused)));
         assert_eq!(failure_of(&failed, "http://other.test/"), None);

@@ -1293,7 +1293,8 @@ impl WatchWindow {
         match notice {
             Notice::Control => self.error_closed = true,
             Notice::Load => {
-                self.loads.reset();
+                // The driver can have yet to say the same.
+                self.loads.next();
                 self.no_page = None;
                 self.load_closed = true;
             }
