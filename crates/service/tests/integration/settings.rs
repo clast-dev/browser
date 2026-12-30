@@ -92,8 +92,6 @@ fn a_bad_file_or_variable_refuses_the_start_naming_the_key() {
     for (text, key) in [
         ("[tabs]\nmax_loaded = 0\n", "tabs.max_loaded"),
         ("[tabs]\nunload_idle = \"1m\"\n", "tabs.unload_idle"),
-        ("[sessions]\nmax_active = 0\n", "sessions.max_active"),
-        ("[sessions]\nmax_memory = \"4GB\"\n", "sessions.max_memory"),
         (
             "[search]\nengine = \"https://x.example/\"\n",
             "search.engine",
@@ -110,6 +108,19 @@ fn a_bad_file_or_variable_refuses_the_start_naming_the_key() {
         assert_eq!(code, 2, "{stderr}");
         assert!(
             stderr.starts_with(&format!("config_invalid: {key}: ")),
+            "{stderr}"
+        );
+    }
+
+    for (text, key) in [
+        ("[sessions]\nmax_active = 0\n", "sessions.max_active"),
+        ("[sessions]\nmax_memory = \"4GB\"\n", "sessions.max_memory"),
+    ] {
+        std::fs::write(&file, text).unwrap();
+        let (code, stderr) = start(dir.path(), &[]);
+        assert_eq!(code, 2, "{stderr}");
+        assert!(
+            stderr.starts_with(&format!("config_invalid: {key}: wants a")),
             "{stderr}"
         );
     }

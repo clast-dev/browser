@@ -911,7 +911,7 @@ mod tests {
             [
                 "default", "default", "file", "flag", "default", "default", "default", "default",
                 "default", "default", "default", "default", "default", "default", "default",
-                "default"
+                "default", "default", "default"
             ]
         );
     }
