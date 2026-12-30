@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use clast_browser_kit::tab_control::sdk::DialogDriver;
 use clast_browser_kit::tab_control::{Drive, DriveError, State, Step, Update};
-use clast_browser_kit::watched_input::{BROWSER_AWAY, BROWSER_SILENT};
+use clast_browser_kit::watched_input::{BROWSER_AWAY, BROWSER_SILENT, INPUT_TIMED_OUT};
 use clast_browser_sdk::{DriveInput, Endpoint, Tab};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -75,7 +75,7 @@ async fn an_input_that_timed_out_says_so_in_plain_words_until_the_person_acts() 
     let Err(DriveError::Failed(why)) = driver.send(key).await else {
         panic!("the input went through");
     };
-    assert_eq!(why, BROWSER_SILENT);
+    assert_eq!(why, INPUT_TIMED_OUT);
     state.apply(&Update::DriveFailed(why));
     state.settle(Step::Other, false);
     driver.hang_up();
@@ -84,7 +84,7 @@ async fn an_input_that_timed_out_says_so_in_plain_words_until_the_person_acts() 
     let back = driver.watched(true).await.unwrap().unwrap();
     state.apply(&Update::Watched(back));
     state.settle(Step::Poll, false);
-    assert_eq!(state.error.as_deref(), Some(BROWSER_SILENT));
+    assert_eq!(state.error.as_deref(), Some(INPUT_TIMED_OUT));
     driver.take().await.unwrap();
     state.apply(&Update::Driving);
     state.settle(Step::Asked, true);

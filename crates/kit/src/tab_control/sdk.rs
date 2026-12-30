@@ -11,7 +11,7 @@ use tokio::time::{Instant, timeout};
 
 use super::{DIALOG_POLL, Drive, DriveError, Frame, Frames, Reach, Sent};
 use crate::watched_input::{
-    BROWSER_AWAY, BROWSER_ENDED, BROWSER_SILENT, CONNECTION_LOST, SERVICE_STOPPED,
+    BROWSER_AWAY, BROWSER_ENDED, BROWSER_SILENT, CONNECTION_LOST, INPUT_TIMED_OUT, SERVICE_STOPPED,
     connection_message, ended_message,
 };
 
@@ -408,9 +408,8 @@ impl DialogDriver {
                 DriveError::Dialog(self.legacy.then(|| DIALOG_OPEN.into()))
             }
             Some(ErrorCode::NotInteractable) => DriveError::NotInteractable(message),
-            Some(ErrorCode::HostUnavailable | ErrorCode::Timeout) => {
-                DriveError::Failed(BROWSER_SILENT.into())
-            }
+            Some(ErrorCode::HostUnavailable) => DriveError::Failed(BROWSER_SILENT.into()),
+            Some(ErrorCode::Timeout) => DriveError::Failed(INPUT_TIMED_OUT.into()),
             Some(ErrorCode::HostGone) => DriveError::Failed(BROWSER_ENDED.into()),
             _ => DriveError::Failed(message),
         }

@@ -18,6 +18,10 @@ pub const BROWSER_AWAY: &str =
 /// What the person did got no answer in time, or the browser is away.
 pub const BROWSER_SILENT: &str = "This session's browser did not answer. Try again.";
 
+/// The browser hangs, or the page is stuck in a script, which trying again
+/// does not help.
+pub const INPUT_TIMED_OUT: &str = "The browser did not answer in time. Try again. If it keeps happening, close the tab or end its session.";
+
 /// A session's browser ended, and the session ends with it.
 pub const BROWSER_ENDED: &str =
     "This session's browser ended. Ask the agent to open the page in a new session.";
