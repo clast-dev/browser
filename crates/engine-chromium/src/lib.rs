@@ -11,6 +11,7 @@ mod evidence;
 mod file_activity;
 mod frames;
 mod keys;
+mod lost_load;
 use clast_browser_movie as movie;
 mod navigation;
 mod note_watch;
