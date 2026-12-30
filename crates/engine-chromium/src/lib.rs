@@ -4335,15 +4335,21 @@ impl Shared {
 
     /// Sends both overrides once it may start: neither waits for anything but
     /// Chromium's reply, so a person who takes the tab finds all or nothing.
+    ///
+    /// A page that crashes meanwhile leaves the tab the device it had. What the
+    /// page answered cannot be undone before the next one, so both are sent at
+    /// once, and an error says so if it still took only the user agent.
     async fn override_device(&self, tab: &Tab, update: DeviceEmulation) -> Result<()> {
         let touch = update.touch.map(|touch| match touch {
             Touch::On => json!({ "enabled": true, "maxTouchPoints": 5 }),
             Touch::Default => json!({ "enabled": false }),
         });
-        let agent = match update.user_agent {
+        let had = *tab.device.lock().unwrap_or_else(|e| e.into_inner());
+        let agents = match update.user_agent {
             Some(_) => {
                 let language = tab.revision.setup().setup.place().language;
-                Some(self.agent(update, language.as_deref()).await?)
+                let next = self.agent(update, language.as_deref()).await?;
+                Some((next, self.agent(had, language.as_deref()).await?))
             }
             None => None,
         };
@@ -4351,33 +4357,61 @@ impl Shared {
         // A crashed page takes neither, and must not get them once it is back.
         self.cdp.page_gone(&tab.session).map_err(engine)?;
         clast_browser_engine::may_start()?;
-        // Each is kept before its call, as `media` is.
-        let keep = |update| {
-            let mut device = tab.device.lock().unwrap_or_else(|e| e.into_inner());
-            *device = updated_device(*device, update);
+        // Both are kept before the calls, as `media` is.
+        let keep = |device| *tab.device.lock().unwrap_or_else(|e| e.into_inner()) = device;
+        let next = updated_device(had, update);
+        keep(next);
+        // Whether the page has a language, whose frames and workers hear of
+        // the agent too.
+        let know = |agent: &Value| {
+            let mut setup = tab.revision.setup();
+            let known = setup.agent.as_mut();
+            known.map(|known| known.clone_from(agent)).is_some()
         };
-        if let Some(touch) = touch {
-            keep(DeviceEmulation {
-                user_agent: None,
-                ..update
-            });
-            self.call_any(tab, "Emulation.setTouchEmulationEnabled", touch)
-                .await?;
-        }
-        if let Some(agent) = agent {
-            keep(update);
-            let had_language = {
-                let mut setup = tab.revision.setup();
-                let known = setup.agent.as_mut();
-                known.map(|known| known.clone_from(&agent)).is_some()
+        let speaks = async {
+            let Some((agent, before)) = agents else {
+                return Ok(());
             };
+            let had_language = know(&agent);
             let told = self.call_any(tab, test_setup::AGENT, agent).await;
+            if matches!(told, Err(EngineError::PageCrashed)) {
+                // Chromium has it for the next page all the same.
+                know(&before);
+                let session = Some(tab.session.as_str());
+                self.cdp.send_and_forget(session, test_setup::AGENT, before);
+            }
             if had_language {
                 self.cdp.tell_place(&tab.session);
             }
-            told?;
+            told.map(drop)
+        };
+        let touches = async {
+            let Some(touch) = touch else {
+                return Ok(());
+            };
+            let method = "Emulation.setTouchEmulationEnabled";
+            self.call_any(tab, method, touch).await.map(drop)
+        };
+        let (spoke, touched) = tokio::join!(biased; speaks, touches);
+        let crashed = |told: &Result<()>| matches!(told, Err(EngineError::PageCrashed));
+        keep(DeviceEmulation {
+            touch: if crashed(&touched) {
+                had.touch
+            } else {
+                next.touch
+            },
+            user_agent: if crashed(&spoke) {
+                had.user_agent
+            } else {
+                next.user_agent
+            },
+        });
+        if update.user_agent.is_some() && spoke.is_ok() && crashed(&touched) {
+            return Err(EngineError::Engine(
+                "the page crashed: its user agent changed, but touch did not".into(),
+            ));
         }
-        Ok(())
+        spoke.and(touched)
     }
 
     /// The parameters that make the browser the one of `device`, set to
@@ -11886,6 +11920,86 @@ mod tests {
                 }
             }
             shows(own).await;
+        }
+    }
+
+    /// #1218: Chromium drops a touch command that a dying page did not answer,
+    /// and keeps a user agent. The next page has what the tab says, which is
+    /// what it had unless the call told of a part that changed.
+    #[tokio::test]
+    async fn a_device_refused_by_a_crash_leaves_the_one_before() {
+        const PAGE: &str = "data:text/html,<title>-</title>";
+        let (_chromium, context) = launched().await;
+        let device = |touch, user_agent| DeviceEmulation { touch, user_agent };
+        let plain = device(Some(Touch::Default), Some(UserAgent::Default));
+        let phone = device(Some(Touch::On), Some(UserAgent::Mobile));
+        for language in [None, Some("de-DE")] {
+            let tab = context.open_tab(Some(PAGE)).await.unwrap();
+            let live = context.tab(&tab).await.unwrap();
+            if let Some(language) = language {
+                let item = serde_json::from_value(json!({ "language": language })).unwrap();
+                let added = context.change_setup(&tab, SetupChange::Add(item)).await;
+                added.unwrap().unwrap();
+            }
+            let has = || *live.device.lock().unwrap();
+            let shows = async |device: DeviceEmulation, step: &str| {
+                context.navigate(&tab, PAGE).await.unwrap();
+                let read = "[navigator.maxTouchPoints, \
+                            navigator.userAgent.includes('Mobile'), navigator.language].join()";
+                let within = Duration::from_secs(5);
+                let read = context.run_page_script(&tab, read, within).await;
+                let points = if device.touch.is_some() { 5 } else { 0 };
+                let mobile = device.user_agent.is_some();
+                let wanted = format!("{points},{mobile},{}", language.unwrap_or("en-US"));
+                let (_, read) = read.unwrap();
+                assert!(
+                    matches!(&read, clast_browser_engine::PageScriptValue::Returned(v) if *v == wanted),
+                    "{step}: {read:?}, not {wanted}"
+                );
+            };
+            for (was, to) in [(plain, phone), (phone, plain)] {
+                for change in [device(to.touch, None), device(None, to.user_agent), to] {
+                    // At first the call finds a page that is dying. Later ones
+                    // crash it on the way, or just after.
+                    for micros in [0, 0, 200, 500, 1000, 2000] {
+                        let step = format!("{language:?}, {was:?}, {change:?}, {micros}");
+                        context.emulate_device(&tab, None, was).await.unwrap();
+                        let had = has();
+                        shows(had, &step).await;
+                        let crash = async {
+                            let session = Some(live.session.as_str());
+                            context
+                                .cdp
+                                .send_and_forget(session, "Page.crash", json!({}));
+                        };
+                        let changed = if micros == 0 {
+                            crash.await;
+                            context.emulate_device(&tab, None, change).await
+                        } else {
+                            let crash = async {
+                                tokio::time::sleep(Duration::from_micros(micros)).await;
+                                crash.await;
+                            };
+                            tokio::join!(context.emulate_device(&tab, None, change), crash).0
+                        };
+                        while !context.cdp.crashed(&live.session) {
+                            tokio::time::sleep(Duration::from_millis(1)).await;
+                        }
+                        let now = updated_device(had, change);
+                        let kept = match changed {
+                            Err(EngineError::PageCrashed) => had,
+                            Ok(()) if micros > 0 => now,
+                            Err(EngineError::Engine(part)) if micros > 0 && change == to => {
+                                assert!(part.contains("its user agent changed"), "{step}: {part}");
+                                device(had.touch, now.user_agent)
+                            }
+                            changed => panic!("{step}: {changed:?}"),
+                        };
+                        assert_eq!(has(), kept, "{step}");
+                        shows(kept, &step).await;
+                    }
+                }
+            }
         }
     }
 
