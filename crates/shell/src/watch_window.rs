@@ -592,6 +592,10 @@ impl tab_control::Window for Controls {
         true
     }
 
+    fn load_answered(&self, id: u64) {
+        self.state().0.answered_load = id;
+    }
+
     fn settled(&self, step: Step, driving: bool) {
         let mut state = self.state();
         state.0.settle(step, driving);
@@ -650,6 +654,8 @@ struct Loads {
     count: u64,
     /// Why the tab did not go there.
     error: Option<String>,
+    /// The one that the browser has yet to answer.
+    asked: Option<u64>,
 }
 
 impl Loads {
@@ -952,8 +958,18 @@ impl WatchWindow {
         self.close_popup(cx);
     }
 
+    /// The browser says that a page loads only once the server answered, or
+    /// after a second.
+    fn is_asked_to_load(&self) -> bool {
+        self.loads.asked.is_some() && self.ended.is_none() && self.control.dialog.is_none()
+    }
+
+    fn is_loading(&self) -> bool {
+        self.control.loading || self.is_asked_to_load()
+    }
+
     fn stop_loading(&mut self) {
-        if self.can_drive() && self.control.loading {
+        if self.can_drive() && self.is_loading() {
             if let Some(unsent) = &self.link.own {
                 unsent.note(&DriveInput::Stop);
             }
@@ -964,6 +980,9 @@ impl WatchWindow {
 
     fn send_load(&mut self, input: DriveInput) {
         let id = self.loads.next();
+        if input != DriveInput::Stop {
+            self.loads.asked = Some(id);
+        }
         self.no_page_before = true;
         self.send.send(Command::Load { id, input }).ok();
     }
@@ -1587,6 +1606,9 @@ impl WatchWindow {
             control.dialog.as_ref(),
             control.driving && self.ended.is_none(),
         );
+        if self.loads.asked == Some(control.answered_load) {
+            self.loads.asked = None;
+        }
         if !control.driving || control.dialog.is_some() {
             self.loads.reset();
         } else if let Some(failure) = &control.load_failure
@@ -2348,7 +2370,7 @@ impl WatchWindow {
         // From a button of the window, only Escape for what is open over the
         // page works.
         let closes = event.keystroke.key == "escape"
-            && (self.control.dialog.is_some() || self.popup.is_some() || self.control.loading);
+            && (self.control.dialog.is_some() || self.popup.is_some() || self.is_loading());
         if !self.page_takes_keys(window) && !closes {
             return;
         }
@@ -2381,9 +2403,7 @@ impl WatchWindow {
             cx.stop_propagation();
             return;
         }
-        if self.control.loading
-            && event.keystroke.key == "escape"
-            && self.composer.marked().is_empty()
+        if self.is_loading() && event.keystroke.key == "escape" && self.composer.marked().is_empty()
         {
             self.stop_loading();
             cx.stop_propagation();
@@ -3173,6 +3193,36 @@ mod tests {
             });
             assert_eq!(stops.count(), usize::from(loading));
         }
+    }
+
+    #[gpui::test]
+    fn an_agents_tab_loads_from_when_it_was_sent_somewhere(cx: &mut TestAppContext) {
+        let (view, mut sent, cx) = driven(true, cx);
+        let mut stops = |cx: &mut VisualTestContext| {
+            cx.simulate_keystrokes("escape");
+            let sent = std::iter::from_fn(|| sent.try_recv().ok());
+            let stop = |command: &Command| matches!(command, Command::Load { input, .. } if *input == DriveInput::Stop);
+            sent.filter(stop).count()
+        };
+        let go = |view: &mut WatchWindow, cx: &mut Context<WatchWindow>| {
+            let url = "https://slow.test/".into();
+            view.go(DriveInput::Navigate { url }, cx);
+            view.loads.count
+        };
+        view.update_in(cx, |view, window, cx| view.focus.focus(window, cx));
+        assert_eq!(stops(cx), 0);
+        let first = view.update(cx, go);
+        assert_eq!(stops(cx), 1, "before the browser says anything");
+        let second = view.update(cx, go);
+        for (answered, loads) in [(first, true), (second, false)] {
+            view.update_in(cx, |view, window, _| {
+                let mut control = view.control.clone();
+                control.answered_load = answered;
+                view.update_control(control, window);
+                assert_eq!(view.is_loading(), loads);
+            });
+        }
+        assert_eq!(stops(cx), 0, "it came, or nothing did");
     }
 
     #[gpui::test]

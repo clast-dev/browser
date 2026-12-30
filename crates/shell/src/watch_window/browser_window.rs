@@ -758,7 +758,13 @@ impl BrowserWindow {
         }
         if let Some(page) = self.page.clone() {
             let why = self.own.read(cx).failure().map(str::to_owned);
-            page.update(cx, |page, cx| page.has_no_page(why.as_deref(), cx));
+            page.update(cx, |page, cx| {
+                page.has_no_page(why.as_deref(), cx);
+                // From here on the list knows whether it loads.
+                if row.as_ref().is_some_and(|row| row.loading) {
+                    page.loads.asked = None;
+                }
+            });
         }
         self.at_home = self.shows_home(cx);
         self.sync_home(cx);
@@ -3039,6 +3045,55 @@ mod tests {
     }
 
     #[gpui::test]
+    fn stop_shows_and_ends_a_load_from_the_moment_of_enter(cx: &mut TestAppContext) {
+        // A new tab, and one with a page.
+        for from in ["about:blank", ONE] {
+            let mut window = open(cx, &[from]);
+            window.enter("two.test/a");
+            window.cx.simulate_keystrokes("enter");
+            let mut sent = window.page_commands();
+            let state = |window: &mut Opened| {
+                (window.view).read_with(window.cx, |view, cx| view.load_state(cx))
+            };
+            assert_eq!(state(&mut window), Some("Loading"));
+            assert!(window.cx.debug_bounds("toolbar-Reload").is_none());
+            window.click("toolbar-Stop");
+            assert_eq!(sent_to(&mut sent), [DriveInput::Stop]);
+            // The browser says that it went, and that it stopped.
+            for loading in [true, false] {
+                window.change(|frame| frame.tabs.tab_mut("t0").unwrap().loading = loading);
+            }
+            assert_ne!(state(&mut window), Some("Loading"));
+        }
+    }
+
+    #[gpui::test]
+    fn a_double_click_on_reload_does_not_stop_the_load(cx: &mut TestAppContext) {
+        let mut window = open(cx, &[ONE]);
+        let mut sent = window.page_commands();
+        let at = window.cx.debug_bounds("toolbar-Reload").unwrap().center();
+        for click_count in [1, 2] {
+            let (button, modifiers) = (gpui::MouseButton::Left, Modifiers::none());
+            window.cx.simulate_event(gpui::MouseDownEvent {
+                position: at,
+                button,
+                modifiers,
+                click_count,
+                first_mouse: false,
+            });
+            window.cx.simulate_event(gpui::MouseUpEvent {
+                position: at,
+                button,
+                modifiers,
+                click_count,
+            });
+        }
+        assert_eq!(sent_to(&mut sent), [DriveInput::Reload]);
+        window.click("toolbar-Stop");
+        assert_eq!(sent_to(&mut sent), [DriveInput::Stop]);
+    }
+
+    #[gpui::test]
     fn an_address_and_the_buttons_send_the_shown_page(cx: &mut TestAppContext) {
         let mut window = open(cx, &[ONE]);
         let mut sent = window.page_commands();
@@ -4293,6 +4348,17 @@ mod tests {
         let mut sent = window.page_commands();
         click_undrawn(&mut window, "toolbar-Reload", |_, _, _| {});
         assert_eq!(sent_to(&mut sent), [DriveInput::Reload]);
+        let ends = |window: &mut Opened| {
+            for loading in [true, false] {
+                window.change(|frame| frame.tabs.tab_mut("t0").unwrap().loading = loading);
+            }
+        };
+        ends(&mut window);
+        click_undrawn(&mut window, "toolbar-Reload", |view, window, cx| {
+            view.go(navigate(TWO), window, cx);
+        });
+        assert_eq!(sent_to(&mut sent), [navigate(TWO)], "it goes on");
+        ends(&mut window);
         let (send, mut sent) = mpsc::unbounded_channel();
         click_undrawn(&mut window, "toolbar-Reload", |view, window, cx| {
             view.own.update(cx, |own, cx| {

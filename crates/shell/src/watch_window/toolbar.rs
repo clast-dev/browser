@@ -7,7 +7,8 @@ use std::rc::Rc;
 
 use clast_browser_sdk::DriveInput;
 use gpui::{
-    AnyElement, Context, Div, Entity, EntityId, Pixels, SharedString, Window, deferred, div,
+    AnyElement, ClickEvent, Context, Div, Entity, EntityId, Pixels, SharedString, Window, deferred,
+    div,
 };
 use gpui::{prelude::*, relative};
 use gpui_component::{
@@ -103,7 +104,17 @@ impl BrowserWindow {
             let button = travel
                 .button(id.clone(), self.can_go(&input, cx))
                 .tooltip(label)
-                .on_click(cx.listener(move |view, _, window, cx| {
+                .on_click(cx.listener(move |view, click: &ClickEvent, window, cx| {
+                    let ends_a_new_load = match travel {
+                        // The person sent the page somewhere since the press.
+                        Travel::Reload => view.loads(cx),
+                        // The second press of a double click on Reload.
+                        Travel::Stop => click.click_count() > 1,
+                        Travel::Back | Travel::Forward => false,
+                    };
+                    if ends_a_new_load {
+                        return;
+                    }
                     // Another tab can be on show since the last drawing.
                     if view.id_here(label, cx) == id {
                         view.travel(input.clone(), window, cx);
@@ -126,12 +137,14 @@ impl BrowserWindow {
         }
     }
 
-    /// Whether the page on show loads.
+    /// Whether the page on show loads, or was just sent somewhere.
     pub(super) fn loads(&self, cx: &gpui::App) -> bool {
-        match self.agent() {
-            Some(page) => page.read(cx).control.loading,
-            None => (self.own.read(cx).frame().active()).is_some_and(|row| row.loading),
+        if let Some(page) = self.agent() {
+            return page.read(cx).is_loading();
         }
+        let asked = (self.page.as_ref()).is_some_and(|page| page.read(cx).is_asked_to_load());
+        let row = self.own.read(cx).frame().active();
+        asked || self.leaving != Leaving::No || row.is_some_and(|row| row.loading)
     }
 
     /// The word beside the address.
@@ -145,7 +158,7 @@ impl BrowserWindow {
         let own = self.own.read(cx).frame().active();
         let own_failed = own.is_some_and(|row| row.navigation_error.is_some());
         let failed = failed || self.agent().is_none() && own_failed;
-        let loading = self.loads(cx) || self.leaving != Leaving::No;
+        let loading = self.loads(cx);
         // A stop can come before a tab from the last time has its page.
         let own = self.shown.as_ref().filter(|_| self.agent().is_none());
         let unloaded = own.is_some_and(|tab| self.own.read(cx).unloaded(tab).is_some());
