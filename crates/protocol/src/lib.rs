@@ -624,7 +624,8 @@ pub enum ServerMessage {
         url: Option<String>,
     },
     /// The last message of an [`Op::Watch`] stream: the tab closed
-    /// ([`ErrorCode::UnknownTab`]) or its session ended.
+    /// ([`ErrorCode::UnknownTab`]), its session ended, or the session's Firefox
+    /// did ([`ErrorCode::HostGone`]).
     WatchEnded {
         error: ErrorBody,
     },
@@ -6713,7 +6714,8 @@ pub enum ErrorCode {
     JoinDenied,
     /// Nobody answered the join request within 60 seconds.
     JoinTimeout,
-    /// The host app that would answer the join request is gone.
+    /// The host app that would answer the join request is gone, or the Firefox
+    /// of a watched session is.
     HostGone,
     /// The workspace is not open to join requests: the person must allow
     /// joining in the browser window.

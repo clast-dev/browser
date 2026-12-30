@@ -880,6 +880,15 @@ impl Recorded {
 }
 
 impl<C> WorkspaceEntry<C> {
+    /// Fails once its Firefox is gone for good.
+    fn has_browser(&self) -> Result<(), ErrorBody> {
+        if self.host_lost.load(Ordering::SeqCst) {
+            let why = "that session's Firefox host is gone; it can only end";
+            return Err(err(ErrorCode::HostGone, why));
+        }
+        Ok(())
+    }
+
     /// Whether its app keeps its site data across runs, which it then has to
     /// be told to delete. A registered app decides that itself, on any macOS.
     fn keeps_store(&self) -> bool {
@@ -2093,7 +2102,9 @@ impl Service {
         tab: &str,
     ) -> Result<Watching<Ctx<DynContext>>, ErrorBody> {
         let entry = self.find_session(session).await?;
-        if entry.hosted.is_some() && !self.caps(&entry).contains(&Capability::Drive) {
+        entry.has_browser()?;
+        let drives = |caps: Cow<'_, [Capability]>| caps.contains(&Capability::Drive);
+        if entry.hosted.is_some() && !self.declared_capabilities(&entry).is_some_and(drives) {
             return Err(err(
                 ErrorCode::Unsupported,
                 "a hosted session's tabs are already visible in its app",
@@ -2193,6 +2204,7 @@ impl Service {
         watching: &Watching<Ctx<DynContext>>,
         conn: u64,
     ) -> Result<WatchFrame, ErrorBody> {
+        watching.entry.has_browser()?;
         let grant = Grant::Workspace(watching.entry.clone(), Access::Owner);
         let op = Op::Screenshot {
             tab: watching.tab.clone(),
@@ -2239,12 +2251,14 @@ impl Service {
     }
 
     /// The watched tab's address. Fails as a capture of the tab would once
-    /// it or its session is gone; a frame stream sends nothing more then.
+    /// it, its browser or its session is gone; a frame stream sends nothing
+    /// more then.
     async fn watch_url(
         &self,
         watching: &Watching<Ctx<DynContext>>,
         conn: u64,
     ) -> Result<String, ErrorBody> {
+        watching.entry.has_browser()?;
         let grant = Grant::Workspace(watching.entry.clone(), Access::Owner);
         let op = Op::TabInfo {
             tab: watching.tab.clone(),
@@ -6993,6 +7007,9 @@ impl Service {
         tab: &TabId,
         answer: Option<WatchedDialogAnswer>,
     ) -> Result<Reply, Failure> {
+        // What the tab showed last says nothing about it now.
+        entry.has_browser()?;
+        self.declares(entry)?;
         let current = || async {
             let open = match ws.identified_dialog(tab).await {
                 Err(EngineError::Unsupported(Capability::Dialogs)) => None,
@@ -7703,14 +7720,23 @@ impl Service {
         &self,
         ws: &WorkspaceEntry<Ctx<DynContext>>,
     ) -> Result<Reply, ErrorBody> {
-        self.declared_capabilities(ws)
-            .map(|caps| Reply::WorkspaceCapabilities(WorkspaceCapabilities::new(caps.into_owned())))
-            .ok_or_else(|| {
-                err(
-                    ErrorCode::HostUnavailable,
-                    "workspace has no connected host",
-                )
-            })
+        let caps = self.declares(ws)?.into_owned();
+        Ok(Reply::WorkspaceCapabilities(WorkspaceCapabilities::new(
+            caps,
+        )))
+    }
+
+    /// The capabilities of the browser it has now.
+    fn declares(
+        &self,
+        ws: &WorkspaceEntry<Ctx<DynContext>>,
+    ) -> Result<Cow<'static, [Capability]>, ErrorBody> {
+        self.declared_capabilities(ws).ok_or_else(|| {
+            err(
+                ErrorCode::HostUnavailable,
+                "workspace has no connected host",
+            )
+        })
     }
 
     /// How long a host gets to answer a call, and how long one that missed
@@ -10392,14 +10418,15 @@ impl<C> Drop for Watching<C> {
     }
 }
 
-/// Whether a failed capture ends a watch: the tab or its session is gone.
-/// Anything else (a page between documents, a dialog, a slow engine) only
-/// skips that frame.
+/// Whether a failed capture ends a watch: the tab, its browser or its session
+/// is gone. Anything else (a page between documents, a dialog, a slow engine,
+/// an app that can host the tab again) only skips that frame.
 fn ends_watch(code: ErrorCode) -> bool {
     matches!(
         code,
         ErrorCode::UnknownTab
             | ErrorCode::TabClosed
+            | ErrorCode::HostGone
             | ErrorCode::UnknownSession
             | ErrorCode::Unauthorized
     )

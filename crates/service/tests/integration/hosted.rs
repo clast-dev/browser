@@ -4600,6 +4600,73 @@ async fn host_loss_answers_host_unavailable_and_outcome_unknown() {
 }
 
 #[tokio::test]
+async fn a_watched_tab_waits_for_its_app_to_come_back() {
+    let env = start().await;
+    let mut owner = env.client(&env.owner).await;
+    let grant = owner
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Hosted))
+        .await
+        .unwrap();
+    let app = async || {
+        let caps = ["open", "screenshot", "dialogs", "drive"];
+        let (mut calls, sender) = Host::connect(&env.socket, &grant.host_token, "fake", &caps)
+            .await
+            .unwrap();
+        tokio::spawn(async move {
+            while let Ok(Some(call)) = calls.next_call().await {
+                let result = match &call.call {
+                    HostOp::Screenshot { .. } => HostResult::Screenshot {
+                        png_base64: call.id.to_string(),
+                        element: None,
+                        geometry: None,
+                    },
+                    _ => HostResult::Done,
+                };
+                if sender.reply(call.id, 1, Ok(result)).await.is_err() {
+                    return;
+                }
+            }
+        })
+    };
+    let first = app().await;
+    let mut agent = env.client(&grant.token).await;
+    let tab = agent.open_tab(Some("http://fixture.test/a")).await.unwrap();
+    let watcher = env.client(&env.owner).await;
+    let mut watch = Watch::open(watcher, &grant.workspace, &tab).await.unwrap();
+    watch.next().await.unwrap().expect("a first picture");
+    let session = grant.workspace.as_str();
+    owner.browser().watched_dialog(session, &tab).await.unwrap();
+
+    first.abort();
+    eventually!("host loss", agent.snapshot(&tab).await.is_err());
+    eventually!(
+        "the window hears that the app is away",
+        owner
+            .browser()
+            .watched_dialog(session, &tab)
+            .await
+            .is_err_and(|error| error.code() == Some(ErrorCode::HostUnavailable))
+    );
+    let press = DriveInput::Key {
+        key: "Enter".into(),
+    };
+    let sent = owner.browser().drive(session, &tab, press).await;
+    let code = sent.unwrap_err().code();
+    assert_eq!(code, Some(ErrorCode::HostUnavailable));
+    // Several of the watch's captures fail meanwhile.
+    let waits = async { while let Ok(Some(_)) = watch.next().await {} };
+    let waits = tokio::time::timeout(Duration::from_secs(1), waits).await;
+    waits.expect_err("the watch goes on");
+
+    let _second = app().await;
+    owner.browser().watched_dialog(session, &tab).await.unwrap();
+    within("a picture from the app that came back", watch.next())
+        .await
+        .unwrap()
+        .expect("the watch goes on");
+}
+
+#[tokio::test]
 async fn a_call_the_host_never_answers_times_out() {
     let env = start().await;
     env.service

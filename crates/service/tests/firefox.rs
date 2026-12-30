@@ -1912,6 +1912,45 @@ async fn killing_firefox_ends_the_workspace_and_leaves_no_process() {
 }
 
 #[tokio::test]
+async fn a_watch_ends_with_its_firefox_and_not_with_the_session() {
+    let (service, base) = (Service::start().await, fixtures().await);
+    let mut ws = service.firefox_workspace().await;
+    let url = format!("{base}/counter.html");
+    let tab = ws.open_tab(Some(&url)).await.unwrap();
+    let owner = async || Client::connect(&service.socket, &service.owner_token()).await;
+    let mut person = owner().await.unwrap();
+    let session = person.browser().list_sessions().await.unwrap()[0]
+        .id
+        .clone();
+    let mut watch = Watch::open(owner().await.unwrap(), &session, &tab)
+        .await
+        .unwrap();
+    watch.next().await.unwrap().expect("a first picture");
+
+    kill("-KILL", firefox_of(service.hosts()[0]));
+
+    let ended = async {
+        loop {
+            match watch.next().await {
+                Ok(Some(_)) => {}
+                end => return end,
+            }
+        }
+    };
+    let ended = tokio::time::timeout(Duration::from_secs(8), ended).await;
+    let ended = ended.expect("the watch ends before the session does");
+    assert_eq!(ended.unwrap_err().code(), Some(ErrorCode::HostGone));
+    let kept = person.browser().list_sessions().await.unwrap();
+    assert_eq!(kept[0].id, session, "the session still ends");
+    let dialog = person.browser().watched_dialog(&session, &tab).await;
+    let code = dialog.unwrap_err().code();
+    assert_eq!(code, Some(ErrorCode::HostGone));
+    let again = Watch::open(owner().await.unwrap(), &session, &tab).await;
+    let code = again.err().expect("nothing left to watch").code();
+    assert_eq!(code, Some(ErrorCode::HostGone));
+}
+
+#[tokio::test]
 async fn killing_the_host_takes_firefox_with_it() {
     let (service, base) = (Service::start().await, fixtures().await);
     let mut ws = service.firefox_workspace().await;

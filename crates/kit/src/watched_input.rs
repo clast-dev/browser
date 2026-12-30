@@ -11,6 +11,14 @@ pub const SERVICE_STOPPED: &str = "The browser service stopped.";
 /// An open connection to it ended.
 pub const CONNECTION_LOST: &str = "The connection to the browser service was lost.";
 
+/// The app that shows a session's tabs is not running, or hangs.
+pub const BROWSER_AWAY: &str =
+    "This session's browser does not answer. The tab works again once it does.";
+
+/// A session's browser ended, and the session ends with it.
+pub const BROWSER_ENDED: &str =
+    "This session's browser ended. Ask the agent to open the page in a new session.";
+
 /// Why there is no owner connection to the service, for the person.
 pub fn connection_message(error: &Error) -> Option<&'static str> {
     match error {
@@ -45,6 +53,7 @@ pub fn ended_message(error: &Error) -> String {
     match error {
         Error::Service(body) => match body.code {
             ErrorCode::UnknownTab | ErrorCode::TabClosed => "The watched tab closed.".into(),
+            ErrorCode::HostGone => BROWSER_ENDED.into(),
             // A closed session's grants are gone before its watch ends.
             ErrorCode::UnknownSession | ErrorCode::Unauthorized => {
                 "The watched session ended.".into()
@@ -943,6 +952,7 @@ mod tests {
         let session = "The watched session ended.";
         assert_eq!(ended(ErrorCode::Unauthorized, "invalid token"), session);
         assert_eq!(ended(ErrorCode::UnknownSession, "no w1"), session);
+        assert_eq!(ended(ErrorCode::HostGone, "gone"), BROWSER_ENDED);
         assert_eq!(ended(ErrorCode::TabClosed, "t1"), "The watched tab closed.");
         let other = ended(ErrorCode::Engine, "no screencast");
         assert_eq!(other, "Watching stopped: no screencast");
