@@ -3,6 +3,7 @@
 
 use std::cell::Cell;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use clast_browser_sdk::{DriveInput, Endpoint, Tab};
 use gpui::{
@@ -61,6 +62,32 @@ pub(super) enum Leaving {
     Loading,
 }
 
+/// How long the field keeps an address that no load starts for. The page on
+/// show could pass for that of the address.
+const SETS_OUT_WITHIN: Duration = Duration::from_secs(5);
+
+/// A load of the shown tab that the list knows nothing of yet.
+struct SettingOut {
+    url: String,
+    /// The address of the page it leaves.
+    from: String,
+    since: Instant,
+}
+
+impl SettingOut {
+    fn new(url: &str, from: &str) -> Self {
+        Self {
+            url: url.to_owned(),
+            from: from.to_owned(),
+            since: Instant::now(),
+        }
+    }
+
+    fn is_ahead(&self, row: &TabRow) -> bool {
+        !row.loading && row.url == self.from && self.since.elapsed() < SETS_OUT_WITHIN
+    }
+}
+
 /// What the page area is for.
 pub(super) enum Showing {
     /// The start page, apart from any tab.
@@ -97,6 +124,8 @@ pub(super) struct BrowserWindow {
     /// already.
     pub(super) expecting: bool,
     pub(super) leaving: Leaving,
+    /// Where the shown tab was just sent, until the list says that it loads.
+    setting_out: Option<SettingOut>,
     /// Whether the start page was on show at the last change.
     at_home: bool,
     /// The address of the agent's tab that the field has, and whether the
@@ -272,6 +301,7 @@ impl BrowserWindow {
             wanted: None,
             expecting: false,
             leaving: Leaving::No,
+            setting_out: None,
             at_home: true,
             agent_address: None,
             address_waits: None,
@@ -667,11 +697,19 @@ impl BrowserWindow {
         let heading = self.own.read(cx).first_heading().map(str::to_owned);
         let heading =
             heading.filter(|_| !self.expecting && (failed || self.leaving == Leaving::No));
+        if switched {
+            let from = row.as_ref().map_or("", |row| &row.url);
+            let to = back.as_ref().map(|(url, _)| url);
+            self.setting_out = to.map(|to| SettingOut::new(to, from));
+        }
+        let still = |to: &SettingOut| row.as_ref().is_some_and(|row| to.is_ahead(row));
+        self.setting_out = self.setting_out.take().filter(still);
+        let going = self.setting_out.as_ref().map(|to| to.url.clone());
         first = first.or(back.and_then(|(url, going)| (!going).then_some(url)));
         self.sync_title(row.as_ref(), window);
         let url = row.as_ref().map_or("", |row| match row.url.as_str() {
             "about:blank" => heading.as_deref().unwrap_or_default(),
-            url => url,
+            url => going.as_deref().unwrap_or(url),
         });
         if failed && self.shown.is_none() {
             // The address went nowhere, so it is the person's to send again.
@@ -683,6 +721,9 @@ impl BrowserWindow {
         {
             // What the person typed for the new tab meanwhile stays.
             let replaces = switched && arrival.is_none() && !drafted;
+            // Nor does the end of the service take it away.
+            let ended = !self.own.read(cx).is_started();
+            let replaces = replaces && !(ended && self.address.read(cx).is_edited(cx));
             if replaces || self.address_waits.is_none() {
                 self.address.update(cx, |view, cx| {
                     view.sync(url, replaces, true, window, cx);
@@ -819,9 +860,6 @@ impl BrowserWindow {
             (DriveInput::Reload, Some(url)) => DriveInput::Navigate { url: url.into() },
             (input, _) => input,
         };
-        if let (DriveInput::Navigate { url }, Some(tab)) = (&input, &self.shown) {
-            self.own.update(cx, |own, _| own.sends(tab, url));
-        }
         self.send_page(input, window, cx);
         self.focus_page(window, cx);
         self.at_home = self.shows_home(cx);
@@ -834,13 +872,23 @@ impl BrowserWindow {
             DriveInput::Navigate { url } if url != "about:blank" => Leaving::Asked,
             _ => Leaving::No,
         };
+        let row = self.own.read(cx).frame().active();
+        self.setting_out = match (&input, row) {
+            (DriveInput::Navigate { url }, Some(row)) => Some(SettingOut::new(url, &row.url)),
+            _ => None,
+        };
         let running = self
             .page
             .clone()
             .filter(|page| page.read(cx).ended.is_none());
-        // A page that starts goes on from it.
-        if let (Some(tab), Some(_)) = (&self.shown, &running) {
-            self.own.update(cx, |own, _| own.end_departure(tab));
+        if let Some(tab) = &self.shown {
+            self.own.update(cx, |own, _| {
+                // A page that starts goes on from it.
+                if running.is_some() {
+                    own.end_departure(tab);
+                }
+                own.sends(tab, &input);
+            });
         }
         match running {
             Some(page) => page.update(cx, |page, cx| page.load_own(input, cx)),
@@ -919,7 +967,8 @@ impl BrowserWindow {
     }
 
     fn select(&mut self, tab: &Tab, window: &mut Window, cx: &mut Context<Self>) {
-        if self.shown.as_ref() == Some(tab) {
+        let own = self.own.read(cx);
+        if self.shown.as_ref() == Some(tab) && own.next_shown() == Some(tab) {
             self.focus_page(window, cx);
             return;
         }
@@ -955,9 +1004,9 @@ impl BrowserWindow {
             return;
         }
         let rows = self.own.read(cx).frame().tabs();
-        let at = rows
-            .iter()
-            .position(|row| Some(&row.tab) == self.shown.as_ref());
+        // Counted from the tab that the presses before this one lead to.
+        let from = self.own.read(cx).next_shown();
+        let at = rows.iter().position(|row| Some(&row.tab) == from);
         let next = match (at, rows.len()) {
             (Some(at), len) if forward => (at + 1) % len,
             (Some(at), len) => (at + len - 1) % len,
@@ -2064,6 +2113,32 @@ mod tests {
         window.change(|frame| assert!(frame.tabs.select(&Tab("t0".into()))));
         let departing = own.read_with(window.cx, |own, _| own.departing());
         assert_eq!((departing, window.loads()), (vec!["t0".into()], 0));
+        assert_eq!(window.address(), TWO, "before the browser says so");
+        // The worker tells of the switch twice.
+        window.answer(TabCommand::Select(Tab("t0".into())), None);
+        assert_eq!(window.address(), TWO, "still");
+        window.change(|frame| frame.tabs.tab_mut("t0").unwrap().loading = true);
+        window.change(|frame| frame.tabs.tab_mut("t0").unwrap().loading = false);
+        assert_eq!(window.address(), ONE, "it was stopped");
+    }
+
+    #[gpui::test]
+    fn an_entered_address_stays_until_its_load_is_known(cx: &mut TestAppContext) {
+        let mut window = open(cx, &[ONE]);
+        let title = |window: &mut Opened, title: &str| {
+            window.change(|frame| frame.tabs.tab_mut("t0").unwrap().title = title.into());
+        };
+        window.enter(TWO);
+        window.cx.simulate_keystrokes("enter");
+        title(&mut window, "Busy");
+        assert_eq!(window.address(), TWO, "the old page goes on");
+        // A page that nothing loads after does not keep it.
+        window.view.update(window.cx, |view, _| {
+            let to = view.setting_out.as_mut().unwrap();
+            to.since -= SETS_OUT_WITHIN;
+        });
+        title(&mut window, "Still here");
+        assert_eq!(window.address(), ONE);
     }
 
     #[gpui::test]
@@ -2788,8 +2863,69 @@ mod tests {
             });
             assert_eq!(window.asked.commands(), [], "{keys}");
             window.cx.simulate_keystrokes(keys);
-            assert_eq!(window.asked.commands(), [asks], "{keys}");
+            assert_eq!(window.asked.commands(), vec![asks.clone()], "{keys}");
+            // It did not work.
+            window.answer(asks, Some("No."));
         }
+    }
+
+    #[gpui::test]
+    fn quick_switches_count_from_where_the_last_one_leads(cx: &mut TestAppContext) {
+        let mut window = open(cx, &[ONE, TWO, "https://three.test/"]);
+        let select = |id: &str| TabCommand::Select(Tab(id.into()));
+        let mut switch = |keys: &str, asks: &[&str]| {
+            window.cx.simulate_keystrokes(keys);
+            let asks: Vec<_> = asks.iter().map(|id| select(id)).collect();
+            assert_eq!(window.asked.commands(), asks, "{keys}");
+            asks
+        };
+        let mut asked = switch("ctrl-tab ctrl-tab", &["t1", "t2"]);
+        asked.extend(switch("ctrl-shift-tab", &["t1"]));
+        // The first one is there, and more are to come.
+        window.change(|frame| assert!(frame.tabs.select(&Tab("t1".into()))));
+        window.answer(asked.remove(0), None);
+        window.cx.simulate_keystrokes("ctrl-tab");
+        assert_eq!(window.asked.commands(), [select("t2")]);
+        asked.push(select("t2"));
+        // A click on the tab on show counts too.
+        let row = window.cx.debug_bounds("tab-t1").unwrap().center();
+        window.cx.simulate_click(row, Modifiers::none());
+        assert_eq!(window.asked.commands(), [select("t1")]);
+        asked.push(select("t1"));
+        for command in asked {
+            let TabCommand::Select(tab) = &command else {
+                unreachable!()
+            };
+            window.change(|frame| assert!(frame.tabs.select(tab)));
+            window.answer(command, None);
+        }
+        window.cx.simulate_click(row, Modifiers::none());
+        assert_eq!(window.asked.commands(), [], "it is on show");
+        window.cx.simulate_keystrokes("ctrl-tab");
+        assert_eq!(window.asked.commands(), [select("t2")]);
+        // One of those to come closed since.
+        window.cx.simulate_keystrokes("ctrl-tab");
+        assert_eq!(window.asked.commands(), [select("t0")]);
+        window.change(|frame| frame.apply(&Event::TabClosed { tab: "t0".into() }));
+        window.cx.simulate_keystrokes("ctrl-tab");
+        assert_eq!(window.asked.commands(), [select("t1")]);
+    }
+
+    #[gpui::test]
+    fn the_worker_hears_where_the_person_sends_a_tab(cx: &mut TestAppContext) {
+        let mut window = open(cx, &[ONE]);
+        window.enter(TWO);
+        window.cx.simulate_keystrokes("enter");
+        let goes = window.asked.goes();
+        assert_eq!(goes, [("t0".to_owned(), Some(TWO.to_owned()))]);
+        window.change(|frame| frame.tabs.tab_mut("t0").unwrap().loading = true);
+        let stop = window.cx.debug_bounds("toolbar-Stop").unwrap().center();
+        window.cx.simulate_click(stop, Modifiers::none());
+        assert_eq!(window.asked.goes(), [("t0".to_owned(), None)]);
+        window.cx.simulate_keystrokes("ctrl-w");
+        window.enter(TWO);
+        window.cx.simulate_keystrokes("enter");
+        assert_eq!(window.asked.goes(), [], "a tab that closes");
     }
 
     #[gpui::test]
@@ -3878,6 +4014,29 @@ mod tests {
         assert!(window.cx.debug_bounds("notice").is_some(), "it says why");
         window.cx.simulate_keystrokes("enter");
         assert!(started(window.cx), "and is the person's to send again");
+    }
+
+    #[gpui::test]
+    fn what_the_person_types_stays_when_the_service_stops(cx: &mut TestAppContext) {
+        let mut window = open(cx, &[ONE]);
+        let own = window.view.read_with(window.cx, |view, _| view.own.clone());
+        window.enter("two.test");
+        own.update(window.cx, |own, cx| own.stop(cx));
+        window.cx.run_until_parked();
+        assert_eq!(window.address(), "two.test");
+        window.cx.simulate_keystrokes("enter");
+        assert!(own.read_with(window.cx, |own, _| own.is_started()));
+        assert_eq!(window.address(), "two.test");
+    }
+
+    #[gpui::test]
+    fn the_address_of_a_page_goes_when_the_service_stops(cx: &mut TestAppContext) {
+        let mut window = open(cx, &[ONE]);
+        assert_eq!(window.address(), ONE);
+        let own = window.view.read_with(window.cx, |view, _| view.own.clone());
+        own.update(window.cx, |own, cx| own.stop(cx));
+        window.cx.run_until_parked();
+        assert_eq!(window.address(), "");
     }
 
     /// A press on `selector` that ends after `meanwhile`.
