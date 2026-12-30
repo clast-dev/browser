@@ -431,7 +431,11 @@ async fn a_change_queued_during_a_takeover_does_not_start_after_the_hand_back() 
     };
     let calls = tokio::join!(navigate("first"), navigate("queued"), person);
     for refused in [calls.0, calls.1, calls.2] {
-        under_control(refused.unwrap().result);
+        let refused = refused.unwrap().result;
+        // #811: that event came before this answer.
+        let message = refused.as_ref().unwrap_err().to_string();
+        assert!(!message.contains("handed_back"), "{message}");
+        under_control(refused);
     }
     assert_eq!(Some(&*shared.person.tab_info(&tab).await.unwrap().url), url);
 }

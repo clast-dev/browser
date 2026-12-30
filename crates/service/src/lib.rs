@@ -923,10 +923,17 @@ impl<C> WorkspaceEntry<C> {
         tab: &str,
     ) -> Result<tokio::sync::OwnedMutexGuard<()>, ErrorBody> {
         let guard = self.holds.gate(tab).lock_owned().await;
-        // A takeover that finished while this waited.
-        self.leases.check(conn, tab)?;
+        self.check_lease(conn, tab)?;
         self.check_input(conn, tab)?;
         Ok(guard)
+    }
+
+    /// Fails under the tab's gate when another connection holds the tab, or
+    /// had it while the running call waited.
+    fn check_lease(&self, conn: u64, tab: &str) -> Result<(), ErrorBody> {
+        // First: it notes on the receipt that the call did not start.
+        clast_browser_engine::may_start().map_err(error)?;
+        self.leases.check(conn, tab)
     }
 
     /// Fails when `conn`'s input to `tab` is refused before dispatch: a
@@ -3395,7 +3402,7 @@ impl Service {
         conn: u64,
         agent: &Option<JournalAgent>,
         (id, mut op, action): (u64, Op, Option<String>),
-        (came, arrived): (Instant, Option<Result<lease::Mark, ErrorBody>>),
+        (came, arrived): (Instant, Option<lease::Mark>),
         v3_io: Option<(&mut BufReader<ReadHalf>, &mut Vec<u8>, &mut WriteHalf)>,
     ) -> std::io::Result<Option<(ServerMessage, Option<Unstarted>)>> {
         let tab = tab_of(&mut op).map(|t| canonical_tab(t));
@@ -4677,10 +4684,9 @@ impl Service {
                         return (Err(error(EngineError::UnknownTab(client))), restarted);
                     }
                     if mutates {
-                        let now = || Ok(ws.leases.mark(&client));
-                        let arrived = dispatched.arrived.clone().unwrap_or_else(now);
-                        let since = |mark| ws.leases.check_since(conn, &client, mark);
-                        if let Err(e) = arrived.clone().and_then(since) {
+                        let now = || ws.leases.arrive(conn, &client);
+                        let mut arrived = dispatched.arrived.unwrap_or_else(now);
+                        if ws.leases.check_since(conn, &client, arrived).is_err() {
                             // A tab that closed by itself, or while it was
                             // being taken, leaves its lease behind.
                             // `list_tabs` drops targets that are gone, as
@@ -4688,11 +4694,16 @@ impl Service {
                             let open = context.list_tabs().await;
                             let gone = open.is_ok_and(|tabs| tabs.iter().all(|(t, _)| t.0 != id));
                             if !gone {
-                                return (Err(e), restarted);
+                                // The hand-back can come during the list, or
+                                // a close, which ends the lease's record.
+                                let now = ws.leases.check_since(conn, &client, arrived);
+                                let closed = || error(EngineError::UnknownTab(client.clone()));
+                                return (Err(now.err().unwrap_or_else(closed)), restarted);
                             }
                             ws.leases.remove(&client);
+                            arrived = now();
                         }
-                        mark = arrived.or_else(|_| now()).ok();
+                        mark = Some(arrived);
                     }
                     if input && let Err(e) = ws.check_input(conn, &client) {
                         return (Err(e), restarted);
@@ -5153,12 +5164,9 @@ impl Service {
         };
         let untaken = {
             let (entry, client) = (entry.clone(), client.clone());
-            let now = || Ok(entry.leases.mark(&client));
-            let arrived = dispatched.arrived.clone().unwrap_or_else(now);
-            move || {
-                let mark = arrived.clone()?;
-                entry.leases.check_since(conn, &client, mark)
-            }
+            let now = || entry.leases.arrive(conn, &client);
+            let arrived = dispatched.arrived.unwrap_or_else(now);
+            move || entry.leases.check_since(conn, &client, arrived)
         };
         // Input steps also wait for a hold or a picker, as direct
         // calls do; reads and navigation do not.
@@ -5472,14 +5480,14 @@ impl Service {
                 let tab = TabId(tab);
                 let gate = entry.holds.gate(&client);
                 let _gate = gate.lock().await;
-                entry.leases.check(conn, &client)?;
+                entry.check_lease(conn, &client)?;
                 let timeout =
                     Duration::from_millis(timeout_ms.unwrap_or(PAGE_SCRIPT_DEFAULT_TIMEOUT_MS));
                 let call = ws.run_page_script(&tab, &source.0, timeout);
                 let Some(done) = entry.holds.gestures.run(&client, call).await else {
                     // Finish any renderer interruption before the person can drive it.
                     let _ = ws.wait_page_script_idle(&tab).await;
-                    return Err(lease::under_control(&client).into());
+                    return Err(lease::interrupted(&client).into());
                 };
                 let (url, value) = done.map_err(fail)?;
                 let passwords = ws.typed_passwords(&tab).await.map_err(fail)?;
@@ -5892,11 +5900,7 @@ impl Service {
             }
             Op::KeyDown { tab, key } => {
                 let client = client_tab(tab.clone(), epoch);
-                let gate = entry.holds.gate(&client);
-                let _gate = gate.lock().await;
-                // A takeover or pick that finished while this waited.
-                entry.leases.check(conn, &client)?;
-                entry.check_input(conn, &client)?;
+                let _gate = entry.input_gate(conn, &client).await?;
                 let held = entry.holds.claim(conn, &client, &key)?;
                 if let Err(e) = ws.key_down(&TabId(tab), &held).await {
                     entry.holds.forget(&client, &held);
@@ -5907,10 +5911,7 @@ impl Service {
             }
             Op::KeyUp { tab, key } => {
                 let client = client_tab(tab.clone(), epoch);
-                let gate = entry.holds.gate(&client);
-                let _gate = gate.lock().await;
-                entry.leases.check(conn, &client)?;
-                entry.check_input(conn, &client)?;
+                let _gate = entry.input_gate(conn, &client).await?;
                 let held = entry.holds.find(conn, &client, &key)?;
                 ws.key_up(&TabId(tab), &held).await.map_err(fail)?;
                 entry.holds.forget(&client, &held);
@@ -6141,14 +6142,17 @@ impl Service {
                 let _taking_over = entry.taking_over.read().await;
                 // A drag stops after its event in flight, unless a start
                 // that is refused below would be what stopped it: a second
-                // pick, or one a takeover that finished meanwhile refuses.
-                let goes_ahead = entry.leases.check(conn, &client).is_ok()
+                // pick, or one a takeover meanwhile refuses.
+                let now = || entry.leases.arrive(conn, &client);
+                let arrived = dispatched.arrived.unwrap_or_else(now);
+                let goes_ahead = entry.check_lease(conn, &client).is_ok()
                     && !entry.events.pickers.is_armed(&client);
                 let _stopping = goes_ahead.then(|| entry.holds.gestures.stop(&client));
                 let gate = entry.holds.gate(&client);
                 let _gate = gate.lock().await;
-                // A takeover that finished while this waited.
-                entry.leases.check(conn, &client)?;
+                // Not `check_lease`: its receipt would say that nothing
+                // happened, also when this stopped a drag.
+                entry.leases.check_since(conn, &client, arrived)?;
                 // A running pick refuses a second start, as the engine
                 // would, before anyone's keys are released.
                 if entry.events.pickers.is_armed(&client) {
@@ -6186,7 +6190,7 @@ impl Service {
                 // this one ends is not disarmed with it.
                 let gate = entry.holds.gate(&client);
                 let _gate = gate.lock().await;
-                entry.leases.check(conn, &client)?;
+                entry.check_lease(conn, &client)?;
                 cancel_pick(entry, ws.as_ref(), &TabId(tab), &client)
                     .await
                     .map_err(fail)?;
@@ -8445,7 +8449,7 @@ impl Service {
         grant: &Grant<Ctx<DynContext>>,
         conn: u64,
         op: &Op,
-    ) -> Option<Result<lease::Mark, ErrorBody>> {
+    ) -> Option<lease::Mark> {
         let (
             Grant::Owner,
             Op::RunSaved {
@@ -10521,6 +10525,7 @@ async fn take_tab<C: Context>(
     release_locked(entry, Some((ws, raw.clone())), &client, holds::Only::Any).await;
     // Free records of tabs that are gone (closed by the page, or in an
     // earlier browser) go, so they never pile up.
+    let listed = entry.leases.latest();
     let open: HashSet<String> = ws
         .list_tabs()
         .await
@@ -10528,7 +10533,7 @@ async fn take_tab<C: Context>(
         .into_iter()
         .map(|(t, _)| client_tab(t.0, epoch))
         .collect();
-    entry.leases.prune(|t| open.contains(t));
+    entry.leases.prune(listed, |t| open.contains(t));
     if !open.contains(&client) {
         return Err(fail(EngineError::UnknownTab(client.clone())));
     }
@@ -11937,7 +11942,7 @@ pub(crate) struct Dispatch {
     came: Option<Instant>,
     /// What [`arrival`] found: a takeover then or later refuses a change that
     /// has not started, and stops a workflow, also once it ended.
-    arrived: Option<Result<lease::Mark, ErrorBody>>,
+    arrived: Option<lease::Mark>,
     described: std::sync::Mutex<Option<clast_browser_engine::Described>>,
     /// The origin of the frame document the target is in, if it is in one.
     frame: std::sync::Mutex<Option<String>>,
@@ -11991,20 +11996,18 @@ async fn certificate_hosts(
     Ok(Reply::CertificateHosts(hosts))
 }
 
-/// The takeovers so far of the tab `op` names, for a call of `conn` that
-/// arrives, or its refusal if another connection holds the tab: a call that
-/// then queues must not start once the tab is handed back.
-fn arrival<C>(grant: &Grant<C>, conn: u64, op: &mut Op) -> Option<Result<lease::Mark, ErrorBody>> {
+/// The mark of the tab `op` names, for a call of `conn` that arrives: one
+/// that another connection's takeover meets, now or while the call queues,
+/// must not start once the tab is handed back.
+fn arrival<C>(grant: &Grant<C>, conn: u64, op: &mut Op) -> Option<lease::Mark> {
     match (grant, tab_of(op)) {
         (Grant::Workspace(w, _), Some(tab)) => Some(arrival_in(w, conn, tab)),
         _ => None,
     }
 }
 
-fn arrival_in<C>(ws: &WorkspaceEntry<C>, conn: u64, tab: &str) -> Result<lease::Mark, ErrorBody> {
-    let tab = canonical_tab(tab);
-    let mark = ws.leases.mark(&tab);
-    ws.leases.check(conn, &tab).map(|()| mark)
+fn arrival_in<C>(ws: &WorkspaceEntry<C>, conn: u64, tab: &str) -> lease::Mark {
+    ws.leases.arrive(conn, &canonical_tab(tab))
 }
 
 /// The tab an operation names.
