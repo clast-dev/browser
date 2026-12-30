@@ -161,6 +161,17 @@ impl Client {
     }
 }
 
+/// Whether the service does not know the operation `name`, as each of the two
+/// protocols says it.
+fn is_unknown(error: &Error, name: &str) -> bool {
+    let (Error::Rejected(body) | Error::Service(body)) = error else {
+        return false;
+    };
+    body.code == ErrorCode::BadRequest
+        && (body.message == "unknown or malformed operation"
+            || body.message.contains(&format!("unknown variant `{name}`")))
+}
+
 /// Acts for the person; from [`Client::browser`]. Each call uses the handle
 /// up: `client.browser().issue_grant(..)`.
 pub struct Browser<'a>(&'a mut Client);
@@ -202,13 +213,7 @@ impl Browser<'_> {
                 host_token,
             }),
             Ok(other) => Err(unexpected(other)),
-            // How the two protocols answer an operation they do not know.
-            Err(Error::Rejected(body) | Error::Service(body))
-                if body.code == ErrorCode::BadRequest
-                    && (body.message == "unknown or malformed operation"
-                        || (body.message)
-                            .contains("unknown variant `create_person_workspace`")) =>
-            {
+            Err(error) if is_unknown(&error, "create_person_workspace") => {
                 Err(Error::Service(ErrorBody {
                     code: ErrorCode::Unsupported,
                     message: "the running browser service is too old to keep the person's sign-ins"
@@ -216,6 +221,26 @@ impl Browser<'_> {
                 }))
             }
             Err(error) => Err(error),
+        }
+    }
+
+    /// Host only: sends `tab` to `url`, an HTTP or HTTPS address or
+    /// `about:blank`, without driving it and without waiting for its page.
+    /// [`ErrorCode::UnderHumanControl`](crate::ErrorCode::UnderHumanControl)
+    /// means that the browser was not told to go there. A service from before
+    /// it answers [`ErrorCode::Unsupported`](crate::ErrorCode::Unsupported),
+    /// and the oldest close the connection with that.
+    pub async fn start_load(self, tab: &Tab, url: &str) -> Result<()> {
+        let op = Op::StartLoad {
+            tab: tab.0.clone(),
+            url: url.to_owned(),
+        };
+        match self.0.done(op).await {
+            Err(error) if is_unknown(&error, "start_load") => Err(Error::Service(ErrorBody {
+                code: ErrorCode::Unsupported,
+                message: "the running browser service is too old to start a load".into(),
+            })),
+            sent => sent,
         }
     }
 

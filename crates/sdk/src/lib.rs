@@ -3293,6 +3293,36 @@ mod tests {
         }
     }
 
+    /// #1092: an app then sends the tab there with a call that waits.
+    #[cfg(feature = "browser")]
+    #[tokio::test]
+    async fn an_old_service_does_not_support_a_load_that_only_starts() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("old.sock");
+        let listener = clast_browser_os::local::Listener::bind(&socket).unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read, mut write) = stream.into_split();
+            let mut lines = BufReader::new(read).lines();
+            let rejected = ServerMessage::Rejected {
+                error: ErrorBody {
+                    code: ErrorCode::BadRequest,
+                    message: "unknown variant `start_load`, expected one of `x`".into(),
+                },
+            };
+            for message in [ServerMessage::Welcome { role: Role::Owner }, rejected] {
+                lines.next_line().await.unwrap().unwrap();
+                let line = format!("{}\n", serde_json::to_string(&message).unwrap());
+                write.write_all(line.as_bytes()).await.unwrap();
+            }
+        });
+        let mut client = Client::connect(&socket, "host").await.unwrap();
+        let tab = Tab("t1".into());
+        let refused = client.browser().start_load(&tab, "http://a/").await;
+        assert_eq!(refused.unwrap_err().code(), Some(ErrorCode::Unsupported));
+        server.await.unwrap();
+    }
+
     /// #21: a service from before own spaces ignores `own_space` and would
     /// let the agent into the person's window, so no request reaches it.
     #[cfg(feature = "browser")]
