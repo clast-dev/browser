@@ -4254,6 +4254,7 @@ impl Service {
         let host_only = matches!(
             op,
             Op::Takeover { .. }
+                | Op::StartLoad { .. }
                 | Op::SetJoinable { .. }
                 | Op::Focused
                 | Op::AnswerJoin { .. }
@@ -4621,7 +4622,8 @@ impl Service {
             ws.leases.remove(&tab);
             return (Err(error(EngineError::UnknownTab(tab))), restarted);
         }
-        let mutates = lease::mutates(&op) || matches!(op, Op::RunPageScript { .. });
+        let mutates =
+            lease::mutates(&op) || matches!(op, Op::RunPageScript { .. } | Op::StartLoad { .. });
         // A dialog refuses every change but its answer, a tab's close and the
         // end of a pick, whose holder keeps the others from answering.
         // A workflow is refused whole: it would stop at its first step.
@@ -5418,6 +5420,11 @@ impl Service {
             }
             Op::Navigate { tab, url } => {
                 ws.navigate(&TabId(tab), &url).await.map_err(fail)?;
+                Ok(Reply::Done)
+            }
+            Op::StartLoad { tab, url } => {
+                let input = drive_input(&DriveInput::Navigate { url })?;
+                ws.drive(&TabId(tab), &input).await.map_err(fail)?;
                 Ok(Reply::Done)
             }
             Op::SetViewport { tab, viewport } => {
@@ -11970,6 +11977,7 @@ fn tab_of(op: &mut Op) -> Option<&mut String> {
         Op::TabInfo { tab }
         | Op::CloseTab { tab }
         | Op::Navigate { tab, .. }
+        | Op::StartLoad { tab, .. }
         | Op::SetViewport { tab, .. }
         | Op::EmulateMedia { tab, .. }
         | Op::RunPageScript { tab, .. }
@@ -12123,6 +12131,7 @@ fn tab_of(op: &mut Op) -> Option<&mut String> {
 fn needs_page(op: &Op) -> Option<&str> {
     match op {
         Op::Navigate { tab, .. }
+        | Op::StartLoad { tab, .. }
         | Op::SetViewport { tab, .. }
         | Op::EmulateMedia { tab, .. }
         | Op::RunPageScript { tab, .. }
@@ -12367,7 +12376,10 @@ fn capability(op: &Op) -> Option<Capability> {
         Op::Subscribe | Op::NoteClaims { .. } => Capability::Events,
         Op::Takeover { .. } | Op::HandBack { .. } => Capability::Takeover,
         // An engine that drives but reports no dialogs answers with none.
-        Op::Drive { .. } | Op::DriveEnd { .. } | Op::WatchedDialog { .. } => Capability::Drive,
+        Op::Drive { .. }
+        | Op::DriveEnd { .. }
+        | Op::WatchedDialog { .. }
+        | Op::StartLoad { .. } => Capability::Drive,
         Op::Navigate { .. } => Capability::Navigate,
         Op::SetViewport { .. } => Capability::SetViewport,
         Op::EmulateMedia { .. } => Capability::EmulateMedia,

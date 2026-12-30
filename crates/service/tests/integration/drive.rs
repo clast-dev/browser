@@ -21,6 +21,7 @@ struct Env {
     socket: std::path::PathBuf,
     owner: String,
     token: String,
+    host: String,
     session: String,
     tab: Tab,
     _dir: tempfile::TempDir,
@@ -47,6 +48,7 @@ async fn start() -> Env {
         socket,
         owner,
         token: grant.token,
+        host: grant.host_token,
         session: grant.workspace,
         tab,
         _dir: dir,
@@ -789,6 +791,44 @@ async fn an_address_takes_the_tab_unless_it_is_no_web_page() {
         .unwrap();
     let refused = agent.navigate(&env.tab, "http://fixture.test/d").await;
     assert_eq!(code(refused), Some(ErrorCode::UnderHumanControl));
+}
+
+// #1092: an app sends one of its person's tabs on while they drive another.
+#[tokio::test]
+async fn a_host_starts_a_load_in_a_tab_that_nobody_drives() {
+    let env = start().await;
+    let (mut agent, mut driver) = (env.agent().await, env.owner().await);
+    let mut host = Client::connect(&env.socket, &env.host).await.unwrap();
+    let shown = agent.open_tab(None).await.unwrap();
+    let go = "http://fixture.test/never";
+    let drive = async |driver: &mut Client, tab: &Tab| {
+        let input = DriveInput::Reload;
+        let driven = driver.browser().drive(&env.session, tab, input).await;
+        driven.unwrap();
+    };
+
+    drive(&mut driver, &shown).await;
+    host.browser().start_load(&env.tab, go).await.unwrap();
+    let sent = [format!("drive_navigate {} {go}", env.tab.0)];
+    assert_eq!(env.lines("drive_navigate"), sent);
+    let watched = driver.browser().watched_dialog(&env.session, &shown).await;
+    assert!(watched.unwrap().driving, "the person keeps the other tab");
+    agent
+        .navigate(&env.tab, "http://fixture.test/b")
+        .await
+        .unwrap();
+
+    let refused = agent.browser().start_load(&env.tab, go).await;
+    assert_eq!(code(refused), Some(ErrorCode::Forbidden));
+    let refused = host
+        .browser()
+        .start_load(&env.tab, "file:///etc/passwd")
+        .await;
+    assert_eq!(code(refused), Some(ErrorCode::BadRequest));
+    drive(&mut driver, &env.tab).await;
+    let refused = host.browser().start_load(&env.tab, go).await;
+    assert_eq!(code(refused), Some(ErrorCode::UnderHumanControl));
+    assert_eq!(env.lines("drive_navigate"), sent, "a refusal sends nothing");
 }
 
 // #14: typing, shortcuts and the clipboard in a driven tab.

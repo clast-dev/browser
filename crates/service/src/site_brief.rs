@@ -101,7 +101,7 @@ pub(super) fn action_kind(op: &Op) -> Option<&'static str> {
     Some(match op {
         Op::OpenTab { .. } => "open",
         Op::CloseTab { .. } => "close",
-        Op::Navigate { .. } => "navigate",
+        Op::Navigate { .. } | Op::StartLoad { .. } => "navigate",
         Op::SetViewport { .. } => "set_viewport",
         Op::EmulateMedia { .. } => "emulate_media",
         Op::RunPageScript { .. } => "run_page_script",
