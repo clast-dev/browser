@@ -395,7 +395,7 @@ pub(super) struct Files {
     /// Has the keys while the system's dialog opens and is up: what the person
     /// types for it is for nothing in the window.
     waits: FocusHandle,
-    /// An answer left a dialog up, and [`Self::waits`] has yet to get the keys.
+    /// An answer opens a dialog, and [`Self::waits`] has yet to get the keys.
     wants_keys: bool,
 }
 
@@ -523,8 +523,8 @@ impl Files {
         });
     }
 
-    /// Whether a dialog that an answer opened, or left up, has yet to get the
-    /// keys, for [`Self::hold_keys`]. It says so once.
+    /// Whether an answer opens a dialog that the keys have to wait for, with
+    /// [`Self::hold_keys`]. It says so once.
     pub fn wants_keys(&mut self) -> bool {
         std::mem::take(&mut self.wants_keys) && self.awaits_dialog()
     }
@@ -864,6 +864,7 @@ impl Files {
         id: u64,
         click: &ClickEvent,
         act: fn(&mut Self, u64, &mut Context<Self>),
+        window: &Window,
         cx: &mut Context<Self>,
     ) {
         let by_key = matches!(click, ClickEvent::Keyboard(_));
@@ -878,18 +879,20 @@ impl Files {
         };
         if click.click_count() < 2 && self.front_since.is_some_and(meant) {
             act(self, id, cx);
-            self.answered(cx);
+            let opened = |item: &mut Item| item.state == State::Dialog { over: None };
+            self.wants_keys = self.item(id).is_some_and(opened);
+            self.answered(window, cx);
         }
     }
 
-    /// The person is done with the card. The keys wait for a dialog to close.
-    fn answered(&mut self, cx: &mut Context<Self>) {
-        if self.awaits_dialog() {
-            self.wants_keys = true;
-            cx.notify();
-        } else {
+    /// The person is done with the card. Keys that wait for a dialog to close
+    /// go on waiting.
+    fn answered(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let waits = self.waits.is_focused(window) && self.awaits_dialog();
+        if !self.wants_keys && !waits {
             cx.emit(Answered);
         }
+        cx.notify();
     }
 
     /// The buttons under a question.
@@ -912,7 +915,9 @@ impl Files {
                 .small()
                 .label(label)
                 .disabled(!enabled)
-                .on_click(cx.listener(move |files, click, _, cx| files.choose(id, click, act, cx)))
+                .on_click(cx.listener(move |files, click, window, cx| {
+                    files.choose(id, click, act, window, cx);
+                }))
         };
         let buttons = match &item.want {
             AppWant::Files { multiple } => {
@@ -1189,9 +1194,9 @@ impl Render for Files {
             .xsmall()
             .icon(IconName::Close)
             .accessibility_label("Close message")
-            .on_click(cx.listener(move |files, _, _, cx| {
+            .on_click(cx.listener(move |files, _, window, cx| {
                 files.dismiss(id, cx);
-                files.answered(cx);
+                files.answered(window, cx);
             }));
         // The text gives way, so the smallest window keeps the buttons.
         let line = div()
@@ -1260,10 +1265,10 @@ impl Render for Files {
                     .track_focus(&self.stops[1])
                     .small()
                     .label("Show in Folder")
-                    .on_click(cx.listener(move |files, click, _, cx| {
+                    .on_click(cx.listener(move |files, click, window, cx| {
                         cx.reveal_path(&path);
                         if matches!(click, ClickEvent::Keyboard(_)) {
-                            files.answered(cx);
+                            files.answered(window, cx);
                         }
                     }));
                 // Not where Save was: a second click would press it.

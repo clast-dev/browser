@@ -134,6 +134,9 @@ pub(super) struct BrowserWindow {
     /// The keys went from the address to a card. What the person typed waits there
     /// for the way back, with the engine they chose for it.
     address_waits: Option<Option<Prefix>>,
+    /// The tab the person switched to from a card, whose page gets the keys once
+    /// it is on show.
+    leaves_card_for: Option<Tab>,
     /// Why what the person entered went nowhere.
     error: Option<SharedString>,
     /// The text that error is about.
@@ -308,6 +311,7 @@ impl BrowserWindow {
             at_home: true,
             agent_address: None,
             address_waits: None,
+            leaves_card_for: None,
             error: None,
             refused: SharedString::default(),
             area: Rc::default(),
@@ -718,7 +722,9 @@ impl BrowserWindow {
         if failed && self.shown.is_none() {
             // The address went nowhere, so it is the person's to send again.
             self.address.update(cx, |view, _| view.submitted(""));
-            self.focus_address(false, window, cx);
+            if !self.card_has_keys(window, cx) {
+                self.focus_address(false, window, cx);
+            }
         } else if first.is_none()
             && !self.expecting
             && (self.leaving == Leaving::No || heading.is_some())
@@ -754,9 +760,11 @@ impl BrowserWindow {
                 self.focus_page(window, cx);
             }
         }
-        // The person who switched is not at a card any more. A tab that a page
-        // opened takes the keys from none.
-        let keeps = drafted || self.card_has_keys(window, cx);
+        // A tab that a page opened takes the keys from no card.
+        let chosen = (self.leaves_card_for.take_if(|_| switched))
+            .map(|tab| self.own.read(cx).current(&tab))
+            .is_some_and(|tab| self.shown == Some(tab));
+        let keeps = drafted || !chosen && self.card_has_keys(window, cx);
         if switched && arrival.is_none() && !self.expecting && !keeps {
             self.focus_page(window, cx);
         } else if self.shows_home(cx) && self.page_has_keys(window, cx) {
@@ -1003,9 +1011,7 @@ impl BrowserWindow {
         if self.own.read(cx).is_saved(tab) {
             self.wanted = Some(tab.clone());
         }
-        if self.card_has_keys(window, cx) {
-            self.focus_page(window, cx);
-        }
+        self.leaves_card_for = self.card_has_keys(window, cx).then(|| tab.clone());
         let select = TabCommand::Select(tab.clone());
         self.own.update(cx, |own, cx| own.control(select, cx));
     }
@@ -3696,6 +3702,33 @@ mod tests {
             window.cx.run_until_parked();
             assert_eq!(has(&mut window), there, "{goes}");
         }
+
+        // Nor does another answer bring them back to the dialog.
+        window.click("file-save-as");
+        press_keys(window.cx, "ctrl-l");
+        window.click("file-no");
+        assert!(window.page_has_keys());
+    }
+
+    #[gpui::test]
+    fn the_end_of_the_service_leaves_the_keys_to_a_dialog(cx: &mut TestAppContext) {
+        let mut window = open(cx, &[ONE]);
+        window.activate();
+        let (own, files) = window
+            .view
+            .read_with(window.cx, |view, _| (view.own.clone(), view.files.clone()));
+        window.hear(&files, asks_to_save(1, "t0"));
+        press_keys(window.cx, "ctrl-t");
+        window.click("file-save-as");
+        own.update(window.cx, |own, cx| own.stop(cx));
+        window.cx.run_until_parked();
+        #[cfg(not(windows))]
+        {
+            assert!(window.card_has_keys(&files), "the dialog is still up");
+            window.cx.simulate_new_path_selection(|_| None);
+            window.cx.run_until_parked();
+        }
+        assert!(window.address_has_keys());
     }
 
     #[gpui::test]
@@ -3766,7 +3799,9 @@ mod tests {
             }
             let to = Tab(if by_key { "t0" } else { "t1" }.into());
             let select = TabCommand::Select(to.clone());
-            assert_eq!(window.asked.commands(), [select.clone()]);
+            assert_eq!(window.asked.commands(), std::slice::from_ref(&select));
+            // A press already took them to the list.
+            assert_eq!(window.card_has_keys(&files), by_key, "not on show yet");
             window.change(|frame| assert!(frame.tabs.select(&to)));
             window.answer(select, None);
             assert!(window.page_has_keys(), "{by_key}");
