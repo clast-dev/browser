@@ -1,14 +1,26 @@
 //! Page scripts behind a person's input ([`crate::DriveInput`]), for the
 //! engines that run them in an isolated world.
 
-/// Called in an isolated world with the payload: sends the focused element,
-/// inside open shadow roots and same-origin frames too, a cancelable
-/// `paste` event that carries it as `text/plain`. `insert` unless the page
-/// cancelled it. A focused cross-origin frame, which this world cannot
+/// Called in an isolated world with an element and the payload: sends the
+/// element a cancelable `paste` event that carries it as `text/plain`.
+/// `insert` unless the page cancelled it.
+pub const SEND_PASTE: &str = "(target, text) => {
+    const view = target.ownerDocument.defaultView;
+    const clipboardData = new view.DataTransfer();
+    clipboardData.setData('text/plain', text);
+    const event = new view.ClipboardEvent('paste', {
+        clipboardData, bubbles: true, cancelable: true, composed: true,
+    });
+    return target.dispatchEvent(event) ? 'insert' : 'cancelled';
+}";
+
+/// Called in an isolated world with the payload and [`SEND_PASTE`]: sends it
+/// to the focused element, inside open shadow roots and same-origin frames
+/// too. A focused cross-origin frame, which this world cannot
 /// reach, gets no event: dispatched on its frame element, the payload
 /// would reach the parent document, a different origin. The text is still
 /// inserted where the focus is.
-pub const PASTE_EVENT: &str = "(text) => {
+pub const PASTE_EVENT: &str = "(text, send) => {
     let doc = document;
     let target = doc.activeElement ?? doc.body ?? doc.documentElement;
     for (;;) {
@@ -22,13 +34,7 @@ pub const PASTE_EVENT: &str = "(text) => {
             break;
         }
     }
-    const view = doc.defaultView;
-    const clipboardData = new view.DataTransfer();
-    clipboardData.setData('text/plain', text);
-    const event = new view.ClipboardEvent('paste', {
-        clipboardData, bubbles: true, cancelable: true, composed: true,
-    });
-    return target.dispatchEvent(event) ? 'insert' : 'cancelled';
+    return send(target, text);
 }";
 
 /// The CSS cursor under a point, as a browser would show it, called with
