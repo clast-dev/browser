@@ -112,7 +112,7 @@ a row of icons, and the robot opens the agents' sessions.
 | Go somewhere | Type an address or a search, or pick a suggestion with the arrows and Enter or with the pointer. Once you have opened a tab, the start page lists the dev servers on this computer. |
 | Search a site directly | Add a search engine and a keyword in **Settings → Search**, then type the keyword and the query. |
 | Save a download or choose a file | A card at the top right of the page asks. **Save** puts the file in your Downloads folder, under a new name if the name is taken, and **Save As…** lets you choose where it goes. A page that asks for a file opens the system's dialog in the tab you see. For another tab, choose **Choose File…** on the card. |
-| Answer such a card with the keyboard | Press F6: the keys go to the card. Tab goes through its buttons, Enter presses one, and F6 goes back. It works in an agent's tab, too. |
+| Answer such a card with the keyboard | Press F6: the keys go to the card. Tab goes through its buttons, Enter presses one, and F6 goes back. It works in an agent's tab, too. After **Save As…** or **Choose File…** the window ignores what you type until the system's dialog closes. If none comes up, press F6 or click elsewhere to go on typing there. |
 | Use the keyboard | Ctrl+T and Ctrl+W open and close a tab, Ctrl+Tab and Ctrl+Shift+Tab switch. Ctrl+L goes to the address, Alt+Left and Alt+Right through the history, and F5 or Ctrl+R reloads. |
 | Open a link in another tab | Ctrl+click or middle-click it: the tab waits behind the one you see. Shift+click or Ctrl+Shift+click shows it at once. |
 
