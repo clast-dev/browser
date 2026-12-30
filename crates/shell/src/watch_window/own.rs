@@ -25,7 +25,7 @@ use tokio::task::JoinSet;
 use tokio::time::{Instant, timeout};
 
 use super::files::{self, Answer, Files, News};
-use super::saved_tabs::{SavedTab, SavedTabs, Saver, is_saved, unsaved};
+use super::saved_tabs::{SavedTab, SavedTabs, Saver, is_saved, unread, unsaved};
 use super::session_list::{NO_ANSWER, failure};
 use crate::sessions::SessionKey;
 use crate::{Action, ActionError, Frame, Session, SessionEvent, TabCommand, TabRow};
@@ -34,6 +34,8 @@ use crate::{Action, ActionError, Frame, Session, SessionEvent, TabCommand, TabRo
 const START_WITHIN: Duration = Duration::from_secs(30);
 /// How long the service may take to end the workspace.
 const END_WITHIN: Duration = Duration::from_secs(3);
+/// How long the service may take for a workspace once the app quits.
+const HANGS_AFTER: Duration = Duration::from_secs(1);
 /// How long closing a tab waits for the window to let go of it.
 const RELEASED_WITHIN: Duration = Duration::from_secs(3);
 /// How long the first tab waits for the service to download Chromium.
@@ -424,7 +426,12 @@ impl OwnTabs {
 
     fn read_saved(&mut self) {
         let dir = self.endpoint.state_dir.as_deref();
-        let saved = dir.map(SavedTabs::read).unwrap_or_default();
+        let saved = dir.map(SavedTabs::read).transpose();
+        let saved = saved.unwrap_or_else(|error| {
+            self.unsaved = Some(unread(&error));
+            None
+        });
+        let saved = saved.unwrap_or_default();
         self.saved_shown = saved.shown;
         self.saved = saved.tabs.into_iter().map(saved_row).collect();
     }
@@ -616,8 +623,11 @@ impl OwnTabs {
         self.error.as_deref().or(self.unsaved.as_deref())
     }
 
+    /// Takes away what [`Self::error`] says.
     pub fn clear_error(&mut self, cx: &mut Context<Self>) {
-        (self.error, self.unsaved) = (None, None);
+        if self.error.take().is_none() {
+            self.unsaved = None;
+        }
         cx.notify();
     }
 
@@ -831,8 +841,18 @@ async fn serve(
         None => None,
     };
     // Without the lock another app can have them.
-    let dir = endpoint.state_dir.as_deref().filter(|_| kept.is_some());
-    let mut last = dir.map(SavedTabs::read).unwrap_or_default();
+    let mut dir = endpoint.state_dir.as_deref().filter(|_| kept.is_some());
+    let last = match dir.map(SavedTabs::read).transpose() {
+        Err(error) if shown.is_some() => return Err(unread(&error)),
+        Err(error) => {
+            // What it has may come back another time.
+            tell.send(Told::Unsaved(Some(unread(&error)))).ok();
+            dir = None;
+            None
+        }
+        Ok(last) => last,
+    };
+    let mut last = last.unwrap_or_default();
     if let Some(tab) = &shown {
         let at = last.tabs.iter().position(|saved| saved.id == tab.0);
         last.shown = at.ok_or(CLOSED_ELSEWHERE)?;
@@ -842,14 +862,22 @@ async fn serve(
     }
     let why = |error: Error| failure(&error, &endpoint);
     let making = MAKING.lock().await;
-    let (own, person) = make(&endpoint).await.map_err(why)?;
+    let Some(made) = unless_quit(tell, make(&endpoint)).await else {
+        return Ok(());
+    };
+    let (own, person) = made.map_err(why)?;
     if let Some(kept) = &mut kept {
         kept.write(&own);
     }
     hide(&own);
     drop(making);
     // Before the first tab: a page asks nobody while no app is there.
-    let app = files::attach(&person, &own.id).await;
+    let Some(app) = unless_quit(tell, files::attach(&person, &own.id)).await else {
+        if let Some(kept) = &mut kept {
+            kept.end(&endpoint).await;
+        }
+        return Ok(());
+    };
     let (hear, news) = mpsc::unbounded_channel();
     let hear = |news| drop(hear.send(news));
     tell.send(Told::Ready(own.id.clone(), person.clone())).ok();
@@ -879,6 +907,21 @@ async fn serve(
         ActionError::Sdk(error) => failure(&error, &endpoint),
         error => error.to_string(),
     })
+}
+
+/// What `work` comes to. `None` when it still hangs a moment after the app
+/// quit: what the person closed is yet to be written then.
+async fn unless_quit<T>(
+    tell: &mpsc::UnboundedSender<Told>,
+    work: impl Future<Output = T>,
+) -> Option<T> {
+    tokio::select! {
+        done = work => Some(done),
+        () = async {
+            tell.closed().await;
+            tokio::time::sleep(HANGS_AFTER).await;
+        } => None,
+    }
 }
 
 /// A new workspace, and how to act in it for the person. It has what they
@@ -935,7 +978,7 @@ async fn forget_tab(dir: &Path, id: &str) -> Result<(), String> {
     let kept = Kept::take_soon(dir).await;
     let kept = kept.map_err(|error| unsaved(&error))?;
     let _kept = kept.ok_or(OTHER_APP)?;
-    let mut saved = SavedTabs::read(dir);
+    let mut saved = SavedTabs::read(dir).map_err(|error| unread(&error))?;
     saved.remove(id);
     saved.write(dir).map_err(|error| unsaved(&error))
 }
@@ -1050,6 +1093,7 @@ async fn run(
         .map(|(tab, saved)| (Tab(saved.id.clone()), tab.clone()))
         .collect();
     tell.send(Told::Reopened(reopened.clone())).ok();
+    saver.reopens(reopened.clone());
     let current = |tab: Tab| reopened.get(&tab).cloned().unwrap_or(tab);
     let mut unloaded: HashMap<_, _> = open
         .into_iter()
@@ -1320,8 +1364,13 @@ fn readable(
             .get(&row.tab.0)
             .filter(|_| row.url == "about:blank")
         {
-            row.url.clone_from(&saved.url);
-            row.title.clone_from(&saved.title);
+            // The person may have sent it somewhere else since.
+            let goes = started.get(&row.tab.0).filter(|_| row.loading);
+            let goes = goes.filter(|url| !matches!(url.as_str(), "about:blank"));
+            row.url.clone_from(goes.unwrap_or(&saved.url));
+            if row.url == saved.url {
+                row.title.clone_from(&saved.title);
+            }
         } else if is_error_page(&row.url) {
             row.url = started.get(&row.tab.0).cloned().unwrap_or_default();
             row.title = "Page did not load".into();
@@ -1607,6 +1656,10 @@ impl OwnTabs {
         self.take(told, cx);
     }
 
+    pub(super) fn cannot_save(&mut self, cx: &mut Context<Self>) {
+        self.take(Told::Unsaved(Some("No room.".into())), cx);
+    }
+
     pub(super) fn starts(&mut self, tab: &str, url: &str, cx: &mut Context<Self>) {
         self.take(Told::Started(tab.into(), url.into()), cx);
     }
@@ -1674,6 +1727,33 @@ pub(super) mod tests {
                 .iter()
                 .all(|row| row.navigation_error.is_some())
         );
+    }
+
+    #[test]
+    fn a_tab_from_the_last_time_shows_where_it_goes_until_it_has_a_page() {
+        let mut frame = Frame::default();
+        frame.opened(Tab("t1".into()));
+        let saved = SavedTab {
+            url: "https://one.test/".into(),
+            title: "One".into(),
+            ..SavedTab::default()
+        };
+        let unloaded = HashMap::from([("t1".to_owned(), saved)]);
+        let shown = |frame: &Frame, started: &str| {
+            let started = HashMap::from([("t1".to_owned(), started.to_owned())]);
+            let frame = readable(frame.clone(), &started, &unloaded);
+            (frame.tabs()[0].url.clone(), frame.tabs()[0].title.clone())
+        };
+        let one = ("https://one.test/".to_owned(), "One".to_owned());
+        assert_eq!(shown(&frame, "about:blank"), one);
+        frame.tabs.tab_mut("t1").unwrap().loading = true;
+        assert_eq!(shown(&frame, "about:blank"), one);
+        assert_eq!(shown(&frame, "https://one.test/"), one);
+        let two = "https://two.test/";
+        assert_eq!(shown(&frame, two), (two.into(), String::new()));
+        // It answered with a file.
+        frame.tabs.tab_mut("t1").unwrap().loading = false;
+        assert_eq!(shown(&frame, two), one);
     }
 
     #[test]
@@ -2014,12 +2094,12 @@ pub(super) mod tests {
         /// Waits until the list on disk is as `like` says.
         async fn saved(dir: &Path, like: impl Fn(&SavedTabs) -> bool) {
             let is_so = async {
-                while !like(&SavedTabs::read(dir)) {
+                while !like(&SavedTabs::read(dir).unwrap()) {
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }
             };
             let waited = timeout(Duration::from_secs(20), is_so).await;
-            waited.unwrap_or_else(|_| panic!("{:?}", SavedTabs::read(dir)));
+            waited.unwrap_or_else(|_| panic!("{:?}", SavedTabs::read(dir).unwrap()));
         }
 
         /// The addresses of the tabs that a new worker has before anyone asks
@@ -2069,7 +2149,7 @@ pub(super) mod tests {
 
             // Its row can still be that of the list on disk.
             worker.act(TabCommand::Close(first)).await;
-            assert_eq!(SavedTabs::read(&dir).tabs.len(), 2, "at once");
+            assert_eq!(SavedTabs::read(&dir).unwrap().tabs.len(), 2, "at once");
             worker.running.abort();
             worker.running.await.unwrap_err();
             urls.remove(0);
@@ -2092,7 +2172,7 @@ pub(super) mod tests {
         }
 
         fn saved_tab(dir: &Path, at: usize) -> Tab {
-            Tab(SavedTabs::read(dir).tabs[at].id.clone())
+            Tab(SavedTabs::read(dir).unwrap().tabs[at].id.clone())
         }
 
         #[tokio::test]
@@ -2117,7 +2197,7 @@ pub(super) mod tests {
             let close = TabCommand::Close(saved_tab(&dir, 1));
             let mut worker = Worker::start_on(&endpoint, None, vec![close]).await;
             assert_eq!(reopened(&mut worker).await.1, [&*urls[0], &*urls[2]]);
-            assert_eq!(SavedTabs::read(&dir).tabs.len(), 2);
+            assert_eq!(SavedTabs::read(&dir).unwrap().tabs.len(), 2);
 
             // The app quits before the worker got to it.
             worker.running.abort();
@@ -2126,7 +2206,7 @@ pub(super) mod tests {
             let worker = Worker::start_on(&endpoint, None, vec![close]).await;
             drop((worker.told, worker.asks));
             worker.running.await.unwrap().unwrap();
-            let left = SavedTabs::read(&dir).tabs;
+            let left = SavedTabs::read(&dir).unwrap().tabs;
             assert_eq!((left.len(), &left[0].url), (1, &urls[2]));
         }
 
@@ -2158,7 +2238,42 @@ pub(super) mod tests {
             let alone = timeout(Duration::from_secs(20), alone).await.unwrap();
             assert_eq!(alone, urls[2]);
             tokio::time::sleep(Duration::from_millis(1500)).await;
-            assert_eq!(SavedTabs::read(&dir).tabs.len(), 1);
+            assert_eq!(SavedTabs::read(&dir).unwrap().tabs.len(), 1);
+        }
+
+        #[tokio::test]
+        async fn a_close_counts_when_the_app_quits_while_the_service_hangs() {
+            let dir = tempfile::tempdir().unwrap();
+            let tab = SavedTab {
+                id: "saved-1-t1".into(),
+                url: "https://one.test/".into(),
+                title: String::new(),
+            };
+            let list = SavedTabs {
+                tabs: vec![tab.clone()],
+                shown: 0,
+            };
+            list.write(dir.path()).unwrap();
+            std::fs::write(dir.path().join("owner-token"), "secret").unwrap();
+            let socket = dir.path().join("browser.sock");
+            let _hangs = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+            let endpoint = Endpoint {
+                socket,
+                state_dir: Some(dir.path().to_owned()),
+                token: None,
+                host_token: None,
+            };
+            let (asks, mut asked) = mpsc::unbounded_channel();
+            let (tell, told) = mpsc::unbounded_channel();
+            let (_answers, answered) = mpsc::unbounded_channel();
+            let id = Tab(tab.id);
+            asks.send(Ask::Tab(TabCommand::Close(id.clone()))).unwrap();
+            drop((asks, told));
+            let served = serve(endpoint, None, &mut asked, answered, &tell);
+            let served = timeout(Duration::from_secs(3), served).await;
+            served.expect("no wait for the service").unwrap();
+            assert_eq!(closes(&mut asked), [id], "for the list");
+            assert!(Kept::take(dir.path()).unwrap().is_some());
         }
 
         #[tokio::test]
@@ -2192,7 +2307,10 @@ pub(super) mod tests {
             };
             let (gone, ()) = tokio::join!(forget_tab(dir.path(), "saved-1-t1"), let_go);
             gone.unwrap();
-            assert_eq!(SavedTabs::read(dir.path()).tabs, [tab("saved-1-t2")]);
+            assert_eq!(
+                SavedTabs::read(dir.path()).unwrap().tabs,
+                [tab("saved-1-t2")]
+            );
             let _kept = Kept::take(dir.path()).unwrap().unwrap();
             let refused = forget_tab(dir.path(), "saved-1-t2").await;
             assert_eq!(refused, Err(OTHER_APP.to_owned()));
@@ -2209,7 +2327,7 @@ pub(super) mod tests {
             drop(daemon);
             let ran = timeout(Duration::from_secs(20), worker.running).await;
             assert!(ran.unwrap().unwrap().is_err());
-            assert_eq!(SavedTabs::read(&dir).tabs.len(), 3);
+            assert_eq!(SavedTabs::read(&dir).unwrap().tabs.len(), 3);
             let (_daemon, endpoint) = daemon::start_in(daemon::build_daemon(), state).await;
             let mut worker = Worker::start(&endpoint).await;
             let (_, open, shown) = reopened(&mut worker).await;
@@ -2239,7 +2357,7 @@ pub(super) mod tests {
                 }
                 let why = ran.expect("the end of the tabs").unwrap().unwrap_err();
                 assert_eq!(why, CRASHED, "{signal}");
-                let saved = SavedTabs::read(&dir);
+                let saved = SavedTabs::read(&dir).unwrap();
                 let saved: Vec<_> = saved.tabs.into_iter().map(|tab| tab.url).collect();
                 assert_eq!(saved, urls, "{signal}");
             }

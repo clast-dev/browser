@@ -1480,8 +1480,7 @@ impl BrowserWindow {
             .icon(IconName::Close)
             .accessibility_label("Close message")
             .on_click(cx.listener(|view, _, _, cx| {
-                view.error = None;
-                if view.agent().is_none() {
+                if view.error.take().is_none() && view.agent().is_none() {
                     view.own.update(cx, |own, cx| own.clear_error(cx));
                 }
                 cx.notify();
@@ -2569,6 +2568,20 @@ mod tests {
         window.open_arrives("t2");
         assert!(window.shows_home());
         assert!(own.read_with(window.cx, |own, _| own.sleeps(&Tab("t1".into()))));
+    }
+
+    #[gpui::test]
+    fn a_list_that_cannot_be_saved_is_said_until_it_is_dismissed(cx: &mut TestAppContext) {
+        let mut window = open(cx, &[ONE]);
+        let own = window.view.read_with(window.cx, |view, _| view.own.clone());
+        own.update(window.cx, |own, cx| own.cannot_save(cx));
+        window.answer(TabCommand::Stop(Tab("t0".into())), Some("Not now."));
+        for left in [Some("No room."), None] {
+            own.update(window.cx, |own, cx| own.clear_error(cx));
+            window.answer(TabCommand::Stop(Tab("t0".into())), None);
+            let error = own.read_with(window.cx, |own, _| own.error().map(str::to_owned));
+            assert_eq!(error.as_deref(), left);
+        }
     }
 
     #[gpui::test]

@@ -54,10 +54,14 @@ pub(super) fn is_saved(tab: &Tab) -> bool {
 }
 
 impl SavedTabs {
-    /// None for a file that is missing or not readable as one.
-    pub fn read(dir: &Path) -> Self {
+    /// None without a file, or with one that is no list. An error is one that
+    /// may have tabs, so nobody writes over it.
+    pub fn read(dir: &Path) -> io::Result<Self> {
+        let text = match std::fs::read(dir.join(FILE)) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
+            text => text?,
+        };
         let read = || {
-            let text = std::fs::read(dir.join(FILE)).ok()?;
             let saved: Value = serde_json::from_slice(&text).ok()?;
             let text = |tab: &Value, name| Some(tab.get(name)?.as_str()?.to_owned());
             let tabs = saved.get("tabs")?.as_array()?.iter().filter_map(|tab| {
@@ -75,7 +79,7 @@ impl SavedTabs {
         };
         let mut saved = read().unwrap_or_default();
         saved.shown = saved.shown.min(saved.tabs.len().saturating_sub(1));
-        saved
+        Ok(saved)
     }
 
     /// Only this user can open the file.
@@ -163,6 +167,8 @@ pub(super) struct Saver {
     written: SavedTabs,
     next: SavedTabs,
     due: Option<Instant>,
+    /// The tabs that opened for those of the last list, by the latter.
+    reopened: HashMap<Tab, Tab>,
     /// Tabs the person closed, by id, which the list of the service has for a
     /// moment longer.
     closed: HashSet<String>,
@@ -187,6 +193,7 @@ impl Saver {
             next: written.clone(),
             written,
             due: None,
+            reopened: HashMap::new(),
             closed: HashSet::new(),
             held: Vec::new(),
             held_shown: None,
@@ -229,6 +236,11 @@ impl Saver {
         self.closed.insert(tab.0.clone());
     }
 
+    /// The tabs of the last list are open, as these.
+    pub fn reopens(&mut self, tabs: HashMap<Tab, Tab>) {
+        self.reopened = tabs;
+    }
+
     /// `tab` stays open after all.
     pub fn stays(&mut self, tab: &Tab) {
         self.closed.remove(&tab.0);
@@ -237,10 +249,10 @@ impl Saver {
     /// The person closes a tab that is not open yet, or no longer: one of the
     /// list on disk or of the service.
     pub fn forget(&mut self, tab: &Tab) {
-        match is_saved(tab) {
-            true => self.next.remove(&tab.0),
-            false => self.next.remove(&id_of(self.workspace, &tab.0)),
-        }
+        // The list has the one or the other, by whether it was noted since.
+        self.next.remove(&tab.0);
+        let new = self.reopened.get(tab).unwrap_or(tab);
+        self.next.remove(&id_of(self.workspace, &new.0));
         self.write();
     }
 
@@ -320,6 +332,10 @@ impl Saver {
     }
 }
 
+pub(super) fn unread(error: &io::Error) -> String {
+    format!("Could not read the list of your tabs: {error}")
+}
+
 pub(super) fn unsaved(error: &io::Error) -> String {
     format!("Could not save the list of your tabs: {error}")
 }
@@ -348,7 +364,7 @@ mod tests {
     #[test]
     fn the_file_is_the_persons_alone_and_a_broken_one_has_no_tabs() {
         let dir = tempfile::tempdir().unwrap();
-        assert_eq!(SavedTabs::read(dir.path()), SavedTabs::default());
+        assert_eq!(SavedTabs::read(dir.path()).unwrap(), SavedTabs::default());
         let tab = |url: &str| SavedTab {
             id: format!("saved-1-{url}"),
             url: url.into(),
@@ -360,7 +376,7 @@ mod tests {
         };
         for _ in 0..2 {
             saved.write(dir.path()).unwrap();
-            assert_eq!(SavedTabs::read(dir.path()), saved);
+            assert_eq!(SavedTabs::read(dir.path()).unwrap(), saved);
         }
         #[cfg(unix)]
         {
@@ -384,7 +400,7 @@ mod tests {
             ),
         ] {
             std::fs::write(dir.path().join(FILE), text).unwrap();
-            let read = SavedTabs::read(dir.path());
+            let read = SavedTabs::read(dir.path()).unwrap();
             assert_eq!((read.tabs.len(), read.shown), (tabs, shown), "{text}");
         }
     }
@@ -411,6 +427,25 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_list_that_cannot_be_read_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(FILE)).unwrap();
+        SavedTabs::read(dir.path()).unwrap_err();
+    }
+
+    #[test]
+    fn a_close_counts_by_the_old_id_after_the_new_list_was_noted() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut saver, _) = three(dir.path());
+        let old = Tab("saved-0-t9".into());
+        saver.reopens(HashMap::from([(old.clone(), Tab("t1".into()))]));
+        saver.forget(&old);
+        saver.forget(&Tab("t2".into()));
+        let left = SavedTabs::read(dir.path()).unwrap();
+        assert_eq!(urls(&left), ["https://a.test/"]);
+    }
+
     /// Three tabs that are on disk.
     fn three(dir: &Path) -> (Saver, Frame) {
         let open = frame(&["https://a.test/", "https://b.test/", "https://c.test/"]);
@@ -418,7 +453,7 @@ mod tests {
         saver.note(&open, &HashMap::new());
         assert!(saver.due.is_some() && !saver.has_tabs());
         saver.write();
-        assert_eq!(SavedTabs::read(dir).tabs.len(), 3);
+        assert_eq!(SavedTabs::read(dir).unwrap().tabs.len(), 3);
         (saver, open)
     }
 
@@ -431,7 +466,7 @@ mod tests {
     #[test]
     fn a_tab_the_person_closed_goes_at_once() {
         let dir = tempfile::tempdir().unwrap();
-        let on_disk = || SavedTabs::read(dir.path()).tabs.len();
+        let on_disk = || SavedTabs::read(dir.path()).unwrap().tabs.len();
         let (mut saver, mut open) = three(dir.path());
         let started = HashMap::new();
         saver.close(&Tab("t0".into()), &open, &started);
@@ -450,7 +485,7 @@ mod tests {
     #[test]
     fn a_tab_that_closed_on_its_own_stays_until_the_browser_is_known_to_run() {
         let dir = tempfile::tempdir().unwrap();
-        let on_disk = || SavedTabs::read(dir.path());
+        let on_disk = || SavedTabs::read(dir.path()).unwrap();
         let (mut saver, mut open) = three(dir.path());
         assert!(open.tabs.select(&Tab("t2".into())));
         saver.note(&open, &HashMap::new());
@@ -497,7 +532,7 @@ mod tests {
                 leaves(&mut saver, &mut open, tab);
             }
             saver.write();
-            let saved = SavedTabs::read(dir.path());
+            let saved = SavedTabs::read(dir.path()).unwrap();
             assert_eq!((saved.tabs.len(), saved.shown), (3, 1), "{order:?}");
         }
     }
@@ -517,7 +552,7 @@ mod tests {
         std::fs::create_dir(&state).unwrap();
         saver.due = Some(Instant::now());
         assert_eq!(saver.tick(), None);
-        assert_eq!(SavedTabs::read(&state).tabs.len(), 1);
+        assert_eq!(SavedTabs::read(&state).unwrap().tabs.len(), 1);
         assert!(saver.due.is_none());
         assert_eq!(saver.take_news(), Some(None), "it works again");
     }
