@@ -168,6 +168,8 @@ pub(super) struct Saver {
     closed: HashSet<String>,
     /// Tabs that closed on their own just now, with their place.
     held: Vec<(usize, SavedTab)>,
+    /// The one of them that was on show before the first of them closed.
+    held_shown: Option<String>,
     /// When to ask whether the browser that closed them still runs, by the
     /// last of them, or without one when they go.
     ask: Option<(Instant, Option<Tab>)>,
@@ -187,6 +189,7 @@ impl Saver {
             due: None,
             closed: HashSet::new(),
             held: Vec::new(),
+            held_shown: None,
             ask: None,
             failed: false,
             problem: None,
@@ -201,6 +204,11 @@ impl Saver {
         self.next = SavedTabs::of(self.workspace, frame, started, &self.closed);
         for (at, tab) in &self.held {
             self.next.insert(*at, tab);
+        }
+        let shown = self.held_shown.as_ref();
+        let shown = shown.and_then(|id| self.held.iter().find(|(_, tab)| tab.id == *id));
+        if let Some((at, _)) = shown {
+            self.next.shown = *at;
         }
         if self.next == self.written {
             self.due = None;
@@ -235,6 +243,10 @@ impl Saver {
         }
         let id = id_of(self.workspace, tab);
         if let Some(at) = self.next.tabs.iter().position(|saved| saved.id == id) {
+            if self.held.is_empty() {
+                let shown = self.next.tabs.get(self.next.shown);
+                self.held_shown = shown.map(|tab| tab.id.clone());
+            }
             self.held.push((at, self.next.tabs[at].clone()));
             self.held.sort_by_key(|(at, _)| *at);
             self.ask = Some((Instant::now() + GONE, Some(Tab(tab.to_owned()))));
@@ -430,8 +442,10 @@ mod tests {
         let on_disk = || SavedTabs::read(dir.path());
         let (mut saver, mut open) = three(dir.path());
         assert!(open.tabs.select(&Tab("t2".into())));
+        saver.note(&open, &HashMap::new());
         for tab in ["t1", "t0"] {
             leaves(&mut saver, &mut open, tab);
+            assert_eq!(saver.next.shown, 2);
         }
         // What else changed does not wait for it.
         let (tab, url) = ("t2".to_owned(), "https://d.test/".to_owned());
@@ -459,6 +473,22 @@ mod tests {
         saver.write();
         assert!(saver.has_tabs());
         assert_eq!(on_disk().tabs.len(), 1, "the browser ended meanwhile");
+    }
+
+    #[test]
+    fn the_tab_on_show_is_known_after_a_browser_closed_them_all() {
+        let dir = tempfile::tempdir().unwrap();
+        for order in [["t0", "t1", "t2"], ["t2", "t1", "t0"], ["t1", "t2", "t0"]] {
+            let (mut saver, mut open) = three(dir.path());
+            assert!(open.tabs.select(&Tab("t1".into())));
+            saver.note(&open, &HashMap::new());
+            for tab in order {
+                leaves(&mut saver, &mut open, tab);
+            }
+            saver.write();
+            let saved = SavedTabs::read(dir.path());
+            assert_eq!((saved.tabs.len(), saved.shown), (3, 1), "{order:?}");
+        }
     }
 
     #[test]
