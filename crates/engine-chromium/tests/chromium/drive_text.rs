@@ -345,18 +345,30 @@ async fn a_page_hears_of_its_own_pastes_only(isolate_sites: bool) {
         &context,
         &tab,
         "globalThis.heard = [];
-         addEventListener('paste', e => heard.push(e.clipboardData.getData('text/plain')), true);
+         globalThis.listen = of => of.addEventListener('paste',
+             e => heard.push(e.clipboardData.getData('text/plain')), true);
+         listen(window);
          const loads = [];
-         for (const mode of ['open', 'closed']) for (const tag of ['iframe', 'object']) {
-             const host = document.body.appendChild(document.createElement('div'));
-             const frame = document.createElement(tag);
-             frame.id = `${mode}-${tag}`;
-             frame.title = frame.id;
+         const add = (id, frame, root) => {
+             frame.id = frame.title = id;
              frame.draggable = true;
              loads.push(new Promise(done => frame.onload = done));
-             frame[tag === 'iframe' ? 'src' : 'data'] = at('other').src;
-             host.attachShadow({ mode }).append(frame);
-             inside[frame.id] = frame;
+             frame[frame.tagName === 'IFRAME' ? 'src' : 'data'] = at('other').src;
+             inside[id] = root.appendChild(frame);
+         };
+         for (const mode of ['open', 'closed']) for (const tag of ['iframe', 'object']) {
+             const host = document.body.appendChild(document.createElement('div'));
+             add(`${mode}-${tag}`, document.createElement(tag), host.attachShadow({ mode }));
+         }
+         // In a closed shadow root below frames of the page's own origin.
+         for (const depth of [1, 9]) {
+             let doc = document;
+             for (let i = 0; i < depth; i++) {
+                 doc = doc.body.appendChild(doc.createElement('iframe')).contentDocument;
+                 listen(doc.defaultView);
+             }
+             const host = doc.body.appendChild(doc.createElement('div'));
+             add(`below-${depth}`, doc.createElement('iframe'), host.attachShadow({ mode: 'closed' }));
          }
          at('other').title = 'other';
          at('other').draggable = true;
@@ -364,7 +376,7 @@ async fn a_page_hears_of_its_own_pastes_only(isolate_sites: bool) {
          Promise.all(loads).then(() => loads.length)",
     )
     .await;
-    assert_eq!(built, 4);
+    assert_eq!(built, 6);
     let heard = "heard.splice(0).join()";
     let places = [
         "other",
@@ -372,6 +384,8 @@ async fn a_page_hears_of_its_own_pastes_only(isolate_sites: bool) {
         "open-object",
         "closed-iframe",
         "closed-object",
+        "below-1",
+        "below-9",
     ];
     for place in places {
         ask(&context, &tab, place, "text").await;
@@ -395,6 +409,24 @@ async fn a_page_hears_of_its_own_pastes_only(isolate_sites: bool) {
         assert_eq!(state[field], "own", "{field}: {state}");
         assert_eq!(run(&context, &tab, heard).await, "own", "{field}");
     }
+    // A busy page is slow to tell where the focus is.
+    let busy = "new Promise(done => { globalThis.busy = setInterval(() => { done();
+                    for (const end = Date.now() + 100; Date.now() < end;); }, 1) })";
+    ask(&context, &tab, "below-1", "area").await;
+    run(&context, &tab, busy).await;
+    context.paste(&tab, None, "late").await.unwrap();
+    run(&context, &tab, "clearInterval(busy)").await;
+    let state = ask(&context, &tab, "below-1", "").await;
+    assert_eq!(state["area"], "late", "{state}");
+    assert_eq!(run(&context, &tab, heard).await, "", "busy");
+    // A frame of the page's own origin hears of its paste all the same.
+    let own = "void listen(at('same').contentWindow)";
+    run(&context, &tab, own).await;
+    ask(&context, &tab, "same", "area").await;
+    run(&context, &tab, busy).await;
+    context.paste(&tab, None, "late").await.unwrap();
+    run(&context, &tab, "clearInterval(busy)").await;
+    assert_eq!(run(&context, &tab, heard).await, "late", "busy");
     // A ref to the frame itself is for what the frame shows. One in a closed
     // shadow root has none.
     let text = context.snapshot(&tab).await.unwrap().text;

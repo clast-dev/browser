@@ -112,7 +112,8 @@ const TAKES_TEXT: &str = "(at) => {
     return takes ? true : at;
 }";
 
-/// Run on a frame element: whether its document can read the one it shows.
+/// Run on a frame element: whether its document can read the one it shows. No
+/// for an `embed`, which does not say.
 const READABLE: &str = "function () { return Boolean(this.contentDocument); }";
 
 /// Where the focus is.
@@ -120,7 +121,7 @@ pub(crate) struct Focus {
     /// None if a document on the way there cannot be read.
     pub(crate) document: Option<FocusedDocument>,
     /// Whether a frame on the way there is of another origin than the document
-    /// around it.
+    /// around it, or the way ends in a frame without what has the focus.
     pub(crate) foreign: bool,
 }
 
@@ -570,7 +571,7 @@ impl Shared {
         Focus { document, foreign }
     }
 
-    /// Sets `foreign` as soon as it is known, for [`Focus::foreign`].
+    /// Sets `foreign` for [`Focus::foreign`], also when it fails.
     async fn find_text_focus(&self, tab: &Tab, foreign: &mut bool) -> Result<FocusedDocument> {
         let mut world = Arc::new(FrameWorld {
             cdp: self.cdp.clone(),
@@ -583,11 +584,17 @@ impl Shared {
             self.forget_world(tab).await;
         }
         let mut depth = 0;
+        let mut crossed = false;
         loop {
             let frame = match focus? {
-                TextFocus::Element(takes) => return Ok(world.focused(takes)),
+                TextFocus::Element(takes) => {
+                    *foreign = crossed;
+                    return Ok(world.focused(takes));
+                }
                 TextFocus::Frame(frame, of_another) => {
-                    *foreign |= of_another;
+                    crossed |= of_another;
+                    // Until what has the focus is found.
+                    *foreign = true;
                     frame
                 }
             };
@@ -596,9 +603,14 @@ impl Shared {
             }
             depth += 1;
             let inner = self.text_focus_in(tab, &world, frame);
-            (world, focus) = tokio::time::timeout(FRAME_WITHIN, inner)
-                .await
-                .map_err(|_| EngineError::Engine("a frame did not answer".into()))??;
+            (world, focus) = if crossed {
+                tokio::time::timeout(FRAME_WITHIN, inner)
+                    .await
+                    .map_err(|_| EngineError::Engine("a frame did not answer".into()))??
+            } else {
+                // As busy as the page itself, whose process it is in.
+                inner.await?
+            };
         }
     }
 
