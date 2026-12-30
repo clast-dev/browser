@@ -689,8 +689,8 @@ impl FakeContext {
     /// `drive_down t1 x,y count`,
     /// `drive_move t1 x,y <pressed>` and `drive_up t1 x,y count`. A copy
     /// copies `fake selection`; a hover's cursor is `pointer`. A tab whose
-    /// URL contains `refuse-once` refuses the first cleanup `up` (count 0) or
-    /// `scale` 1 it gets, and one with `refuse-twice` the first two. A page
+    /// URL contains `refuse-once` refuses the first cleanup `up` (count 0),
+    /// `scale` 1 or empty composition it gets, and one with `refuse-twice` the first two. A page
     /// whose URL contains `closes-itself` closes
     /// once it has the press. With `popups`, a press on a tab whose URL
     /// contains `select` answers [`fake_select`] with the next id;
@@ -723,9 +723,10 @@ impl FakeContext {
                 has("answers-late"),
             )
         })?;
-        // Such a tab refuses the first cleanup releases or density restores
-        // it is sent, as a page behind a dialog does.
+        // Such a tab refuses the first cleanup it is sent, as a page behind a
+        // dialog does.
         if (matches!(input, DriveInput::Up { count: 0, .. })
+            || matches!(input, DriveInput::Compose { text, .. } if text.is_empty())
             || matches!(input, DriveInput::Scale(scale) if *scale == 1.0))
             && self.refused.load(std::sync::atomic::Ordering::Relaxed) < refusals
         {

@@ -971,6 +971,54 @@ async fn a_hand_back_cancels_a_composition_that_timed_out() {
     );
 }
 
+/// #1180: a cancel that failed twice is not sent again once the person
+/// composes: it would end the new composition.
+#[tokio::test]
+async fn a_failed_cancel_does_not_end_the_next_composition() {
+    let env = start().await;
+    let mut agent = env.agent().await;
+    let tab = agent
+        .open_tab(Some("http://fixture.test/refuse-twice"))
+        .await
+        .unwrap();
+    let mut driver = env.owner().await;
+    let compose = |text: &str| DriveInput::Compose {
+        text: text.into(),
+        selection: None,
+    };
+    let sent = driver
+        .browser()
+        .drive(&env.session, &tab, compose("^"))
+        .await;
+    sent.unwrap();
+    driver
+        .browser()
+        .drive_end(&env.session, &tab)
+        .await
+        .unwrap();
+    for text in ["n", "ni"] {
+        let sent = driver
+            .browser()
+            .drive(&env.session, &tab, compose(text))
+            .await;
+        sent.unwrap();
+    }
+    assert_eq!(
+        env.lines("drive_"),
+        [
+            "drive_compose t2 ^",
+            "drive_compose t2 n",
+            "drive_compose t2 ni"
+        ]
+    );
+    driver
+        .browser()
+        .drive_end(&env.session, &tab)
+        .await
+        .unwrap();
+    until(&env, |log| log.iter().any(|l| l == "drive_compose t2 ")).await;
+}
+
 #[tokio::test]
 async fn a_clipboard_chord_or_a_bare_letter_is_refused_as_a_drive_key() {
     let env = start().await;

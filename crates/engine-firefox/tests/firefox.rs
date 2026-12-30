@@ -2203,6 +2203,25 @@ async fn a_late_cancel_leaves_the_person_in_the_tab_they_went_on_to() {
     titles(&context, [&left, &typed_in], ["true", "false"]).await;
 }
 
+/// #1180: the service cancels a composition that may never have begun.
+#[tokio::test]
+async fn a_cancel_with_nothing_composed_brings_no_tab_to_the_front() {
+    let firefox = firefox().await;
+    let context = firefox.create_context().await.unwrap();
+    let behind = context.open_tab(Some(FOCUS_PAGE)).await.unwrap();
+    let shown = context.open_tab(Some(FOCUS_PAGE)).await.unwrap();
+    send(&context, &behind, CLICK).await;
+    titles(&context, [&behind, &shown], ["true", "false"]).await;
+    let cancel = DriveInput::Compose {
+        text: String::new(),
+        selection: None,
+    };
+    context.undo(&shown, &cancel).await.unwrap();
+    // Time for the focus to move.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    titles(&context, [&behind, &shown], ["true", "false"]).await;
+}
+
 /// Controls of `keys-behind.html` with the key to press each with. The last one
 /// opens a popup, and gets no second one when the key comes up.
 const CONTROLS: [(&str, &str); 16] = [

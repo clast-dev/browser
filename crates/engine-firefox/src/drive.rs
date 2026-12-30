@@ -1092,7 +1092,7 @@ impl FirefoxContext {
         lock(&self.tabs).0.get(context)?.pressed.as_ref().map(read)
     }
 
-    fn composing(&self, context: &str) -> Option<String> {
+    pub(crate) fn composing(&self, context: &str) -> Option<String> {
         self.page(context, |page| page.composing.clone())
             .ok()
             .flatten()

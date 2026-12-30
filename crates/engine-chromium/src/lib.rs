@@ -6904,8 +6904,15 @@ impl ChromiumContext {
                         }
                         return Ok(Driven::Done);
                     }
-                    self.call(&tab, "Input.insertText", json!({ "text": text }))
-                        .await?;
+                    let insert = json!({ "text": text });
+                    match self.call_sent(&tab, "Input.insertText", insert).await {
+                        // Chromium has it, and commits once the dialog closes.
+                        Err(EngineError::DialogOpened(dialog)) => {
+                            tab.composing.store(false, Ordering::Relaxed);
+                            return Err(EngineError::DialogOpened(dialog));
+                        }
+                        inserted => inserted.map(drop)?,
+                    }
                 }
                 tab.composing.store(false, Ordering::Relaxed);
             }

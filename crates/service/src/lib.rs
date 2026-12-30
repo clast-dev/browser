@@ -6974,6 +6974,11 @@ impl Service {
         }
         // Recorded before it is sent: a press, a composition or a density that
         // fails midway may still have landed, and undoing it is harmless.
+        // A cancel still owed from an earlier drive is this one's from here on:
+        // sent later, it would end what the person composes now.
+        if composing.is_some() && self.take_owed_cancel(&entry.id, &client) {
+            lock(&state.open).composing = true;
+        }
         let composed = lock(&state.open).composing;
         match &input {
             D::Compose { text, .. } if !text.is_empty() => lock(&state.open).composing = true,
@@ -7265,6 +7270,14 @@ impl Service {
             clast_browser_engine::report_reload(url);
         }
         drained
+    }
+
+    /// Takes the cancel of a composition from what `client`'s tab is still
+    /// owed; whether there was one.
+    fn take_owed_cancel(&self, session: &str, client: &str) -> bool {
+        let key = (session.to_owned(), client.to_owned());
+        let cell = lock(&self.stranded).get(&key).cloned();
+        cell.is_some_and(|cell| std::mem::take(&mut lock(&cell.pending).composing))
     }
 
     fn start_stranded_drain(

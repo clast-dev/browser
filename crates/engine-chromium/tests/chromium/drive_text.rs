@@ -266,9 +266,13 @@ async fn an_alert_beside_a_composition_leaves_none_and_deletes_nothing() {
                 Err(error) => panic!("{error:?}"),
             }
         }
-        while context.answer_dialog(&tab, true, None).await.is_err() {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+        let answered = async {
+            while let Err(error) = context.answer_dialog(&tab, true, None).await {
+                assert!(matches!(error, EngineError::NoDialog(_)), "{error:?}");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(within, answered).await.unwrap();
         // What waited for the alert comes before the next input.
         let end = DriveInput::Key("End".parse().unwrap());
         drive(&context, &tab, end).await;
@@ -279,10 +283,13 @@ async fn an_alert_beside_a_composition_leaves_none_and_deletes_nothing() {
         );
         ask(&context, &tab, "page", "selected").await;
         drive(&context, &tab, compose("")).await;
-        let state = ask(&context, &tab, "page", "").await;
+        // None counts as open: a cancel would have moved the caret.
+        let selected = "[at('area').value, at('area').selectionStart, at('area').selectionEnd]";
+        let selected = run(&context, &tab, selected).await;
         assert_eq!(
-            state["area"], "kept",
-            "{opens_after} ms, {before:?}: {state}"
+            selected,
+            json!(["kept", 0, 4]),
+            "{opens_after} ms, {before:?}"
         );
     }
 }
