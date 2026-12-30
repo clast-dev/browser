@@ -83,7 +83,7 @@ impl BrowserWindow {
                 toolbar.child(
                     row(HEIGHT)
                         .children(self.history_buttons(cx))
-                        .child(self.address_field(room, one_row && agent.is_some(), window, cx))
+                        .child(self.address_field(room, one_row && agent.is_some(), cx))
                         .children(beside),
                 )
             })
@@ -161,14 +161,7 @@ impl BrowserWindow {
     }
 
     /// `shares`: the controls of an agent's tab are in the same row.
-    fn address_field(
-        &self,
-        room: Pixels,
-        shares: bool,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let guards = self.composes_at_address(window, cx);
+    fn address_field(&self, room: Pixels, shares: bool, cx: &mut Context<Self>) -> Div {
         let (url, watched) = match self.agent() {
             Some(page) => {
                 let page = page.read(cx);
@@ -195,7 +188,7 @@ impl BrowserWindow {
             .flex_1()
             .min_w(theme::ui(if shares { 160. } else { 0. }))
             .child(self.address.clone())
-            .children(guards.then(|| self.swallow_composition(cx)))
+            .child(self.guard_composition(cx))
             .children(self.suggestion_list(room < theme::ui(SHORT_BELOW), cx))
     }
 

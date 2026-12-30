@@ -37,10 +37,18 @@ impl LocalEndpoint {
     /// restarted can have given the id to a later session; every call then
     /// fails with [`ErrorCode::UnknownSession`]. Without a time, the session
     /// is the one that the first connection of this or a clone finds.
+    ///
+    /// The clients and calls are the owner's all the same, and go to the
+    /// session that the caller names.
     pub fn for_session(mut self, id: &str, created_ms: Option<u64>) -> Self {
         let made = created_ms.map_or_else(OnceLock::new, OnceLock::from);
         self.session = Some((id.to_owned(), Arc::new(made)));
         self
+    }
+
+    /// When the only session this is for was made, once known.
+    pub fn created_ms(&self) -> Option<u64> {
+        self.session.as_ref()?.1.get().copied()
     }
 
     /// The service itself, for what is not about one session.

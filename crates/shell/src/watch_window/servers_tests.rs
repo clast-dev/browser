@@ -553,15 +553,13 @@ fn the_person_helps_on_the_server_they_picked(cx: &mut TestAppContext) {
     });
 
     // A notification is about the tab of the same name here.
-    let link = Link {
-        home: here.browser.endpoint.clone(),
-        server: None,
-        session: two.browser.session.clone(),
-        created_ms: None,
-        own: None,
-        tasks: person.runtime.handle().clone(),
-        svg: person.cx.update(|_, cx| cx.svg_renderer()),
-    };
+    let link = Link::new(
+        &here.browser.endpoint,
+        &two.browser.session,
+        None,
+        person.runtime.handle().clone(),
+        person.cx.update(|_, cx| cx.svg_renderer()),
+    );
     person.go_to(Target::Tab(link.into(), two.browser.tab.clone()));
     let on_here = person.watched();
     assert!(on_here.read_with(person.cx, |view, _| view.link.server.is_none()));
@@ -604,15 +602,13 @@ fn keys_alone_take_control_hand_it_back_and_leave(cx: &mut TestAppContext) {
         person.press("enter");
         let machine = if on_server { &mut there } else { &mut here };
         if !on_server {
-            let link = Link {
-                home: machine.browser.endpoint.clone(),
-                server: None,
-                session: machine.browser.session.clone(),
-                created_ms: None,
-                own: None,
-                tasks: person.runtime.handle().clone(),
-                svg: person.cx.update(|_, cx| cx.svg_renderer()),
-            };
+            let link = Link::new(
+                &machine.browser.endpoint,
+                &machine.browser.session,
+                None,
+                person.runtime.handle().clone(),
+                person.cx.update(|_, cx| cx.svg_renderer()),
+            );
             person.go_to(Target::Tab(link.into(), machine.browser.tab.clone()));
         }
         let watched = person.watched();
@@ -872,14 +868,14 @@ fn a_session_here_that_got_the_id_since_is_never_driven(cx: &mut TestAppContext)
     let mut person = Person::new(&[], here.browser.endpoint.clone(), cx);
     let listed = here.runtime.block_on(here.browser.endpoint.list_sessions());
     let made = listed.unwrap()[0].created_ms;
-    let link = |created_ms, person: &mut Person| Link {
-        home: here.browser.endpoint.clone(),
-        server: None,
-        session: here.browser.session.clone(),
-        created_ms: Some(created_ms),
-        own: None,
-        tasks: person.runtime.handle().clone(),
-        svg: person.cx.update(|_, cx| cx.svg_renderer()),
+    let link = |created_ms, person: &mut Person| {
+        Link::new(
+            &here.browser.endpoint,
+            &here.browser.session,
+            Some(created_ms),
+            person.runtime.handle().clone(),
+            person.cx.update(|_, cx| cx.svg_renderer()),
+        )
     };
     let (earlier, same) = (link(made - 1, &mut person), link(made, &mut person));
     let tab = here.browser.tab.clone();
@@ -895,7 +891,7 @@ fn a_session_here_that_got_the_id_since_is_never_driven(cx: &mut TestAppContext)
     });
     watched.read_with(person.cx, |view, _| {
         assert!(view.frame.is_none(), "nor does the person see it");
-        assert_eq!(view.link.created_ms, Some(made - 1));
+        assert_eq!(view.link.created_ms(), Some(made - 1));
     });
     assert!(!here.held_by_the_person());
 
@@ -933,17 +929,26 @@ fn is_untouched(second: &mut Machine, service: &Restarts) {
 /// The service restarts right after a connection found the session.
 #[gpui::test]
 fn a_restart_between_two_connections_leads_to_no_other_session(cx: &mut TestAppContext) {
+    restarts_after_a_look(true, cx);
+}
+
+/// An alert and the command line know the id alone. The first connection finds
+/// out which session that is, for all of them.
+#[gpui::test]
+fn a_restart_after_the_first_look_leads_to_no_other_session(cx: &mut TestAppContext) {
+    restarts_after_a_look(false, cx);
+}
+
+fn restarts_after_a_look(known: bool, cx: &mut TestAppContext) {
     let (first, mut second, service, mut person) = restarts(cx);
     let listed = (first.runtime).block_on(first.browser.endpoint.list_sessions());
-    let link = Link {
-        home: service.endpoint.clone(),
-        server: None,
-        session: first.browser.session.clone(),
-        created_ms: Some(listed.unwrap()[0].created_ms),
-        own: None,
-        tasks: person.runtime.handle().clone(),
-        svg: person.cx.update(|_, cx| cx.svg_renderer()),
-    };
+    let link = Link::new(
+        &service.endpoint,
+        &first.browser.session,
+        known.then(|| listed.unwrap()[0].created_ms),
+        person.runtime.handle().clone(),
+        person.cx.update(|_, cx| cx.svg_renderer()),
+    );
     service.restart_after_a_look();
     person.go_to(Target::Tab(link.into(), first.browser.tab.clone()));
     let watched = person.watched();
@@ -960,26 +965,45 @@ fn a_restart_between_two_connections_leads_to_no_other_session(cx: &mut TestAppC
     is_untouched(&mut second, &service);
 }
 
+/// The window takes a tab of the person's own by itself.
+#[gpui::test]
+fn after_a_restart_no_other_tab_is_taken_for_the_persons_own(cx: &mut TestAppContext) {
+    let (first, mut second, service, mut person) = restarts(cx);
+    let listed = (first.runtime).block_on(first.browser.endpoint.list_sessions());
+    let mut link = Link::new(
+        &service.endpoint,
+        &first.browser.session,
+        Some(listed.unwrap()[0].created_ms),
+        person.runtime.handle().clone(),
+        person.cx.update(|_, cx| cx.svg_renderer()),
+    );
+    link.own = Some(Default::default());
+    service.restart();
+    let mut own = link.open(&first.browser.tab);
+    own.tasks.remove(0).abort();
+    own.send.send(Command::TakeControl).unwrap();
+    person.until("it is refused", |_| own.control.borrow().error.is_some());
+    is_untouched(&mut second, &service);
+}
+
 /// Each part of the window connects again after the restart.
 #[gpui::test]
 fn after_a_restart_no_part_of_the_window_takes_another_session(cx: &mut TestAppContext) {
     // An alert and the command line know the id alone.
     let (first, mut second, service, mut person) = restarts(cx);
-    let link = Link {
-        home: service.endpoint.clone(),
-        server: None,
-        session: first.browser.session.clone(),
-        created_ms: None,
-        own: None,
-        tasks: person.runtime.handle().clone(),
-        svg: person.cx.update(|_, cx| cx.svg_renderer()),
-    };
+    let link = Link::new(
+        &service.endpoint,
+        &first.browser.session,
+        None,
+        person.runtime.handle().clone(),
+        person.cx.update(|_, cx| cx.svg_renderer()),
+    );
     person.go_to(Target::Tab(link.into(), first.browser.tab.clone()));
     person.take_control();
     let watched = person.watched();
     person.until("the window knows the session and its tab", |person| {
         watched.read_with(person.cx, |view, _| {
-            view.tabs.is_some() && view.link.created_ms.is_some()
+            view.tabs.is_some() && view.link.created_ms().is_some()
         })
     });
     service.restart();

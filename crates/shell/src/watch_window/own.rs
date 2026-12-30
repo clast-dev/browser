@@ -16,8 +16,9 @@ use clast_browser_kit::tab_control::{Drive, DriveError, Reach, Sent};
 use clast_browser_kit::tabs::Load;
 use clast_browser_kit::watched_input::SERVICE_STOPPED;
 use clast_browser_sdk::{
-    AppWant, Client, DriveInput, Endpoint, Error, ErrorCode, Event, Press, SessionInfo,
-    SessionState, Tab, Viewport, WatchedDialogState, WorkspaceEngine, WorkspaceOptions,
+    AppWant, Client, DriveInput, Endpoint, Error, ErrorCode, Event, LocalEndpoint, Press,
+    SessionInfo, SessionState, Tab, Viewport, WatchedDialogState, WorkspaceEngine,
+    WorkspaceOptions,
 };
 use gpui::{App, Context, Entity, Global, Task, prelude::*};
 use tokio::sync::{mpsc, watch};
@@ -1517,7 +1518,7 @@ pub(super) fn page_sides(area: [f64; 2]) -> [f64; 2] {
 /// agent's tab keeps the size its agent works in.
 pub(super) struct OwnDriver {
     drive: DialogDriver,
-    person: Endpoint,
+    person: LocalEndpoint,
     tab: Tab,
     /// The size the page is still to get.
     owed: Option<[f64; 2]>,
@@ -1526,7 +1527,13 @@ pub(super) struct OwnDriver {
 }
 
 impl OwnDriver {
-    pub fn new(person: Endpoint, session: String, tab: Tab, unsent: Unsent) -> Self {
+    pub fn new(
+        person: impl Into<LocalEndpoint>,
+        session: String,
+        tab: Tab,
+        unsent: Unsent,
+    ) -> Self {
+        let person = person.into();
         Self {
             drive: DialogDriver::new(person.clone(), session, tab.clone())
                 .taking_within(RELEASED_WITHIN),
@@ -1541,8 +1548,9 @@ impl OwnDriver {
     async fn resize(&self, area: [f64; 2]) -> Result<(), Error> {
         let [width, height] = page_sides(area).map(|side| side as u32);
         let viewport = Viewport::new(width, height, 1.0);
-        let token = self.person.person_token().await?;
-        let mut client = Client::connect(&self.person.socket, &token).await?;
+        let person = self.person.endpoint();
+        let token = person.person_token().await?;
+        let mut client = Client::connect(&person.socket, &token).await?;
         client.set_viewport(&self.tab, Some(viewport)).await
     }
 

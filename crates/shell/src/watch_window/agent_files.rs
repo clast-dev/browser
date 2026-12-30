@@ -5,7 +5,7 @@
 
 use std::collections::HashSet;
 
-use clast_browser_sdk::{AppHost, Endpoint, Error, Tab};
+use clast_browser_sdk::{AppHost, Error, LocalEndpoint, Tab};
 use gpui::{App, Context, Entity, Global, Window, div, prelude::*};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
@@ -14,26 +14,23 @@ use super::WatchWindow;
 use super::files::{ATTACH_AGAIN, ATTACHED_WITHIN, Answer, Answered, Files, News, follow};
 
 /// Answers for the pages of `session` for as long as `answers` is open. Then
-/// it follows the downloads that still run to their end. `made` is when the
-/// session was made, if known.
+/// it follows the downloads that still run to their end.
 async fn watch(
-    endpoint: Endpoint,
+    endpoint: LocalEndpoint,
     session: String,
-    mut made: Option<u64>,
     mut answers: mpsc::UnboundedReceiver<Answer>,
     tell: impl Fn(News),
 ) {
     let mut approved = HashSet::new();
     loop {
-        match attach(&endpoint, &session, &mut made).await {
-            Ok(Some(app)) => {
+        match attach(&endpoint, &session).await {
+            Ok(app) => {
                 if !follow(app, &mut answers, &mut approved, &tell).await {
                     return;
                 }
                 tell(News::Lost);
             }
             // The session ended, or its engine asks no app.
-            Ok(None) => return,
             Err(error) if error.code().is_some() => return,
             Err(_) => {}
         }
@@ -46,24 +43,8 @@ async fn watch(
     }
 }
 
-/// `None` if the session is gone. A service that starts again can give its id
-/// to another one, which the person does not watch.
-async fn attach(
-    endpoint: &Endpoint,
-    session: &str,
-    made: &mut Option<u64>,
-) -> Result<Option<AppHost>, Error> {
-    let attached = async {
-        let mut owner = endpoint.for_person().await?;
-        let sessions = owner.browser().list_sessions().await?;
-        let Some(found) = sessions.iter().find(|open| open.id == session) else {
-            return Ok(None);
-        };
-        if *made.get_or_insert(found.created_ms) != found.created_ms {
-            return Ok(None);
-        }
-        AppHost::attach(owner, Some(session)).await.map(Some)
-    };
+async fn attach(endpoint: &LocalEndpoint, session: &str) -> Result<AppHost, Error> {
+    let attached = async { AppHost::attach(endpoint.driver().await?, Some(session)).await };
     let attached = timeout(ATTACHED_WITHIN, attached).await;
     attached.unwrap_or_else(|_| Err(Error::Protocol("the service does not answer".into())))
 }
@@ -92,9 +73,9 @@ impl WatchWindow {
         if let Some(endpoint) = endpoint.cloned() {
             let (answers, answered) = mpsc::unbounded_channel();
             let (tell, mut news) = mpsc::unbounded_channel();
-            let (session, made) = (self.link.session.clone(), self.link.created_ms);
+            let session = self.link.session.clone();
             let tell = move |news| drop(tell.send(news));
-            (self.link.tasks).spawn(watch(endpoint, session, made, answered, tell));
+            (self.link.tasks).spawn(watch(endpoint, session, answered, tell));
             let files = cx.new(|cx| {
                 cx.spawn(async move |files, cx| {
                     while let Some(news) = news.recv().await {
@@ -193,7 +174,9 @@ mod session_tests {
     use std::time::Duration;
 
     use clast_browser_engine_fake::FakeEngine;
-    use clast_browser_sdk::{AppAnswer, AppWant, Client, FileOutcome, Notice, SecretValue, Tab};
+    use clast_browser_sdk::{
+        AppAnswer, AppWant, Client, Endpoint, FileOutcome, Notice, SecretValue, Tab,
+    };
     use clast_browser_service::Service;
     use tokio::net::{UnixListener, UnixStream};
     use tokio::sync::{broadcast, mpsc::UnboundedReceiver, mpsc::UnboundedSender};
@@ -283,7 +266,8 @@ mod session_tests {
             let (answers, answered) = mpsc::unbounded_channel();
             let (tell, news) = mpsc::unbounded_channel();
             let tell = move |news| drop(tell.send(news));
-            let watched = watch(endpoint.clone(), self.id.clone(), made, answered, tell);
+            let endpoint = LocalEndpoint::from(endpoint).for_session(&self.id, made);
+            let watched = watch(endpoint, self.id.clone(), answered, tell);
             Watching {
                 answers,
                 news,
@@ -455,8 +439,8 @@ mod session_tests {
         let mut watching = session.watch(&session.endpoint.clone()).await;
         session.go(SLOW).await;
         let (request, ..) = watching.asked().await;
-        let app = attach(&session.endpoint, &session.id, &mut None).await;
-        let app = app.unwrap().unwrap();
+        let app = attach(&LocalEndpoint::from(&session.endpoint), &session.id).await;
+        let app = app.unwrap();
         watching.answers.send((request, save("slow.txt"))).unwrap();
 
         let (_, mut stopped) = mpsc::unbounded_channel();

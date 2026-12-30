@@ -301,9 +301,8 @@ impl Background {
         }
         Some(match asked {
             AskedOn::Tab(tab) => {
-                let (home, tasks) = (self.endpoint.clone(), self.tasks.clone());
-                let link =
-                    Link::on_server(&tab, self.servers.clone(), home, tasks, self.svg.clone());
+                let (servers, tasks) = (self.servers.clone(), self.tasks.clone());
+                let link = Link::on_server(&tab, servers, &self.endpoint, tasks, self.svg.clone());
                 Target::Tab(link.into(), tab.tab)
             }
             AskedOn::Row(chosen) | AskedOn::Unknown(chosen) => {
@@ -315,15 +314,8 @@ impl Background {
     }
 
     fn link(&self, session: String) -> Link {
-        Link {
-            home: self.endpoint.clone(),
-            server: None,
-            session,
-            created_ms: None,
-            own: None,
-            tasks: self.tasks.clone(),
-            svg: self.svg.clone(),
-        }
+        let (tasks, svg) = (self.tasks.clone(), self.svg.clone());
+        Link::new(&self.endpoint, &session, None, tasks, svg)
     }
 }
 

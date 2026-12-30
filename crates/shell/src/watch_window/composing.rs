@@ -8,8 +8,8 @@
 use std::ops::Range;
 
 use gpui::{
-    App, Bounds, Context, ElementInputHandler, Entity, EntityId, InputHandler, Pixels, Point,
-    UTF16Selection, Window, canvas, prelude::*,
+    App, Bounds, ClipboardItem, Context, ElementInputHandler, Entity, EntityId, InputHandler,
+    Pixels, Point, TextInputConfiguration, UTF16Selection, Window, canvas, prelude::*,
 };
 use gpui_component::input::InputState;
 
@@ -106,15 +106,10 @@ impl BrowserWindow {
         }
     }
 
-    /// The address has the keys while the input method composes, for it or not.
-    pub(super) fn composes_at_address(&self, window: &Window, cx: &App) -> bool {
-        self.composing.is_some() && self.address.read(cx).has_focus(window, cx)
-    }
-
     /// Over the address, takes what is for a page or for an address before it
-    /// until that ends. It is there from the start of a composition: the
-    /// commit can come before the next drawing.
-    pub(super) fn swallow_composition(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    /// until that ends. It is always there: the commit can come before the
+    /// drawing after a switch.
+    pub(super) fn guard_composition(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let view = cx.entity();
         let address = self.address.read(cx);
         let (input, focus) = (address.input().clone(), address.focus_handle(cx));
@@ -135,9 +130,8 @@ impl BrowserWindow {
     }
 }
 
-/// Stands in for the address while the input method composes. From the end of a
-/// composition for elsewhere on, which is before the next drawing, all is the
-/// address's.
+/// Stands in for the address. From the end of a composition for elsewhere on,
+/// which is before the next drawing, all is the address's.
 struct ForAddress {
     view: Entity<BrowserWindow>,
     address: ElementInputHandler<InputState>,
@@ -217,6 +211,26 @@ impl InputHandler for ForAddress {
         if !self.swallows(true, cx) {
             self.address.unmark_text(window, cx);
         }
+    }
+
+    fn paste(&mut self, item: ClipboardItem, window: &mut Window, cx: &mut App) {
+        self.address.paste(item, window, cx);
+    }
+
+    fn accepts_text_input(&mut self, window: &mut Window, cx: &mut App) -> bool {
+        self.address.accepts_text_input(window, cx)
+    }
+
+    fn prefers_ime_for_printable_keys(&mut self, window: &mut Window, cx: &mut App) -> bool {
+        self.address.prefers_ime_for_printable_keys(window, cx)
+    }
+
+    fn text_input_configuration(
+        &mut self,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> TextInputConfiguration {
+        self.address.text_input_configuration(window, cx)
     }
 
     fn bounds_for_range(

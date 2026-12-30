@@ -162,17 +162,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         let options = window_options(cx);
         let opened = match watched {
             Some((session, tab)) => {
-                let link = Link {
-                    home: endpoint,
-                    server: None,
-                    session,
-                    created_ms: None,
-                    own: None,
-                    tasks,
-                    svg,
-                };
-                let (endpoint, tasks, svg) =
-                    (link.home.clone(), link.tasks.clone(), link.svg.clone());
+                let link = Link::new(&endpoint, &session, None, tasks.clone(), svg.clone());
                 let first = Some(Target::Tab(link.into(), tab));
                 cx.open_window(options, move |window, cx| {
                     rooted(window, cx, |window, cx| {
@@ -291,15 +281,13 @@ fn on_resize_band(padding: Edges<Pixels>, window: Size<Pixels>, at: Point<Pixels
 #[derive(Clone)]
 struct Link {
     /// This computer's service, wherever the session is. [`Link::here`] and
-    /// [`Link::service`] are for what is done with the session.
-    home: Endpoint,
+    /// [`Link::service`] are for what is done with the session. All that
+    /// connects for it shares when the session was made, once known.
+    home: LocalEndpoint,
     /// The server the session is on, if it is not on this computer. Its id
     /// and those of its tabs can be those of other ones here.
     server: Option<OnServer>,
     session: String,
-    /// When the session was made, once known: the list marks it when the
-    /// person leaves it.
-    created_ms: Option<u64>,
     /// The person's own tabs: the endpoint acts for them in the session, and
     /// no agent has these.
     own: Option<own::Unsent>,
@@ -345,35 +333,56 @@ struct Connection {
 }
 
 impl Link {
-    /// The tab of an agent on a server. For it the window only looks and
-    /// helps: it is no host there.
-    fn on_server(
-        on: &ServerTab,
-        servers: Entity<Servers>,
-        home: Endpoint,
+    /// To `session` on this computer. A notification and the command line do
+    /// not know when it was made.
+    fn new(
+        home: &Endpoint,
+        session: &str,
+        created_ms: Option<u64>,
         tasks: tokio::runtime::Handle,
         svg: SvgRenderer,
     ) -> Self {
         Self {
-            home,
-            server: Some(OnServer {
-                id: on.server,
-                name: on.name.clone(),
-                endpoint: on.endpoint.clone(),
-                servers,
-            }),
-            session: on.session.id.clone(),
-            created_ms: Some(on.session.created_ms),
+            home: LocalEndpoint::from(home).for_session(session, created_ms),
+            server: None,
+            session: session.to_owned(),
             own: None,
             tasks,
             svg,
         }
     }
 
+    /// The tab of an agent on a server. For it the window only looks and
+    /// helps: it is no host there.
+    fn on_server(
+        on: &ServerTab,
+        servers: Entity<Servers>,
+        home: &Endpoint,
+        tasks: tokio::runtime::Handle,
+        svg: SvgRenderer,
+    ) -> Self {
+        let session = &on.session;
+        Self {
+            server: Some(OnServer {
+                id: on.server,
+                name: on.name.clone(),
+                endpoint: on.endpoint.clone(),
+                servers,
+            }),
+            ..Self::new(home, &session.id, Some(session.created_ms), tasks, svg)
+        }
+    }
+
+    /// When the session was made, once known: the list marks it when the
+    /// person leaves it.
+    fn created_ms(&self) -> Option<u64> {
+        self.home.created_ms()
+    }
+
     fn same_session(&self, other: &Self) -> bool {
         let server = |link: &Self| link.server.as_ref().map(|on| on.id);
         // On this computer the time may not be known yet.
-        let known = self.created_ms.zip(other.created_ms);
+        let known = self.created_ms().zip(other.created_ms());
         server(self) == server(other)
             && self.session == other.session
             && known.is_none_or(|(one, other)| one == other)
@@ -388,18 +397,13 @@ impl Link {
     fn service(&self) -> AnyEndpoint {
         match &self.server {
             Some(on) => on.endpoint.clone().into(),
-            None => self.session_here().into(),
+            None => self.home.clone().into(),
         }
-    }
-
-    /// The same if it is this computer's, as [`Self::here`].
-    fn session_here(&self) -> LocalEndpoint {
-        LocalEndpoint::from(&self.home).for_session(&self.session, self.created_ms)
     }
 
     /// The same if it is this computer's. Notes, recordings, settings and
     /// the person's own tabs work with no other.
-    fn here(&self) -> Option<&Endpoint> {
+    fn here(&self) -> Option<&LocalEndpoint> {
         self.server.is_none().then_some(&self.home)
     }
 
@@ -407,7 +411,7 @@ impl Link {
     fn left(&self) -> Option<Selected> {
         let session = SessionKey {
             id: self.session.clone(),
-            created_ms: self.created_ms?,
+            created_ms: self.created_ms()?,
         };
         Some(match &self.server {
             Some(on) => Selected::There(Chosen {
@@ -1031,18 +1035,17 @@ impl WatchWindow {
                 let listed = tasks.spawn(async move {
                     timeout(Duration::from_secs(3), endpoint.list_sessions()).await
                 });
-                let Ok(Ok(Ok(sessions))) = listed.await else {
-                    cx.background_executor().timer(Duration::from_secs(2)).await;
-                    continue;
+                let sessions = match listed.await {
+                    Ok(Ok(Ok(sessions))) => sessions,
+                    // The id of another one by now: the watch ends.
+                    Ok(Ok(Err(error))) if error.code().is_some() => return,
+                    _ => {
+                        cx.background_executor().timer(Duration::from_secs(2)).await;
+                        continue;
+                    }
                 };
                 if let Some(session) = sessions.into_iter().find(|s| s.id == session) {
                     this.update(cx, |view, cx| {
-                        // The id of another one by now: that watch ends.
-                        let known = view.link.created_ms;
-                        if known.is_some_and(|known| known != session.created_ms) {
-                            return;
-                        }
-                        view.link.created_ms = Some(session.created_ms);
                         view.chromium = session.engine.as_deref() == Some("chromium");
                         cx.notify();
                     })
@@ -1325,10 +1328,12 @@ impl WatchWindow {
 
     /// Records the element the person picks next in the page.
     fn record(&mut self, cx: &mut Context<Self>) {
-        if self.link.here().is_none() || !self.can_pick(cx) || self.annotating() {
+        let Some(endpoint) = self.link.here().cloned() else {
+            return;
+        };
+        if !self.can_pick(cx) || self.annotating() {
             return;
         }
-        let endpoint = self.link.session_here();
         let (recorder, feed) = recording::channel();
         let tab = self.tab.clone();
         let source = Source::Watched(self.link.session.clone());
@@ -2796,21 +2801,14 @@ mod tests {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();
-        let link = Link {
-            server: None,
-            home: Endpoint {
-                socket: "/nowhere/browser.sock".into(),
-                state_dir: None,
-                token: None,
-                host_token: None,
-            },
-            session: "w1".into(),
-            created_ms: None,
-            own: None,
-            tasks: runtime.handle().clone(),
-            svg: cx.update(|cx| cx.svg_renderer()),
+        let endpoint = Endpoint {
+            socket: "/nowhere/browser.sock".into(),
+            state_dir: None,
+            token: None,
+            host_token: None,
         };
-        let (endpoint, tasks, svg) = (link.home.clone(), link.tasks.clone(), link.svg.clone());
+        let (tasks, svg) = (runtime.handle().clone(), cx.update(|cx| cx.svg_renderer()));
+        let link = Link::new(&endpoint, "w1", None, tasks.clone(), svg.clone());
         let first = Some(Target::Tab(link.into(), Tab("t1".into())));
         let (_, window) = cx.add_window_view(|window, cx| {
             let view = cx.new(|cx| BrowserWindow::new(endpoint, tasks, svg, first, window, cx));
