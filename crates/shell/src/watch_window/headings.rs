@@ -88,11 +88,10 @@ impl Headings {
             }
             // A move within the page is no load.
             Event::UrlChanged { tab, url } => {
-                let page = |url: &str| url.split('#').next().map(str::to_owned);
-                self.entered.retain(|id, entered| {
-                    let there = id == tab && entered.way == Way::Ahead;
-                    !(there && page(&entered.url) == page(url))
-                });
+                let there = |entered: &Entered| entered.way == Way::Ahead && entered.url == *url;
+                if self.entered.get(tab).is_some_and(there) {
+                    self.entered.remove(tab);
+                }
             }
             Event::TabClosed { tab } => {
                 self.started.remove(tab);
@@ -198,9 +197,9 @@ mod tests {
             tab: id(),
             url: url.into(),
         };
-        assert!(!left(&[moved("https://two.test/#a")]));
-        assert!(left(&[moved("https://one.test/#a")]), "the old page");
-        assert!(left(&[started(TWO), moved("https://two.test/#a")]));
+        assert!(!left(&[moved(TWO)]));
+        assert!(left(&[moved("https://two.test/#a")]), "the one before");
+        assert!(left(&[started(TWO), moved(TWO)]));
 
         // The browser says only now that it set out for the one before.
         let mut headings = Headings::default();
