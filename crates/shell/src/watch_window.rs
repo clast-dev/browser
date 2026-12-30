@@ -1346,6 +1346,8 @@ impl WatchWindow {
         let free = self.pending.is_none() && !self.annotating();
         if self.ended.is_none() && free && self.send.send(command).is_ok() {
             self.pending = Some(pending);
+            // Seen: what comes of this shows next.
+            self.error_closed = true;
             self.popup = None;
             self.loads.reset();
             self.focus.focus(window, cx);
@@ -3123,6 +3125,25 @@ mod tests {
         view.update(cx, |view, cx| view.close_notice(Notice::Control, cx));
         control.error = Some("The browser service is gone.".into());
         assert_eq!(shown(cx, &control), Some(Notice::Control), "another error");
+    }
+
+    #[gpui::test]
+    fn asking_for_control_makes_room_for_what_comes_of_it(cx: &mut TestAppContext) {
+        let (view, cx) = watching(cx);
+        view.update_in(cx, |view, window, cx| {
+            let mut control = asked(false);
+            control.error = Some("The browser did not answer.".into());
+            view.update_control(control.clone(), window);
+            let shown = |view: &WatchWindow| view.said().map(|(notice, _)| notice);
+            assert_eq!(shown(view), Some(Notice::Control));
+            view.change_control(window, cx);
+            assert_eq!(shown(view), Some(Notice::Waiting));
+            view.update_control(control.clone(), window);
+            assert_eq!(shown(view), Some(Notice::Waiting), "a poll meanwhile");
+            control.transition += 1;
+            view.update_control(control, window);
+            assert_eq!(shown(view), Some(Notice::Control), "it failed again");
+        });
     }
 
     #[gpui::test]
