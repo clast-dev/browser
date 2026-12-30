@@ -23,6 +23,9 @@ pub(super) struct Headings {
 struct Entered {
     url: String,
     way: Way,
+    /// What the person entered before it, for which the browser has yet to set
+    /// out as well.
+    before: Vec<String>,
 }
 
 #[derive(PartialEq)]
@@ -35,14 +38,35 @@ enum Way {
     Elsewhere,
 }
 
+impl Entered {
+    fn set_out(&mut self, url: &str) {
+        if self.url == url {
+            self.way = Way::SetOut;
+            self.before.clear();
+        } else if self.way == Way::Ahead
+            && let Some(at) = self.before.iter().position(|before| before == url)
+        {
+            self.before.drain(..=at);
+        } else {
+            self.way = Way::Elsewhere;
+        }
+    }
+}
+
 impl Headings {
     /// The person sends `tab` to `url`, or without one stops it or moves
     /// through its history.
     pub fn enter(&mut self, tab: Tab, url: Option<String>) {
         match url.filter(|url| url != BLANK) {
             Some(url) => {
+                let last = self.entered.remove(&tab.0);
+                let last = last.filter(|last| last.way == Way::Ahead);
+                let before = last.map_or_else(Vec::new, |mut last| {
+                    last.before.push(last.url);
+                    last.before
+                });
                 let way = Way::Ahead;
-                self.entered.insert(tab.0, Entered { url, way });
+                self.entered.insert(tab.0, Entered { url, way, before });
             }
             None => drop(self.entered.remove(&tab.0)),
         }
@@ -52,10 +76,7 @@ impl Headings {
         match event {
             Event::NavigationStarted { tab, url } if !is_error_page(url) => {
                 if let Some(entered) = self.entered.get_mut(tab) {
-                    entered.way = match entered.url == *url {
-                        true => Way::SetOut,
-                        false => Way::Elsewhere,
-                    };
+                    entered.set_out(url);
                 }
                 self.started.insert(tab.clone(), url.clone());
             }
@@ -64,6 +85,14 @@ impl Headings {
                 if !self.entered.get(tab).is_some_and(ahead) {
                     self.entered.remove(tab);
                 }
+            }
+            // A move within the page is no load.
+            Event::UrlChanged { tab, url } => {
+                let page = |url: &str| url.split('#').next().map(str::to_owned);
+                self.entered.retain(|id, entered| {
+                    let there = id == tab && entered.way == Way::Ahead;
+                    !(there && page(&entered.url) == page(url))
+                });
             }
             Event::TabClosed { tab } => {
                 self.started.remove(tab);
@@ -163,6 +192,27 @@ mod tests {
         ]));
         assert!(!left(&[started(ONE)]), "the page went elsewhere");
         assert!(!left(&[Event::TabClosed { tab: id() }]));
+
+        // The page moves to a fragment, which is no load.
+        let moved = |url: &str| Event::UrlChanged {
+            tab: id(),
+            url: url.into(),
+        };
+        assert!(!left(&[moved("https://two.test/#a")]));
+        assert!(left(&[moved("https://one.test/#a")]), "the old page");
+        assert!(left(&[started(TWO), moved("https://two.test/#a")]));
+
+        // The browser says only now that it set out for the one before.
+        let mut headings = Headings::default();
+        for url in [ONE, TWO] {
+            headings.enter(tab.clone(), Some(url.into()));
+        }
+        for event in [started(ONE), committed(ONE), started(TWO)] {
+            headings.follow(&event);
+            assert_eq!(headings.entered(&tab), Some(TWO));
+        }
+        headings.follow(&started(ONE));
+        assert_eq!(headings.entered(&tab), None);
 
         let mut headings = Headings::default();
         for url in [None, Some(BLANK.to_owned())] {

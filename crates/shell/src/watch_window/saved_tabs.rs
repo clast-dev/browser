@@ -249,6 +249,27 @@ impl Saver {
         self.write();
     }
 
+    /// The person sent `tab` to `url`, and there is no list of the service any
+    /// more.
+    pub fn goes(&mut self, tab: &Tab, url: String) {
+        if url == BLANK || url.len() > MAX_URL {
+            return;
+        }
+        let id = id_of(self.workspace, &tab.0);
+        let tabs = &mut self.next.tabs;
+        match tabs.iter_mut().find(|tab| tab.id == id) {
+            Some(tab) if tab.url == url => {}
+            Some(tab) => (tab.url, tab.title) = (url, String::new()),
+            // It was blank.
+            None => tabs.push(SavedTab {
+                id,
+                url,
+                title: String::new(),
+            }),
+        }
+        self.write();
+    }
+
     /// `tab` left the list of the service. Comes before the [`Self::note`]
     /// without it.
     pub fn left(&mut self, tab: &str) {

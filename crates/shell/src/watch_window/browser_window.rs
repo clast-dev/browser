@@ -2791,7 +2791,7 @@ mod tests {
             });
             assert_eq!(window.asked.commands(), [], "{keys}");
             window.cx.simulate_keystrokes(keys);
-            assert_eq!(window.asked.commands(), [asks.clone()], "{keys}");
+            assert_eq!(window.asked.commands(), vec![asks.clone()], "{keys}");
             // It did not work.
             window.answer(asks, Some("No."));
         }
@@ -2831,6 +2831,12 @@ mod tests {
         assert_eq!(window.asked.commands(), [], "it is on show");
         window.cx.simulate_keystrokes("ctrl-tab");
         assert_eq!(window.asked.commands(), [select("t2")]);
+        // One of those to come closed since.
+        window.cx.simulate_keystrokes("ctrl-tab");
+        assert_eq!(window.asked.commands(), [select("t0")]);
+        window.change(|frame| frame.apply(&Event::TabClosed { tab: "t0".into() }));
+        window.cx.simulate_keystrokes("ctrl-tab");
+        assert_eq!(window.asked.commands(), [select("t1")]);
     }
 
     #[gpui::test]
