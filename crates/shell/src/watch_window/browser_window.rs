@@ -2894,6 +2894,10 @@ mod tests {
         let stop = window.cx.debug_bounds("toolbar-Stop").unwrap().center();
         window.cx.simulate_click(stop, Modifiers::none());
         assert_eq!(window.asked.goes(), [("t0".to_owned(), None)]);
+        window.cx.simulate_keystrokes("ctrl-w");
+        window.enter(TWO);
+        window.cx.simulate_keystrokes("enter");
+        assert_eq!(window.asked.goes(), [], "a tab that closes");
     }
 
     #[gpui::test]

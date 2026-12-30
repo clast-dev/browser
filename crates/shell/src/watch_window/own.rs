@@ -704,8 +704,11 @@ impl OwnTabs {
     }
 
     /// The person sends `tab` where `input` leads. A reload before it is there
-    /// goes there too.
+    /// goes there too. A tab on its way out goes nowhere.
     pub fn sends(&mut self, tab: &Tab, input: &DriveInput) {
+        if self.is_closing(tab) {
+            return;
+        }
         let url = match input {
             DriveInput::Navigate { url } => Some(url.clone()),
             _ => None,
