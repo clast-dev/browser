@@ -467,6 +467,26 @@ try {
   [Desk]::Press(0x11, 0x57)
   Await 'Ctrl+W closes the tab' { $app.Refresh(); $app.MainWindowTitle -eq 'Clast Browser' -and -not (FindPage) } | Out-Null
   Capture 'own-closed'
+  # Letters of a Russian layout are key presses, in a field and on a button,
+  # and a dead key with its letter on the button changes no field.
+  Set-Content "$files/keys.html" '<title>Keys:</title><input autofocus><button>Go</button><script>onkeydown = e => { if (e.key.length === 1) document.title += e.key; else if (e.key === "Enter") document.title += `|${document.querySelector("input").value}` }</script>'
+  [Desk]::Press(0x11, 0x54)
+  Start-Sleep 1
+  TypeAddress "127.0.0.1:$filesPort/keys.html"
+  [Desk]::Press(0x0D)
+  Await 'the page for keys opens' { $app.Refresh(); $app.MainWindowTitle -match '^Keys:' } | Out-Null
+  $russian = [Desk]::LoadKeyboardLayout('00000419', 1)
+  [void][Desk]::PostMessage($script:window, 0x50, [IntPtr]::Zero, $russian)
+  Start-Sleep -Milliseconds 500
+  [Desk]::Press(0x41); [Desk]::Press(0x51)                        # ф and й
+  [Desk]::Press(0x09); [Desk]::Press(0x41)                        # ф on the button
+  [void][Desk]::PostMessage($script:window, 0x50, [IntPtr]::Zero, $german)
+  Start-Sleep -Milliseconds 500
+  [Desk]::Press(0xDD); [Desk]::Press(0x45); [Desk]::Press(0x0D)   # é on the button
+  Await 'the page hears each letter, and only its field has some' { $app.Refresh(); $app.MainWindowTitle -match '^Keys:фйфé\|фй( |$)' } | Out-Null
+  Capture 'own-keys'
+  [Desk]::Press(0x11, 0x57)
+  Await 'Ctrl+W closes the page for keys' { $app.Refresh(); $app.MainWindowTitle -eq 'Clast Browser' -and -not (FindPage) } | Out-Null
   # A link over its whole page. The new tab waits behind the shown one for Ctrl
   # and the middle button, and shows at once for Shift.
   $dir = New-Item -ItemType Directory "$state-links"

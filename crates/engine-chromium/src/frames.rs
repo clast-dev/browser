@@ -16,7 +16,10 @@ use serde_json::{Value, json};
 use tokio::time::Instant;
 
 use crate::snapshot::{self, Document};
-use crate::{INPUT_WORLD, MAX_FRAME_DEPTH, Shared, Tab, keys, lock_held, str_field, verdict};
+use crate::{
+    FRAME_WITHIN, FrameWorld, INPUT_WORLD, MAX_FRAME_DEPTH, Shared, Tab, keys, lock_frames,
+    lock_held, str_field, verdict,
+};
 
 /// How many frames of a page a snapshot reads; it marks the others unread.
 pub(crate) const MAX_FRAMES: usize = 64;
@@ -98,6 +101,17 @@ const ACTIVE: &str = "function () {
     return at;
 }";
 
+/// Called with what [`ACTIVE`] finds: true if text goes into it, else the
+/// element. An `EditContext` takes text for an element that holds none itself.
+const TAKES_TEXT: &str = "(at) => {
+    const takes = at instanceof HTMLInputElement
+        ? /^(text|search|url|tel|email|password|number)$/.test(at.type) && !at.readOnly
+        : at instanceof HTMLTextAreaElement
+            ? !at.readOnly
+            : at?.isContentEditable || at?.editContext;
+    return takes ? true : at;
+}";
+
 /// The elements that can show another document.
 const FRAME_OWNERS: [&str; 4] = ["iframe", "frame", "object", "embed"];
 
@@ -164,6 +178,14 @@ impl Element {
     }
 }
 
+/// What has the focus in a document, for a person's text.
+enum TextFocus {
+    /// An element, and whether text goes into it.
+    Element(bool),
+    /// The frame with this id.
+    Frame(String),
+}
+
 /// An element as an object in the isolated world of its document.
 pub(crate) struct Object {
     pub(crate) session: String,
@@ -177,6 +199,14 @@ fn find_frame<'a>(tree: &'a Value, frame: &str) -> Option<&'a Value> {
     }
     let children = tree["childFrames"].as_array()?;
     children.iter().find_map(|child| find_frame(child, frame))
+}
+
+/// The closed shadow root of a `DOM.describeNode` node: a script cannot look
+/// into one from outside.
+fn closed_root(node: &Value) -> Option<i64> {
+    let roots = node["shadowRoots"].as_array()?;
+    let root = roots.iter().find(|r| r["shadowRootType"] == "closed")?;
+    root["backendNodeId"].as_i64()
 }
 
 impl Shared {
@@ -489,16 +519,114 @@ impl Shared {
             if FRAME_OWNERS.contains(&owner) && node["frameId"].is_string() {
                 return Ok(element.frame.is_some() || node["backendNodeId"] != element.node);
             }
-            // A script cannot look into a closed root from outside.
-            let closed = node["shadowRoots"].as_array().and_then(|roots| {
-                let root = roots.iter().find(|r| r["shadowRootType"] == "closed")?;
-                root["backendNodeId"].as_i64()
-            });
-            let Some(closed) = closed else {
+            let Some(closed) = closed_root(node) else {
                 return Ok(false);
             };
             within.node = closed;
         }
+    }
+
+    /// Whether what has the focus takes text. Chromium does not ask: it puts
+    /// inserted and composed text into the last text field, and the focus with
+    /// it. True for a page that cannot be read: its text goes where it did.
+    pub(crate) async fn focus_takes_text(&self, tab: &Tab) -> bool {
+        self.find_text_focus(tab).await.unwrap_or(true)
+    }
+
+    async fn find_text_focus(&self, tab: &Tab) -> Result<bool> {
+        let mut world = Arc::new(FrameWorld {
+            cdp: self.cdp.clone(),
+            session: tab.session.clone(),
+            attached: false,
+            context: self.isolated_world(tab).await?,
+        });
+        let mut focus = self.text_focus(tab, &world).await;
+        if focus.is_err() {
+            self.forget_world(tab).await;
+        }
+        let mut depth = 0;
+        loop {
+            let frame = match focus? {
+                TextFocus::Element(takes) => return Ok(takes),
+                TextFocus::Frame(_) if depth == MAX_FRAME_DEPTH => return Ok(true),
+                TextFocus::Frame(frame) => frame,
+            };
+            depth += 1;
+            let inner = self.text_focus_in(tab, &world, frame);
+            (world, focus) = tokio::time::timeout(FRAME_WITHIN, inner)
+                .await
+                .map_err(|_| EngineError::Engine("a frame did not answer".into()))??;
+        }
+    }
+
+    /// [`Self::text_focus`] in `frame`, a frame of `parent`'s document.
+    async fn text_focus_in(
+        &self,
+        tab: &Tab,
+        parent: &FrameWorld,
+        frame: String,
+    ) -> Result<(Arc<FrameWorld>, Result<TextFocus>)> {
+        let known = lock_frames(tab).worlds.get(&frame).cloned();
+        if let Some(world) = known
+            && let Ok(focus) = self.text_focus(tab, &world).await
+        {
+            return Ok((world, Ok(focus)));
+        }
+        // Not seen before, or it shows another document now.
+        let world = Arc::new(self.frame_world(tab, parent, &frame).await?);
+        lock_frames(tab).worlds.insert(frame, world.clone());
+        let focus = self.text_focus(tab, &world).await;
+        Ok((world, focus))
+    }
+
+    /// What has the focus in the document of `world`.
+    async fn text_focus(&self, tab: &Tab, world: &FrameWorld) -> Result<TextFocus> {
+        const GROUP: &str = "clast-text-focus";
+        let session = Some(world.session.as_str());
+        // At once, so that the page cannot move the focus in between.
+        let look = format!("function () {{ return ({TAKES_TEXT})(({ACTIVE}).call(this)); }}");
+        let found = async {
+            let mut within = json!({ "executionContextId": world.context });
+            loop {
+                within["functionDeclaration"] = json!(look);
+                within["objectGroup"] = json!(GROUP);
+                let active = self
+                    .frame_call(tab, session, "Runtime.callFunctionOn", within)
+                    .await?;
+                let Some(active) = active["result"]["objectId"].as_str() else {
+                    return Ok(TextFocus::Element(active["result"]["value"] == true));
+                };
+                let node = json!({ "objectId": active, "depth": 0 });
+                let node = self
+                    .frame_call(tab, session, "DOM.describeNode", node)
+                    .await?;
+                let node = &node["node"];
+                if FRAME_OWNERS.contains(&node["localName"].as_str().unwrap_or_default()) {
+                    // Without a frame it is a plugin, such as a PDF's form.
+                    return Ok(match node["frameId"].as_str() {
+                        Some(frame) => TextFocus::Frame(frame.to_owned()),
+                        None => TextFocus::Element(true),
+                    });
+                }
+                let Some(closed) = closed_root(node) else {
+                    return Ok(TextFocus::Element(false));
+                };
+                let root = json!({
+                    "backendNodeId": closed,
+                    "executionContextId": world.context,
+                    "objectGroup": GROUP,
+                });
+                let root = self
+                    .frame_call(tab, session, "DOM.resolveNode", root)
+                    .await?;
+                within = json!({ "objectId": root["object"]["objectId"] });
+            }
+        }
+        .await;
+        let release = json!({ "objectGroup": GROUP });
+        self.cdp
+            .send_and_forget(session, "Runtime.releaseObjectGroup", release);
+        found
     }
 
     /// The loader ids of the frame documents refs name that are gone.
