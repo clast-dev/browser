@@ -746,6 +746,7 @@ impl Shell {
                 let notice = share_notice(PERSONAL_COPIED, notes.unwrap_or(0));
                 self.copy_code(&share_text(&code, notes.is_some()), notice);
                 self.personal.share_notice = Some(tab);
+                self.sync_share_notice();
             }
             ShareReply::State(shared) => {
                 let claimed = shared.claimed && !self.personal.shares(&tab);

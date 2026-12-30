@@ -2122,6 +2122,7 @@ impl Shell {
             }
         }
         self.frame = frame;
+        self.sync_share_notice();
         self.look_for_search_links(cx);
         if (ready || selected)
             && !personal

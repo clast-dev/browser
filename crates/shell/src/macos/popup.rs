@@ -132,6 +132,10 @@ pub(super) enum Corner {
     TopRight,
 }
 
+/// How far above its point AppKit draws a menu's edge: the first item is at
+/// the point. Measured on macOS 27.3.
+pub(super) const MENU_INSET: f32 = 5.;
+
 /// Shows a menu of `items` (title, enabled) with its `corner` at `at` (from
 /// the top left of `view`), over the page, which hides a GPUI popover.
 /// `picked` gets the index the person chose once the menu closes, and

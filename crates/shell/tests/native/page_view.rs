@@ -1980,8 +1980,6 @@ async fn a_new_agent_gets_the_tabs_notes_with_the_code(
     })
     .await;
     capture_note_state(cx, &native, "notes-send-narrow").await;
-    native.setContentSize(size);
-    wait_for_next_frame(cx, window).await;
 
     let mut clipboard = Clipboard::save();
     clipboard.write("");
@@ -1989,6 +1987,8 @@ async fn a_new_agent_gets_the_tabs_notes_with_the_code(
     recording_clip::click_button(cx, window, &chrome, "More ways to send notes").await;
     let text = wait_for(cx, "the copied code", |_| clipboard.copied_code()).await;
     drop(clipboard);
+    native.setContentSize(size);
+    wait_for_next_frame(cx, window).await;
     // The note history test left drafts too.
     assert_eq!(items.take(), ["Send 3 from this tab", "Copy for Agent"]);
     let line = text.lines().next().unwrap();
