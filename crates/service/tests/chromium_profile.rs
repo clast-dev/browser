@@ -451,6 +451,82 @@ fn signal(pid: u32, name: &str) {
     assert!(sent.unwrap().success());
 }
 
+/// The 15 s `docs/reference.md` states, and some more for a busy machine.
+#[cfg(unix)]
+const ENDS_WITHIN: Duration = Duration::from_secs(20);
+
+/// Browsers held by SIGSTOP. A failed test ends them: they would outlive it.
+#[cfg(unix)]
+struct Stuck(Vec<u32>);
+
+#[cfg(unix)]
+impl Drop for Stuck {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            for pid in self.0.iter().map(u32::to_string) {
+                let _ = Command::new("kill").args(["-9", &pid]).status();
+            }
+        }
+    }
+}
+
+/// Stops the service, which has to end itself and the `stuck` browsers.
+#[cfg(unix)]
+async fn ends_in_time(service: &mut Service, stuck: &Stuck) {
+    signal(service.child.id(), "TERM");
+    let deadline = Instant::now() + ENDS_WITHIN;
+    let status = loop {
+        if let Some(status) = service.child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(Instant::now() < deadline, "the service did not end");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert!(status.success(), "{status}");
+    let left = processes::all().into_iter().map(|p| p.pid);
+    let left: Vec<_> = left.filter(|pid| stuck.0.contains(pid)).collect();
+    assert!(left.is_empty(), "browsers outlived their service: {left:?}");
+}
+
+/// Each stuck browser gets 10 s to quit, all of them the same ones (#1240).
+#[cfg(unix)]
+#[tokio::test]
+async fn a_service_ends_in_time_with_several_stuck_browsers() {
+    let mut service = Service::launch(&["--engine-sleep-after", "off"]).await;
+    for _ in 0..3 {
+        service.workspace().await.open_tab(None).await.unwrap();
+    }
+    let stuck = Stuck(service.browsers());
+    assert_eq!(stuck.0.len(), 3);
+    for pid in &stuck.0 {
+        signal(*pid, "STOP");
+    }
+    ends_in_time(&mut service, &stuck).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_service_ends_in_time_while_a_browser_hangs_as_it_starts() {
+    let dir = tempfile::tempdir().unwrap();
+    let hangs = dir.path().join("chrome-headless-hangs");
+    // Written by another process: a child another test starts meanwhile
+    // could hold the file open, and then it does not run.
+    let script = r#"printf '#!/bin/sh\nkill -STOP $$\n' > "$0" && chmod +x "$0""#;
+    let written = Command::new("sh").args(["-c", script]).arg(&hangs).status();
+    assert!(written.unwrap().success());
+    let mut service = Service::launch(&["--chrome", hangs.to_str().unwrap()]).await;
+    let mut agent = service.workspace().await;
+    let opening = tokio::spawn(async move { agent.open_tab(None).await });
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while service.browsers().is_empty() {
+        assert!(Instant::now() < deadline, "no browser started");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let stuck = Stuck(service.browsers());
+    ends_in_time(&mut service, &stuck).await;
+    assert!(opening.await.unwrap().is_err());
+}
+
 /// The limit is for agents.
 #[tokio::test]
 async fn the_persons_workspace_needs_no_place_among_the_sessions() {

@@ -84,7 +84,8 @@ impl Browser {
 
     pub(crate) async fn stop(mut self) {
         processes::terminate(self.daemon.id().expect("daemon is running"));
-        let status = tokio::time::timeout(Duration::from_secs(10), self.daemon.wait())
+        // A slow browser gets 10 s to quit, after 5 s for running downloads.
+        let status = tokio::time::timeout(Duration::from_secs(20), self.daemon.wait())
             .await
             .expect("test daemon did not stop")
             .unwrap();
