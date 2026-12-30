@@ -1345,6 +1345,7 @@ async fn run(
                     tell.send(Told::Answered(command, error)).ok();
                 }
             },
+            () = until_due(headings.due()) => headings.give_up(Instant::now()),
             Some(news) = news.recv() => {
                 if let News::Asked { tab, want: AppWant::Download { .. }, .. } = &news {
                     empty.asked = Some((tab.clone(), Instant::now()));
@@ -1430,6 +1431,13 @@ async fn reason(person: &Endpoint, tab: &Tab, url: &str) -> Option<String> {
     };
     let why = timeout(RELEASED_WITHIN, asks).await;
     why.ok().and_then(Result::ok).flatten()
+}
+
+async fn until_due(due: Option<Instant>) {
+    match due {
+        Some(due) => tokio::time::sleep_until(due).await,
+        None => std::future::pending().await,
+    }
 }
 
 /// Whether the person asked for `tab` behind the shown one. One that the

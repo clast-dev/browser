@@ -667,11 +667,14 @@ impl BrowserWindow {
         let heading = self.own.read(cx).first_heading().map(str::to_owned);
         let heading =
             heading.filter(|_| !self.expecting && (failed || self.leaving == Leaving::No));
+        // The list does not say yet that the tab set out for it.
+        let going = back.as_ref().filter(|(_, going)| *going);
+        let going = going.map(|(url, _)| url.clone());
         first = first.or(back.and_then(|(url, going)| (!going).then_some(url)));
         self.sync_title(row.as_ref(), window);
         let url = row.as_ref().map_or("", |row| match row.url.as_str() {
             "about:blank" => heading.as_deref().unwrap_or_default(),
-            url => url,
+            url => going.as_deref().unwrap_or(url),
         });
         if failed && self.shown.is_none() {
             // The address went nowhere, so it is the person's to send again.
@@ -2071,6 +2074,7 @@ mod tests {
         window.change(|frame| assert!(frame.tabs.select(&Tab("t0".into()))));
         let departing = own.read_with(window.cx, |own, _| own.departing());
         assert_eq!((departing, window.loads()), (vec!["t0".into()], 0));
+        assert_eq!(window.address(), TWO, "before the browser says so");
     }
 
     #[gpui::test]
