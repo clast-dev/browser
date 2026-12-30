@@ -1336,6 +1336,7 @@ async fn run(
                     tell.send(Told::Answered(command, error)).ok();
                 }
             },
+            () = until_due(headings.due()) => headings.give_up(Instant::now()),
             Some(news) = news.recv() => {
                 if let News::Asked { tab, want: AppWant::Download { .. }, .. } = &news {
                     empty.asked = Some((tab.clone(), Instant::now()));
@@ -1394,6 +1395,13 @@ async fn run(
                 empty.leave(person, &mut session).await?;
             }
         }
+    }
+}
+
+async fn until_due(due: Option<Instant>) {
+    match due {
+        Some(due) => tokio::time::sleep_until(due).await,
+        None => std::future::pending().await,
     }
 }
 

@@ -1,8 +1,10 @@
 //! Where the person's own tabs are on their way to.
 
 use std::collections::HashMap;
+use std::time::Duration;
 
 use clast_browser_sdk::{Event, Tab};
+use tokio::time::Instant;
 
 use super::saved_tabs::BLANK;
 use crate::{Frame, TabRow};
@@ -11,6 +13,10 @@ use crate::{Frame, TabRow};
 pub(super) fn is_error_page(url: &str) -> bool {
     url.starts_with("chrome-error:")
 }
+
+/// How long the browser may take to set out for an address. A stuck page or an
+/// open dialog can keep it from that for good, and the tab stays where it is.
+const SETS_OUT_WITHIN: Duration = Duration::from_secs(30);
 
 #[derive(Default)]
 pub(super) struct Headings {
@@ -23,6 +29,7 @@ pub(super) struct Headings {
 struct Entered {
     url: String,
     way: Way,
+    since: Instant,
     /// What the person entered before it, for which the browser has yet to set
     /// out as well.
     before: Vec<String>,
@@ -66,7 +73,14 @@ impl Headings {
                     last.before
                 });
                 let way = Way::Ahead;
-                self.entered.insert(tab.0, Entered { url, way, before });
+                let since = Instant::now();
+                let entered = Entered {
+                    url,
+                    way,
+                    since,
+                    before,
+                };
+                self.entered.insert(tab.0, entered);
             }
             None => drop(self.entered.remove(&tab.0)),
         }
@@ -99,6 +113,18 @@ impl Headings {
             }
             _ => {}
         }
+    }
+
+    /// When [`Self::give_up`] has something to do.
+    pub fn due(&self) -> Option<Instant> {
+        let ahead = self.entered.values().filter(|to| to.way == Way::Ahead);
+        ahead.map(|to| to.since + SETS_OUT_WITHIN).min()
+    }
+
+    /// Forgets the addresses that the browser did not set out for by `now`.
+    pub fn give_up(&mut self, now: Instant) {
+        self.entered
+            .retain(|_, to| to.way != Way::Ahead || to.since + SETS_OUT_WITHIN > now);
     }
 
     pub fn started(&self, tab: &Tab) -> Option<&str> {
@@ -154,6 +180,24 @@ mod tests {
 
     const ONE: &str = "https://one.test/";
     const TWO: &str = "https://two.test/";
+
+    #[test]
+    fn an_address_that_no_load_starts_for_counts_for_a_while() {
+        let tab = |id: &str| Tab(id.into());
+        let mut headings = Headings::default();
+        for id in ["t1", "t2"] {
+            headings.enter(tab(id), Some(ONE.into()));
+        }
+        let (id, url) = ("t2".to_owned(), ONE.to_owned());
+        headings.follow(&Event::NavigationStarted { tab: id, url });
+        let due = headings.due().unwrap();
+        headings.give_up(due - Duration::from_millis(1));
+        assert_eq!(headings.entered(&tab("t1")), Some(ONE));
+        headings.give_up(due);
+        assert_eq!(headings.entered(&tab("t1")), None);
+        assert_eq!(headings.entered(&tab("t2")), Some(ONE), "a slow server");
+        assert_eq!(headings.due(), None);
+    }
 
     #[test]
     fn an_address_counts_until_its_own_page_came_or_did_not() {
