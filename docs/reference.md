@@ -1189,7 +1189,8 @@ In MCP, pass the tab and at least one of `color_scheme` (`dark`, `light`,
 `default`) or `reduced_motion` (`reduce`, `no-preference`, `default`). Omitting
 a feature keeps its current setting. `default` follows the browser's
 underlying preference for that feature. Check `workspace_capabilities` for
-`emulate_media`. Other engines return `unsupported`.
+`emulate_media`. Other engines return `unsupported`. If the page crashes and
+the call answers `page_crashed`, the tab keeps the preferences it had.
 
 The override reaches the page and its frames, a cross-site frame included.
 `matchMedia` answers the new value at once; the page's `change` listeners run
