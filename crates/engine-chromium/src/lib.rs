@@ -1565,6 +1565,9 @@ fn loads_again() -> EngineError {
 
 const COMPOSE: &str = "Input.imeSetComposition";
 
+/// What a crash between the two answers of a device change leaves.
+const ONLY_AGENT_CHANGED: &str = "the page crashed: its user agent changed, but touch did not";
+
 /// What cancels the composition in the page. With none open, Chromium deletes
 /// what is selected, and only the page knows that. With a range to replace it
 /// first selects that, and this one is empty: the caret moves to the start of
@@ -4420,9 +4423,7 @@ impl Shared {
             },
         });
         if update.user_agent.is_some() && spoke.is_ok() && crashed(&touched) {
-            return Err(EngineError::Engine(
-                "the page crashed: its user agent changed, but touch did not".into(),
-            ));
+            return Err(EngineError::Engine(ONLY_AGENT_CHANGED.into()));
         }
         spoke.and(touched)
     }
@@ -4559,6 +4560,10 @@ impl Shared {
         };
         let said = match self.undo_size_of_crashed(tab, was.0).await {
             true if had == has_device() => return Err(e),
+            true if matches!(&e, EngineError::Engine(part) if part == ONLY_AGENT_CHANGED) => {
+                let said = format!("{ONLY_AGENT_CHANGED}, and the page keeps its size");
+                return Err(EngineError::Engine(said));
+            }
             true => "the page keeps its size, but touch and the user agent may have changed",
             false => "the size changed, but touch and the user agent may not have",
         };
@@ -4634,14 +4639,17 @@ impl Shared {
         // Kept before the call: a reply lost after Chromium applied it must
         // not leave the old values for the next call or a restore to send.
         // Every call sends the whole list, so a retry converges on this.
-        *tab.media.lock().unwrap_or_else(|e| e.into_inner()) = next;
-        self.call_any(
-            tab,
-            "Emulation.setEmulatedMedia",
-            json!({ "features": features }),
-        )
-        .await?;
-        Ok(())
+        let keep = |media| *tab.media.lock().unwrap_or_else(|e| e.into_inner()) = media;
+        keep(next);
+        let features = json!({ "features": features });
+        let told = self
+            .call_any(tab, "Emulation.setEmulatedMedia", features)
+            .await;
+        if matches!(told, Err(EngineError::PageCrashed)) {
+            // Chromium drops what a dying page did not answer.
+            keep(current);
+        }
+        told.map(drop)
     }
 
     /// Whether the page crashed, also when Chromium has yet to report it: a
@@ -12023,6 +12031,86 @@ mod tests {
                         shows(kept, &step).await;
                     }
                 }
+            }
+        }
+    }
+
+    /// #1221: Chromium drops media features that a dying page did not answer,
+    /// so the tab keeps the ones it had, for its next page and once it was
+    /// unloaded.
+    #[tokio::test]
+    async fn media_refused_by_a_crash_leave_the_ones_before() {
+        const PAGE: &str = "data:text/html,<title>-</title>";
+        let (_chromium, context) = launched().await;
+        context.set_max_loaded_tabs(Some(1)).unwrap();
+        let tab = context.open_tab(Some(PAGE)).await.unwrap();
+        let shows = async |media: MediaFeatures, step: &str| {
+            let read = "[matchMedia('(prefers-color-scheme: dark)').matches, \
+                        matchMedia('(prefers-reduced-motion: reduce)').matches].join()";
+            let within = Duration::from_secs(5);
+            let (_, read) = context.run_page_script(&tab, read, within).await.unwrap();
+            let dark = media.color_scheme == Some(ColorScheme::Dark);
+            let reduce = media.reduced_motion == Some(ReducedMotion::Reduce);
+            let wanted = format!("{dark},{reduce}");
+            assert!(
+                matches!(&read, clast_browser_engine::PageScriptValue::Returned(v) if *v == wanted),
+                "{step}: {read:?}, not {wanted}"
+            );
+        };
+        let media = |color_scheme, reduced_motion| MediaFeatures {
+            color_scheme,
+            reduced_motion,
+        };
+        let (dark, reduce) = (Some(ColorScheme::Dark), Some(ReducedMotion::Reduce));
+        let own = media(Some(ColorScheme::Default), Some(ReducedMotion::Default));
+        for (was, change, now) in [
+            (own, media(dark, None), media(dark, None)),
+            (media(dark, reduce), own, media(None, None)),
+            (
+                media(dark, reduce),
+                media(None, Some(ReducedMotion::Default)),
+                media(dark, None),
+            ),
+        ] {
+            // At first the call finds a page that is dying. Later ones crash
+            // it on the way, or just after.
+            for micros in [0, 0, 200, 500, 1000, 2000] {
+                let step = format!("{was:?}, {change:?}, {micros}");
+                context.emulate_media(&tab, was).await.unwrap();
+                let live = context.tab(&tab).await.unwrap();
+                let has = || *live.media.lock().unwrap();
+                let had = has();
+                shows(had, &step).await;
+                let crash = async {
+                    tokio::time::sleep(Duration::from_micros(micros)).await;
+                    let session = Some(live.session.as_str());
+                    context
+                        .cdp
+                        .send_and_forget(session, "Page.crash", json!({}));
+                };
+                let changed = if micros == 0 {
+                    crash.await;
+                    context.emulate_media(&tab, change).await
+                } else {
+                    tokio::join!(context.emulate_media(&tab, change), crash).0
+                };
+                while !context.cdp.crashed(&live.session) {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                let kept = match changed {
+                    Err(EngineError::PageCrashed) => had,
+                    Ok(()) if micros > 0 => now,
+                    changed => panic!("{step}: {changed:?}"),
+                };
+                assert_eq!(has(), kept, "{step}");
+                context.navigate(&tab, PAGE).await.unwrap();
+                shows(kept, &step).await;
+                drop(live);
+                let other = context.open_tab(None).await.unwrap();
+                assert!(context.live_tab(&tab).await.unwrap().is_none(), "{step}");
+                context.close_tab(&other).await.unwrap();
+                context.reload(&tab).await.unwrap();
+                shows(kept, &format!("unloaded, {step}")).await;
             }
         }
     }
