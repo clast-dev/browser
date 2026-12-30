@@ -101,14 +101,15 @@ const ACTIVE: &str = "function () {
     return at;
 }";
 
-/// Run on the element with the focus: whether text goes into it. An
-/// `EditContext` takes text for an element that holds none itself.
-const TAKES_TEXT: &str = "function () {
-    if (this instanceof HTMLInputElement) {
-        return /^(text|search|url|tel|email|password|number)$/.test(this.type) && !this.readOnly;
-    }
-    if (this instanceof HTMLTextAreaElement) return !this.readOnly;
-    return !!(this.isContentEditable || this.editContext);
+/// Called with what [`ACTIVE`] finds: true if text goes into it, else the
+/// element. An `EditContext` takes text for an element that holds none itself.
+const TAKES_TEXT: &str = "(at) => {
+    const takes = at instanceof HTMLInputElement
+        ? /^(text|search|url|tel|email|password|number)$/.test(at.type) && !at.readOnly
+        : at instanceof HTMLTextAreaElement
+            ? !at.readOnly
+            : at?.isContentEditable || at?.editContext;
+    return takes ? true : at;
 }";
 
 /// The elements that can show another document.
@@ -543,17 +544,19 @@ impl Shared {
         if focus.is_err() {
             self.forget_world(tab).await;
         }
-        for _ in 0..MAX_FRAME_DEPTH {
+        let mut depth = 0;
+        loop {
             let frame = match focus? {
                 TextFocus::Element(takes) => return Ok(takes),
+                TextFocus::Frame(_) if depth == MAX_FRAME_DEPTH => return Ok(true),
                 TextFocus::Frame(frame) => frame,
             };
+            depth += 1;
             let inner = self.text_focus_in(tab, &world, frame);
             (world, focus) = tokio::time::timeout(FRAME_WITHIN, inner)
                 .await
                 .map_err(|_| EngineError::Engine("a frame did not answer".into()))??;
         }
-        Ok(true)
     }
 
     /// [`Self::text_focus`] in `frame`, a frame of `parent`'s document.
@@ -580,25 +583,19 @@ impl Shared {
     async fn text_focus(&self, tab: &Tab, world: &FrameWorld) -> Result<TextFocus> {
         const GROUP: &str = "clast-text-focus";
         let session = Some(world.session.as_str());
-        let call = "Runtime.callFunctionOn";
+        // At once, so that the page cannot move the focus in between.
+        let look = format!("function () {{ return ({TAKES_TEXT})(({ACTIVE}).call(this)); }}");
         let found = async {
             let mut within = json!({ "executionContextId": world.context });
             loop {
-                within["functionDeclaration"] = json!(ACTIVE);
+                within["functionDeclaration"] = json!(look);
                 within["objectGroup"] = json!(GROUP);
-                let active = self.frame_call(tab, session, call, within).await?;
+                let active = self
+                    .frame_call(tab, session, "Runtime.callFunctionOn", within)
+                    .await?;
                 let Some(active) = active["result"]["objectId"].as_str() else {
-                    return Ok(TextFocus::Element(false));
+                    return Ok(TextFocus::Element(active["result"]["value"] == true));
                 };
-                let takes = json!({
-                    "objectId": active,
-                    "functionDeclaration": TAKES_TEXT,
-                    "returnByValue": true,
-                });
-                let takes = self.frame_call(tab, session, call, takes).await?;
-                if takes["result"]["value"] == true {
-                    return Ok(TextFocus::Element(true));
-                }
                 let node = json!({ "objectId": active, "depth": 0 });
                 let node = self
                     .frame_call(tab, session, "DOM.describeNode", node)

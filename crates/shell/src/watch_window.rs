@@ -724,6 +724,8 @@ struct WatchWindow {
     /// The last key only started or went on with a sequence, such as that of
     /// the Compose key, which types something at its end.
     in_sequence: bool,
+    /// Windows typed the last key itself. It can have been a dead key.
+    maybe_dead: bool,
     prompt: Option<Prompt>,
     dialog_input: DialogInput,
     /// Scrolls a dialog's message, or the whole dialog in a low page area.
@@ -828,6 +830,7 @@ impl WatchWindow {
             composer: Composer::default(),
             composing_in: Composition::default(),
             in_sequence: false,
+            maybe_dead: false,
             prompt: None,
             dialog_input: DialogInput::default(),
             message_scroll: ScrollHandle::new(),
@@ -2380,13 +2383,12 @@ impl WatchWindow {
             return;
         }
         // Windows reports AltGr as Ctrl and Alt, so its characters look like
-        // chords. A dead key comes the same way without them, and the letter
-        // after it types with it.
+        // chords. A dead key comes the same way.
         if event.prefer_character_input {
-            let modifiers = event.keystroke.modifiers;
-            self.in_sequence = modifiers.is_subset_of(&Modifiers::shift());
+            self.maybe_dead = true;
             return;
         }
+        let maybe_dead = std::mem::take(&mut self.maybe_dead);
         let after_sequence =
             std::mem::replace(&mut self.in_sequence, in_sequence(&event.keystroke));
         // The input method's while it composes, or ends what it composed for
@@ -2399,7 +2401,7 @@ impl WatchWindow {
         }
         if types
             && !after_sequence
-            && let Some(text) = typed(&event.keystroke, cfg!(windows))
+            && let Some(text) = typed(&event.keystroke, cfg!(windows), maybe_dead)
         {
             // GPUI leaves Shift out of a sign's keystroke.
             let shift = event.keystroke.modifiers.shift || window.modifiers().shift;
@@ -2684,12 +2686,13 @@ fn is_space(stroke: &Keystroke) -> bool {
 /// On Windows an accent of a dead key before it shows only in the text, which
 /// then is not the key's own. The system must get that key, or the accent
 /// stays for the next one. A letter of another script is the key's own, though
-/// GPUI names the key by its Latin one.
-fn typed(stroke: &Keystroke, windows: bool) -> Option<String> {
+/// GPUI names the key by its Latin one, unless a dead key came before it.
+fn typed(stroke: &Keystroke, windows: bool, maybe_dead: bool) -> Option<String> {
     let text = stroke.key_char.as_ref()?;
     let one = text.parse::<char>().is_ok_and(|c| !c.is_control());
-    let own =
-        !windows || text.to_lowercase() == stroke.key.to_lowercase() || !text.chars().all(latin);
+    let own = !windows
+        || text.to_lowercase() == stroke.key.to_lowercase()
+        || !maybe_dead && !text.chars().all(latin);
     (one && own && !is_space(stroke) && stroke.modifiers.is_subset_of(&Modifiers::shift()))
         .then(|| text.clone())
 }
@@ -3496,19 +3499,19 @@ mod tests {
             });
             cx.update(|window, cx| window.dispatch_event(pressed, cx));
         };
-        // Windows tells of a dead key like this. Its letter can be of a script
-        // that otherwise types by itself.
-        let dead = gpui::PlatformInput::KeyDown(gpui::KeyDownEvent {
-            keystroke: stroke("'", "΄"),
-            is_held: false,
-            prefer_character_input: true,
-        });
-        cx.update(|window, cx| window.dispatch_event(dead, cx));
-        inputs(cx);
-        cx.update(|window, cx| window.dispatch_keystroke(stroke("a", "ά"), cx));
-        assert_eq!(inputs(cx), [text("ά", false, false)]);
-        cx.update(|window, cx| window.dispatch_keystroke(stroke("a", "α"), cx));
-        assert_eq!(inputs(cx), [text("α", true, false)], "the next one");
+        // Windows tells of a dead key like this, with AltGr or without.
+        for dead in ["'", "ctrl-alt-q"] {
+            let pressed = gpui::PlatformInput::KeyDown(gpui::KeyDownEvent {
+                keystroke: stroke(dead, "΄"),
+                is_held: false,
+                prefer_character_input: true,
+            });
+            cx.update(|window, cx| window.dispatch_event(pressed, cx));
+            assert!(view.update(cx, |view, _| view.maybe_dead), "{dead}");
+            cx.update(|window, cx| window.dispatch_keystroke(stroke("a", "a"), cx));
+            assert!(!view.update(cx, |view, _| view.maybe_dead), "{dead}");
+            inputs(cx);
+        }
 
         compose(cx);
         assert_eq!(inputs(cx), []);
@@ -3570,13 +3573,13 @@ mod tests {
 
     #[test]
     fn a_dead_keys_letter_on_windows_is_the_systems() {
-        let typed = |key: &str, types: &str, windows| {
+        let typed = |key: &str, types: &str, windows, maybe_dead| {
             let stroke = Keystroke {
                 key: key.into(),
                 key_char: Some(types.into()),
                 modifiers: Modifiers::default(),
             };
-            super::typed(&stroke, windows).is_some()
+            super::typed(&stroke, windows, maybe_dead).is_some()
         };
         for (key, types, linux, windows) in [
             ("e", "e", true, true),
@@ -3596,9 +3599,15 @@ mod tests {
             ("space", "´", false, false),
             ("enter", "\r", false, false),
         ] {
-            assert_eq!(typed(key, types, false), linux, "{key} {types} on Linux");
-            assert_eq!(typed(key, types, true), windows, "{key} {types} on Windows");
+            let on = |windows| typed(key, types, windows, false);
+            assert_eq!(on(false), linux, "{key} {types} on Linux");
+            assert_eq!(on(true), windows, "{key} {types} on Windows");
         }
+        // A Greek letter by itself, with an accent, and a Latin one that an
+        // accent before it would have changed.
+        assert!(typed("a", "α", true, false));
+        assert!(!typed("a", "ά", true, true));
+        assert!(typed("a", "a", true, true));
     }
 
     #[test]

@@ -40,7 +40,7 @@ const here = what => {
   return {
     text: at('text').value, area: at('area').value, rich: at('rich').textContent,
     context: drawn.text, readonly: at('readonly').value, date: at('date').value,
-    open: inside.open.value, closed: inside.closed.value, keys,
+    checked: at('check').checked, open: inside.open.value, closed: inside.closed.value, keys,
     design: document.designMode === 'on' ? document.body.innerHTML.slice(0, 300) : '',
   };
 };
@@ -145,6 +145,11 @@ async fn text_lands_only_in_the_focus(isolate_sites: bool) {
             write(&context, &tab, "ni", "你好").await;
             drive(&context, &tab, DriveInput::Paste("pasted".into())).await;
             context.paste(&tab, None, "pasted").await.unwrap();
+            // Would press a button and turn a checkbox. A date field takes it as
+            // the key that opens its calendar.
+            if other != "date" {
+                drive(&context, &tab, DriveInput::Text(" ".into())).await;
+            }
             let mut after = ask(&context, &tab, place, "").await;
             if other == "date" {
                 // It takes text as keys, and no letters.
@@ -167,6 +172,26 @@ async fn text_lands_only_in_the_focus(isolate_sites: bool) {
         let shown = state["design"].as_str().unwrap();
         assert!(shown.starts_with("你好<input"), "{place}: {shown}");
     }
+}
+
+/// A composition ended when its field lost the focus: a hand back has none to
+/// cancel, which would delete what is selected in the next field.
+#[tokio::test]
+async fn a_paste_on_a_button_leaves_no_composition_to_cancel() {
+    let (_chromium, context, tab) = open(false).await;
+    ask(&context, &tab, "page", "area").await;
+    drive(&context, &tab, DriveInput::Text("kept".into())).await;
+    ask(&context, &tab, "page", "text").await;
+    drive(&context, &tab, compose("ni")).await;
+    ask(&context, &tab, "page", "button").await;
+    drive(&context, &tab, DriveInput::Paste("pasted".into())).await;
+    ask(&context, &tab, "page", "area").await;
+    let all = DriveInput::Key("Mod+A".parse().unwrap());
+    drive(&context, &tab, all).await;
+    drive(&context, &tab, compose("")).await;
+    let state = ask(&context, &tab, "page", "").await;
+    assert_eq!(state["area"], "kept", "{state}");
+    assert_eq!(state["text"], "ni", "{state}");
 }
 
 #[tokio::test]

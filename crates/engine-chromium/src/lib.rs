@@ -6538,10 +6538,6 @@ impl ChromiumContext {
                 driven = self.send_input(tab, input, press, popups) => return driven,
                 () = opened => {}
             }
-            if matches!(input, D::Compose { text, .. } if !text.is_empty()) {
-                // It may have landed, so a hand back must cancel it.
-                live.composing.store(true, Ordering::Relaxed);
-            }
         }
         if let Some((method, params)) = release {
             // Behind any input before it, which Chromium delivers in order.
@@ -6592,6 +6588,10 @@ impl ChromiumContext {
         if answer.is_empty() {
             return Err(EngineError::Engine("could not send the paste event".into()));
         }
+        // A paste the page handled itself inserts nothing more, as in a
+        // browser; neither does one with nothing in it, or without a field.
+        let insert = answer == "insert" && !text.is_empty();
+        let takes = insert && self.focus_takes_text(tab).await;
         // A handler that replaced the document gets no text: it would land
         // in a page the caller never saw.
         if self.moved(tab, revision, &element).await? {
@@ -6600,12 +6600,12 @@ impl ChromiumContext {
                 None => EngineError::Engine("the page changed during the paste".into()),
             });
         }
-        // A paste the page handled itself inserts nothing more, as in a
-        // browser; neither does one with nothing in it.
-        if answer == "insert" && !text.is_empty() && self.focus_takes_text(tab).await {
+        if takes {
             self.insert_text(tab, r, &element, text).await?;
-            // Inserted text commits a composition; a cancelled paste
-            // leaves it open.
+        }
+        if insert {
+            // Inserted text commits a composition, and so did leaving its
+            // field; a cancelled paste leaves it open.
             tab.composing.store(false, Ordering::Relaxed);
         }
         Ok(())
@@ -6838,9 +6838,11 @@ impl ChromiumContext {
                     if !self.focus_takes_text(&tab).await {
                         // Leaving its field ended the composition.
                         tab.composing.store(false, Ordering::Relaxed);
-                        // One character can still be a key for the page.
+                        // One character can still be a key for the page. No
+                        // space: it would press the button.
                         if let Ok(typed) = text.parse::<char>()
                             && !typed.is_control()
+                            && !typed.is_whitespace()
                         {
                             let events = keys::typing(typed, press.shift);
                             self.press_events(&tab, events, busy, true, None).await?;
@@ -6881,6 +6883,11 @@ impl ChromiumContext {
                 let [start, end] = selection.unwrap_or([end, end]);
                 let compose = json!({ "text": text, "selectionStart": start, "selectionEnd": end });
                 let method = "Input.imeSetComposition";
+                // Once it is on its way, a hand back must cancel it, also when
+                // nobody waits for the answer.
+                let before = tab.composing.load(Ordering::Relaxed);
+                tab.composing
+                    .store(before || !text.is_empty(), Ordering::Relaxed);
                 match self.call(&tab, method, compose.clone()).await {
                     // A cancel is teardown (a hand back): under a dialog it
                     // is sent once the dialog closes, never dropped.
@@ -6899,6 +6906,9 @@ impl ChromiumContext {
                         return Err(EngineError::DialogOpened(dialog));
                     }
                     reply => {
+                        if reply.is_err() {
+                            tab.composing.store(before, Ordering::Relaxed);
+                        }
                         reply?;
                     }
                 }
