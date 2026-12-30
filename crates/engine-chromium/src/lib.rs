@@ -12075,18 +12075,35 @@ mod tests {
         context.set_max_loaded_tabs(Some(1)).unwrap();
         // From here on the browser sends the hints to the site.
         let tab = context.open_tab(Some(&url)).await.unwrap();
-        let shows = async |media: MediaFeatures, step: &str| {
-            let read = "[document.title, matchMedia('(prefers-color-scheme: dark)').matches, \
-                        matchMedia('(prefers-reduced-motion: reduce)').matches].join()";
+        let read = async |script: &str| {
             let within = Duration::from_secs(5);
-            let (_, read) = context.run_page_script(&tab, read, within).await.unwrap();
-            let dark = media.color_scheme == Some(ColorScheme::Dark);
-            let reduce = media.reduced_motion == Some(ReducedMotion::Reduce);
+            match context.run_page_script(&tab, script, within).await.unwrap() {
+                (_, clast_browser_engine::PageScriptValue::Returned(value)) => value,
+                other => panic!("{other:?}"),
+            }
+        };
+        // A machine can be set to either.
+        let system = read(
+            "[matchMedia('(prefers-color-scheme: dark)').matches, \
+              matchMedia('(prefers-reduced-motion: reduce)').matches]",
+        )
+        .await;
+        let shows = async |media: MediaFeatures, step: &str| {
+            let said = read(
+                "[document.title, matchMedia('(prefers-color-scheme: dark)').matches, \
+                  matchMedia('(prefers-reduced-motion: reduce)').matches].join()",
+            )
+            .await;
+            let dark = match media.color_scheme {
+                Some(scheme) => scheme == ColorScheme::Dark,
+                None => system[0] == true,
+            };
+            let reduce = match media.reduced_motion {
+                Some(motion) => motion == ReducedMotion::Reduce,
+                None => system[1] == true,
+            };
             let wanted = format!("{dark},{reduce},{dark},{reduce}");
-            assert!(
-                matches!(&read, clast_browser_engine::PageScriptValue::Returned(v) if *v == wanted),
-                "{step}: {read:?}, not {wanted}"
-            );
+            assert_eq!(said, wanted, "{step}");
         };
         let media = |color_scheme, reduced_motion| MediaFeatures {
             color_scheme,
