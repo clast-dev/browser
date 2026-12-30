@@ -6,8 +6,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use gpui::{
-    Context, EventEmitter, Image, ImageFormat, ObjectFit, RenderImage, Task, Window, div, img,
-    prelude::*, relative,
+    Context, EventEmitter, Image, ImageFormat, RenderImage, Task, Window, div, prelude::*, relative,
 };
 use gpui_component::{
     ActiveTheme as _, Disableable as _, Sizable as _,
@@ -15,7 +14,7 @@ use gpui_component::{
 };
 use tokio::sync::oneshot;
 
-use super::theme;
+use super::{picture, theme};
 use crate::clip::Clip;
 use crate::recording::{Feed, Progress, save};
 
@@ -85,9 +84,7 @@ impl RecordingView {
                     let preview = cx
                         .background_executor()
                         .spawn(async move {
-                            Image::from_bytes(ImageFormat::Png, bytes)
-                                .to_image_data(renderer)
-                                .ok()
+                            picture::decode(&Image::from_bytes(ImageFormat::Png, bytes), renderer)
                         })
                         .await;
                     let shown = view.update(cx, |view, cx| {
@@ -194,7 +191,7 @@ impl RecordingView {
                 let renderer = renderer.clone();
                 let decoded = cx
                     .background_executor()
-                    .spawn(async move { image.to_image_data(renderer).ok() })
+                    .spawn(async move { picture::decode(&image, renderer) })
                     .await;
                 cx.background_executor()
                     .timer(due.saturating_sub(start.elapsed()))
@@ -284,11 +281,10 @@ impl Render for RecordingView {
             )
             .when_some(self.preview.clone(), |line, preview| {
                 line.child(
-                    img(preview)
+                    picture::picture(preview)
                         .debug_selector(|| "preview".to_owned())
                         .w(theme::ui(88.))
-                        .h(theme::ui(24.))
-                        .object_fit(ObjectFit::Contain),
+                        .h(theme::ui(24.)),
                 )
             });
         let bar = div()
@@ -339,11 +335,10 @@ impl Render for RecordingView {
                 .on_click(cx.listener(|view, _, window, cx| view.discard(window, cx))),
         ];
         let height = window.viewport_size().height;
-        let playing = self.texture.clone().map(|texture| {
-            img(texture)
-                .debug_selector(|| "playing".to_owned())
-                .object_fit(ObjectFit::Contain)
-        });
+        let playing = self
+            .texture
+            .clone()
+            .map(|texture| picture::picture(texture).debug_selector(|| "playing".to_owned()));
         if height < theme::ui(LOW_BELOW) {
             // What does not fit scrolls out of view: rather the words than a
             // button or the picture.
@@ -452,7 +447,7 @@ mod tests {
             view.show(Progress::Status("Recording · 60 s / 60 s".into()), cx);
             let png = clip().frames().next().unwrap().0.to_vec();
             let png = Image::from_bytes(ImageFormat::Png, png);
-            view.preview = Some(png.to_image_data(cx.svg_renderer()).unwrap());
+            view.preview = picture::decode(&png, cx.svg_renderer());
         });
         for (width, percent, fits) in [
             (420., 80, true),

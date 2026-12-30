@@ -13,6 +13,7 @@ pub(crate) mod history;
 pub(crate) mod home;
 pub(crate) mod notes;
 pub(crate) mod pairing;
+pub(crate) mod picture;
 pub(crate) mod recording;
 pub(crate) mod servers;
 pub(crate) mod sessions;
