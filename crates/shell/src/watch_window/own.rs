@@ -2119,11 +2119,14 @@ pub(super) mod tests {
                 let mut kill = std::process::Command::new("pkill");
                 let killed = kill.args([signal, "-f", "--", &browser]).status();
                 assert!(killed.unwrap().success(), "no browser");
-                if signal == "-KILL" {
-                    // No tab closed, so the next call finds out.
+                // One that closed a tab first is found out by that. Otherwise the
+                // next call that needs it does.
+                let patience = Duration::from_secs(if signal == "-TERM" { 8 } else { 0 });
+                let mut ran = timeout(patience, &mut worker.running).await;
+                if ran.is_err() {
                     worker.asks.send(Ask::Tab(TabCommand::Open(None))).unwrap();
+                    ran = timeout(Duration::from_secs(20), &mut worker.running).await;
                 }
-                let ran = timeout(Duration::from_secs(20), worker.running).await;
                 let why = ran.expect("the end of the tabs").unwrap().unwrap_err();
                 assert_eq!(why, CRASHED, "{signal}");
                 let saved = SavedTabs::read(&dir);
