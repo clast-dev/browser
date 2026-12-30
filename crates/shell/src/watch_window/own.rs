@@ -175,7 +175,8 @@ fn left_behind(endpoint: &Endpoint) -> Option<Kept> {
     Kept::take(dir).ok()?
 }
 
-/// Ends the tabs of an app that crashed: they would show as an agent's session.
+/// Ends the tabs of an app that crashed: they would go on where nobody sees
+/// them, or show as an agent's session when the service is an older one.
 pub(super) async fn end_leftover(endpoint: Endpoint) {
     if let Some(mut kept) = left_behind(&endpoint) {
         kept.end(&endpoint).await;
@@ -2084,13 +2085,13 @@ pub(super) mod tests {
                 ..endpoint.clone()
             };
             let server = clast_browser_os::local::listen(&fails.socket).unwrap();
-            let hangs_up = tokio::spawn(async move { while server.accept().await.is_ok() {} });
-            agents_only(&fails, endpoint.list_sessions().await.unwrap()).await;
-            hangs_up.abort();
-            assert!(
-                !ends(&endpoint, &id).await,
-                "the service did not hear of it"
-            );
+            let asked = tokio::spawn(async move { server.accept().await.map(drop) });
+            let listed = endpoint.list_sessions().await.unwrap();
+            lock_is_free(&endpoint).await;
+            agents_only(&fails, listed).await;
+            let asked = timeout(Duration::from_secs(5), asked).await;
+            asked.expect("it tried").unwrap().unwrap();
+            assert!(!ends(&endpoint, &id).await, "it did not get through");
             let ended = async {
                 while !ends(&endpoint, &id).await {
                     assert_eq!(lists().await, [agents.workspace.clone()]);
