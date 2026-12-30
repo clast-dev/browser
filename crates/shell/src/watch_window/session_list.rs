@@ -245,7 +245,7 @@ mod tests {
     };
     use gpui_component::Root;
 
-    use super::super::tests::frame;
+    use super::super::tests::{frame, stops_listening};
     use super::*;
     use crate::servers::{Answer, Failure, Server};
     use crate::sessions::SessionKey;
@@ -289,6 +289,7 @@ mod tests {
         let service = local::listen(&endpoint.socket).unwrap();
         assert_eq!(failure(&missing, &endpoint), OTHER_STATE_DIR);
         drop(service);
+        stops_listening(&endpoint.socket).await;
         assert_eq!(failure(&missing, &endpoint), NOT_RUNNING);
     }
 

@@ -2804,6 +2804,19 @@ mod tests {
 
     use super::*;
 
+    /// Waits until nothing listens at `socket` once its listener is dropped: a
+    /// process that another test starts has a copy of the listener until it
+    /// runs its own program.
+    pub(super) async fn stops_listening(socket: &std::path::Path) {
+        let gone = async {
+            while clast_browser_os::local::answers(socket) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        let gone = tokio::time::timeout(Duration::from_secs(20), gone).await;
+        gone.expect("nothing listens any more");
+    }
+
     /// A watched tab in the smallest window at an interface size of 150%.
     pub(super) fn watching(
         cx: &mut TestAppContext,
