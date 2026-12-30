@@ -3682,6 +3682,10 @@ pub struct SessionInfo {
     /// Made by [`Op::CreatePrivateWorkspace`] (#610).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub private_test: bool,
+    /// Its tabs are the person's own ([`Op::CreatePersonWorkspace`]), so it
+    /// is no agent's session. A service before #1137 does not say.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub person: bool,
 }
 
 /// The longest a request for a workspace waits in line (`wait_ms` of
@@ -8169,6 +8173,7 @@ mod tests {
             open_tabs: Vec::new(),
             space: None,
             private_test: false,
+            person: false,
         };
         let reply = Reply::Sessions {
             sessions: vec![info.clone()],
@@ -8195,6 +8200,18 @@ mod tests {
         assert_eq!(
             serde_json::to_value(&private).unwrap()["private_test"],
             true
+        );
+        let person = SessionInfo {
+            private_test: false,
+            person: true,
+            ..private
+        };
+        let person = serde_json::to_value(&person).unwrap();
+        assert_eq!(person["person"], true);
+        assert!(
+            serde_json::from_value::<SessionInfo>(person)
+                .unwrap()
+                .person
         );
     }
 
