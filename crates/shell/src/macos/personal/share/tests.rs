@@ -107,6 +107,12 @@ impl Fixture {
         self.titled_as(tab, |title| title == wanted).await;
     }
 
+    /// Waits for the page of a tab that the link opened. The tab is known
+    /// before: a snapshot is refused when the page commits meanwhile.
+    async fn loaded(&self, tab: &Tab) {
+        self.titled(tab, "other").await;
+    }
+
     async fn titled_as(&self, tab: &Tab, wanted: impl Fn(&str) -> bool) {
         let titled = async {
             while !wanted(&self.title(tab).await) {
@@ -297,6 +303,8 @@ async fn an_agent_answers_dialogs_and_follows_tabs_its_page_opens() {
     .await
     .expect("the agent sees the tab its click opened");
     assert_eq!(opened.opener.as_ref(), Some(&tab));
+    let popup = Tab(opened.tab.0.strip_prefix("p-").unwrap().to_owned());
+    f.loaded(&popup).await;
     agent.snapshot(&opened.tab).await.unwrap();
 
     // Closing the shared tab ends access to both.
@@ -1125,6 +1133,7 @@ async fn a_copy_right_after_stop_sharing_starts_a_new_share() {
     f.run(&shared, Command::Stop);
     let (mut third, own) = f.claim(&popup).await;
     assert!(second.list_tabs().await.is_err());
+    f.loaded(&popup).await;
     third.snapshot(&own).await.unwrap();
     f.personal.shutdown().await;
 }
