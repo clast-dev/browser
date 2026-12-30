@@ -75,8 +75,20 @@ fn is_own(session: &SessionInfo) -> bool {
 /// `listed` without the person's own workspaces, also those of another copy
 /// of the app. A service from before `person` does not name them: then only
 /// this app's go, also one that was made just before the service listed them.
-pub(super) async fn agents_only(mut listed: Vec<SessionInfo>) -> Vec<SessionInfo> {
+///
+/// The other copy can crash while this one runs. Its tabs would go on where
+/// nobody sees them, so this ends them, as the next app does at its start.
+pub(super) async fn agents_only(
+    endpoint: &Endpoint,
+    mut listed: Vec<SessionInfo>,
+) -> Vec<SessionInfo> {
     drop(timeout(END_WITHIN, MAKING.lock()).await);
+    let elsewhere = |session: &SessionInfo| {
+        session.person && !is_own(session) && session.state != SessionState::Ending
+    };
+    if listed.iter().any(elsewhere) {
+        end_leftover(endpoint.clone()).await;
+    }
     listed.retain(|session| !session.person && !is_own(session));
     listed
 }
@@ -2033,18 +2045,33 @@ pub(super) mod tests {
         #[tokio::test]
         async fn a_second_window_lists_the_agents_session_alone() {
             let (_daemon, endpoint) = daemon::start().await;
-            let own = Worker::start(&endpoint).await.workspace.id;
+            let own = Worker::start(&endpoint).await;
+            let id = own.workspace.id.clone();
             let mut owner = endpoint.for_person().await.unwrap();
             let options = WorkspaceOptions::new(WorkspaceEngine::Chromium);
             let agents = owner.create_workspace_on(options).await.unwrap();
             let lists = async || {
-                let listed = agents_only(endpoint.list_sessions().await.unwrap()).await;
+                let listed = endpoint.list_sessions().await.unwrap();
+                let listed = agents_only(&endpoint, listed).await;
                 listed.into_iter().map(|open| open.id).collect::<Vec<_>>()
             };
             assert_eq!(lists().await, [agents.workspace.clone()]);
-            // A window of its own process.
-            forget(&endpoint, &own).await;
+            // A window in another process, which did not make it.
+            forget(&endpoint, &id).await;
             assert_eq!(lists().await, [agents.workspace.clone()]);
+            assert!(!ends(&endpoint, &id).await, "its app still runs");
+
+            own.running.abort();
+            own.running.await.unwrap_err();
+            let ended = async {
+                while !ends(&endpoint, &id).await {
+                    assert_eq!(lists().await, [agents.workspace.clone()]);
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            };
+            let ended = timeout(Duration::from_secs(10), ended).await;
+            ended.expect("nobody else ends them");
+            assert!(!ends(&endpoint, &agents.workspace).await);
         }
 
         #[tokio::test]
