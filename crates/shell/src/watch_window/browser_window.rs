@@ -761,9 +761,9 @@ impl BrowserWindow {
             }
         }
         // A tab that a page opened takes the keys from no card.
-        let chosen = (self.leaves_card_for.take_if(|_| switched))
-            .map(|tab| self.own.read(cx).current(&tab))
-            .is_some_and(|tab| self.shown == Some(tab));
+        let own = self.own.read(cx);
+        let on_show = |tab: &mut Tab| self.shown.as_ref() == Some(&own.current(tab));
+        let chosen = self.leaves_card_for.take_if(on_show).is_some();
         let keeps = drafted || !chosen && self.card_has_keys(window, cx);
         if switched && arrival.is_none() && !self.expecting && !keeps {
             self.focus_page(window, cx);
@@ -1413,6 +1413,7 @@ impl BrowserWindow {
         if has_keys {
             self.take_back(window, cx);
         } else if let Some(files) = card {
+            self.leaves_card_for = None;
             let root = self.lend_to_card(window, cx);
             files.update(cx, |files, cx| files.take_keys(root, window, cx));
         }
@@ -1447,8 +1448,12 @@ impl BrowserWindow {
     fn follow_dialogs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         for files in self.cards(cx).to_vec() {
             if files.update(cx, |files, _| files.wants_keys()) {
-                let lent = self.card_has_keys(window, cx);
-                let root = (!lent).then(|| self.lend_to_card(window, cx)).flatten();
+                // The person is at the dialog now, whatever tab comes.
+                self.leaves_card_for = None;
+                if !self.card_has_keys(window, cx) {
+                    self.lend_to_card(window, cx);
+                }
+                let root = Some(self.focus.clone());
                 files.update(cx, |files, cx| files.hold_keys(root, window, cx));
             } else if files.read(cx).holds_for_nothing(window) {
                 self.take_back(window, cx);
@@ -3638,13 +3643,12 @@ mod tests {
         let end = AppRequestEnd::Cancelled;
         window.hear(&files, News::Ended { request: 1, end });
         assert!(window.cx.debug_bounds("file-card").is_none());
-        #[cfg(not(windows))]
-        {
+        if !cfg!(windows) {
             press_keys(window.cx, typed);
             assert!(!window.address_has_keys(), "the dialog is still up");
-            window.cx.simulate_new_path_selection(|_| None);
-            window.cx.run_until_parked();
         }
+        window.cx.simulate_new_path_selection(|_| None);
+        window.cx.run_until_parked();
         assert!(window.address_has_keys());
         assert_eq!(window.address(), "two");
         window.cx.simulate_input("s");
@@ -3655,12 +3659,11 @@ mod tests {
         window.click("file-save-as");
         window.click("file-no");
         assert_eq!(answered.try_recv(), Ok((2, AppAnswer::Refuse)));
-        #[cfg(not(windows))]
-        {
+        if !cfg!(windows) {
             assert!(!window.address_has_keys() && !window.page_has_keys());
-            window.cx.simulate_new_path_selection(|_| None);
-            window.cx.run_until_parked();
         }
+        window.cx.simulate_new_path_selection(|_| None);
+        window.cx.run_until_parked();
         assert!(window.address_has_keys());
 
         // The place chosen there counts, and the keys go back as well.
@@ -3703,7 +3706,17 @@ mod tests {
             assert_eq!(has(&mut window), there, "{goes}");
         }
 
-        // Nor does another answer bring them back to the dialog.
+        // Back to a button of the window, too.
+        press_keys(window.cx, "tab tab tab");
+        let button = window.cx.update(|window, cx| window.focused(cx));
+        assert!(!window.page_has_keys() && !window.card_has_keys(&files));
+        window.click("file-save-as");
+        assert!(window.card_has_keys(&files));
+        window.cx.simulate_new_path_selection(|_| None);
+        window.cx.run_until_parked();
+        assert!(window.cx.update(|window, cx| window.focused(cx)) == button);
+
+        // Another answer does not bring them back to the dialog.
         window.click("file-save-as");
         press_keys(window.cx, "ctrl-l");
         window.click("file-no");
@@ -3722,12 +3735,11 @@ mod tests {
         window.click("file-save-as");
         own.update(window.cx, |own, cx| own.stop(cx));
         window.cx.run_until_parked();
-        #[cfg(not(windows))]
-        {
+        if !cfg!(windows) {
             assert!(window.card_has_keys(&files), "the dialog is still up");
-            window.cx.simulate_new_path_selection(|_| None);
-            window.cx.run_until_parked();
         }
+        window.cx.simulate_new_path_selection(|_| None);
+        window.cx.run_until_parked();
         assert!(window.address_has_keys());
     }
 
@@ -3748,12 +3760,11 @@ mod tests {
         let end = AppRequestEnd::Cancelled;
         press_keys(window.cx, "a tab enter escape");
         window.hear(&files, News::Ended { request: 1, end });
-        #[cfg(not(windows))]
-        {
+        if !cfg!(windows) {
             press_keys(window.cx, "a tab enter escape");
-            window.cx.simulate_path_prompt_response(|_| None);
-            window.cx.run_until_parked();
         }
+        window.cx.simulate_path_prompt_response(|_| None);
+        window.cx.run_until_parked();
         assert_eq!(keys(&mut line.sent), Vec::<String>::new());
         press_keys(window.cx, "enter");
         assert_eq!(keys(&mut line.sent), ["Enter"]);
@@ -3762,8 +3773,6 @@ mod tests {
         window.hear(&files, asks_for_a_file(2, "t1"));
         window.click("file-choose");
         press_keys(window.cx, "a enter");
-        #[cfg(windows)]
-        window.cx.simulate_path_prompt_response(|_| None);
         window.cx.simulate_path_prompt_response(|_| None);
         window.cx.run_until_parked();
         assert_eq!(answered.try_recv(), Ok((2, AppAnswer::Refuse)));
@@ -3806,6 +3815,22 @@ mod tests {
             window.answer(select, None);
             assert!(window.page_has_keys(), "{by_key}");
         }
+
+        // Two switches in a row, the first of which comes to the front between.
+        let show = |window: &mut Opened, tab: &str| {
+            window.change(|frame| assert!(frame.tabs.select(&Tab(tab.into()))));
+        };
+        press_keys(window.cx, "f6 ctrl-tab ctrl-tab");
+        show(&mut window, "t2");
+        assert!(window.card_has_keys(&files));
+        show(&mut window, "t0");
+        assert!(window.page_has_keys());
+
+        // One that comes once a dialog is on its way.
+        press_keys(window.cx, "f6 ctrl-tab");
+        window.click("file-save-as");
+        show(&mut window, "t1");
+        assert!(window.card_has_keys(&files), "it waits for the dialog");
     }
 
     #[gpui::test]

@@ -516,6 +516,8 @@ impl Files {
 
     fn come_from(&mut self, root: Option<FocusHandle>, window: &Window, cx: &App) {
         let before = window.focused(cx).zip(root);
+        // The whole window takes no keys itself.
+        let before = before.filter(|(before, root)| before != root);
         self.came_from = before.map(|(before, root)| CameFrom {
             before,
             root,
@@ -885,11 +887,10 @@ impl Files {
         }
     }
 
-    /// The person is done with the card. Keys that wait for a dialog to close
-    /// go on waiting.
+    /// The person is done with the card. Keys that wait for a dialog go back
+    /// once that closed.
     fn answered(&mut self, window: &Window, cx: &mut Context<Self>) {
-        let waits = self.waits.is_focused(window) && self.awaits_dialog();
-        if !self.wants_keys && !waits {
+        if !self.wants_keys && !self.waits.is_focused(window) {
             cx.emit(Answered);
         }
         cx.notify();
