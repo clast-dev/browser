@@ -112,6 +112,8 @@ pub(crate) struct NotesView {
     link_choice: Option<LinkChoice>,
     link_focus: Option<FocusHandle>,
     restore_link_focus: bool,
+    /// The window asked for a pick that no frame has yet.
+    pub(crate) pick_starts: bool,
     /// The panel's shown tab when the service call was sent, including no tab.
     group_pending: Option<Option<Tab>>,
     group_error: Option<String>,
@@ -321,6 +323,7 @@ impl NotesView {
             link_choice: None,
             link_focus: None,
             restore_link_focus: false,
+            pick_starts: false,
             group_pending: None,
             group_error: None,
         }
@@ -2767,6 +2770,51 @@ mod tests {
         window.update(|window, _| assert!(page.is_focused(window), "a card took the keys"));
         click(&mut window, "note-link-n1");
         assert!(window.debug_bounds("notes-link-confirm").is_none());
+    }
+
+    #[gpui::test]
+    fn unlink_leaves_a_pick_the_keys_unless_the_panel_has_them(cx: &mut TestAppContext) {
+        let mut frame = grouped(&[NoteStatus::Open; 2]);
+        let bounds = clast_browser_sdk::Bounds {
+            x: 0.,
+            y: 0.,
+            width: 10.,
+            height: 10.,
+        };
+        frame.notes.pick_for_test(&Tab("t1".into()), bounds, false);
+        frame.notes.open(Some("n1".into()));
+        let (view, events, mut window) = panel(cx, &frame, false);
+        let page = window.update(|window, cx| {
+            let page = cx.focus_handle();
+            page.focus(window, cx);
+            page
+        });
+        click(&mut window, "note-unlink-n1");
+        assert!(matches!(events.borrow().as_slice(),
+            [NotesEvent::Act(NotesAction::Unlink(id))] if id == "n1"
+        ));
+        window.update(|window, _| assert!(page.is_focused(window), "Unlink took the keys"));
+
+        // The button goes with the group, so the panel itself gets its keys.
+        for by_keys in [true, false] {
+            events.borrow_mut().clear();
+            window.update(|window, cx| {
+                let unlink = view.read(cx).stop(&"note-unlink-n1".into(), cx);
+                unlink.focus(window, cx);
+            });
+            if by_keys {
+                press_keys(&mut window, "enter");
+            } else {
+                click(&mut window, "note-unlink-n1");
+            }
+            assert!(matches!(events.borrow().as_slice(),
+                [NotesEvent::FocusField(_), NotesEvent::Act(NotesAction::Unlink(id))] if id == "n1"
+            ));
+            window.update(|window, cx| {
+                let panel = view.read(cx).link_focus.clone().unwrap();
+                assert!(panel.is_focused(window), "by keys: {by_keys}");
+            });
+        }
     }
 
     #[gpui::test]
