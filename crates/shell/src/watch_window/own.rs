@@ -2065,16 +2065,16 @@ pub(super) mod tests {
             let id = own.workspace.id.clone();
             let mut owner = endpoint.for_person().await.unwrap();
             let options = WorkspaceOptions::new(WorkspaceEngine::Chromium);
-            let agents = owner.create_workspace_on(options).await.unwrap();
+            let agents = owner.create_workspace_on(options).await.unwrap().workspace;
             let lists = async || {
                 let listed = endpoint.list_sessions().await.unwrap();
                 let listed = agents_only(&endpoint, listed).await;
                 listed.into_iter().map(|open| open.id).collect::<Vec<_>>()
             };
-            assert_eq!(lists().await, [agents.workspace.clone()]);
+            assert_eq!(lists().await, [agents.as_str()]);
             // A window in another process, which did not make it.
             forget(&endpoint, &id).await;
-            assert_eq!(lists().await, [agents.workspace.clone()]);
+            assert_eq!(lists().await, [agents.as_str()]);
             assert!(!ends(&endpoint, &id).await, "its app still runs");
 
             own.running.abort();
@@ -2094,13 +2094,13 @@ pub(super) mod tests {
             assert!(!ends(&endpoint, &id).await, "it did not get through");
             let ended = async {
                 while !ends(&endpoint, &id).await {
-                    assert_eq!(lists().await, [agents.workspace.clone()]);
+                    assert_eq!(lists().await, [agents.as_str()]);
                     tokio::time::sleep(Duration::from_millis(50)).await;
                 }
             };
             let ended = timeout(Duration::from_secs(10), ended).await;
             ended.expect("nobody else ends them");
-            assert!(!ends(&endpoint, &agents.workspace).await);
+            assert!(!ends(&endpoint, &agents).await);
         }
 
         #[tokio::test]
