@@ -696,7 +696,8 @@ impl FakeContext {
     /// contains `select` answers [`fake_select`] with the next id;
     /// `drive_choose t1 <popup> <index>` and `drive_color t1 <popup>
     /// <value>` log a pick, and a choose of index 2 or beyond is not
-    /// interactable. Input to a tab whose URL contains `hangs` waits until a
+    /// interactable. A composition in a tab whose URL contains `answers-late`
+    /// times out and still shows. Input to a tab whose URL contains `hangs` waits until a
     /// test adds the line `awake` to the log.
     async fn drive_fake(&self, tab: &TabId, input: &DriveInput, popups: bool) -> Result<Driven> {
         if !self.shows {
@@ -707,7 +708,7 @@ impl FakeContext {
         {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
-        let (refusals, select, closes) = self.with_page(tab, |page| {
+        let (refusals, select, closes, late) = self.with_page(tab, |page| {
             let url = &page.history[page.index].0;
             let has = |marker| url.contains(marker);
             let refusals = match () {
@@ -715,7 +716,12 @@ impl FakeContext {
                 () if has("refuse-twice") => 2,
                 () => 0,
             };
-            (refusals, has("select"), has("closes-itself"))
+            (
+                refusals,
+                has("select"),
+                has("closes-itself"),
+                has("answers-late"),
+            )
         })?;
         // Such a tab refuses the first cleanup releases or density restores
         // it is sent, as a page behind a dialog does.
@@ -800,6 +806,9 @@ impl FakeContext {
             DriveInput::Stop => format!("drive_stop {}", tab.0),
         };
         self.log(line);
+        if late && matches!(input, DriveInput::Compose { text, .. } if !text.is_empty()) {
+            return Err(EngineError::Timeout("no answer".into()));
+        }
         if closes && matches!(input, DriveInput::Down { .. }) {
             self.remove_tab(tab, CloseReason::Page)?;
         }

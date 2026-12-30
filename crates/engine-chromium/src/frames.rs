@@ -112,6 +112,24 @@ const TAKES_TEXT: &str = "(at) => {
     return takes ? true : at;
 }";
 
+/// The document that has the focus.
+pub(crate) struct FocusedDocument {
+    /// Whether what has the focus in it takes text.
+    pub(crate) takes_text: bool,
+    /// Its isolated world, which no other document gets: the session and the
+    /// context.
+    pub(crate) document: (String, i64),
+}
+
+impl FrameWorld {
+    fn focused(&self, takes_text: bool) -> FocusedDocument {
+        FocusedDocument {
+            takes_text,
+            document: (self.session.clone(), self.context),
+        }
+    }
+}
+
 /// The elements that can show another document.
 const FRAME_OWNERS: [&str; 4] = ["iframe", "frame", "object", "embed"];
 
@@ -530,10 +548,16 @@ impl Shared {
     /// inserted and composed text into the last text field, and the focus with
     /// it. True for a page that cannot be read: its text goes where it did.
     pub(crate) async fn focus_takes_text(&self, tab: &Tab) -> bool {
-        self.find_text_focus(tab).await.unwrap_or(true)
+        let focus = self.text_focus_now(tab).await;
+        focus.is_none_or(|focus| focus.takes_text)
     }
 
-    async fn find_text_focus(&self, tab: &Tab) -> Result<bool> {
+    /// Where the focus is; none in a page that cannot be read.
+    pub(crate) async fn text_focus_now(&self, tab: &Tab) -> Option<FocusedDocument> {
+        self.find_text_focus(tab).await.ok()
+    }
+
+    async fn find_text_focus(&self, tab: &Tab) -> Result<FocusedDocument> {
         let mut world = Arc::new(FrameWorld {
             cdp: self.cdp.clone(),
             session: tab.session.clone(),
@@ -547,8 +571,8 @@ impl Shared {
         let mut depth = 0;
         loop {
             let frame = match focus? {
-                TextFocus::Element(takes) => return Ok(takes),
-                TextFocus::Frame(_) if depth == MAX_FRAME_DEPTH => return Ok(true),
+                TextFocus::Element(takes) => return Ok(world.focused(takes)),
+                TextFocus::Frame(_) if depth == MAX_FRAME_DEPTH => return Ok(world.focused(true)),
                 TextFocus::Frame(frame) => frame,
             };
             depth += 1;

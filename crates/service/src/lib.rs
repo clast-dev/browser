@@ -358,8 +358,8 @@ pub struct Service {
 /// closed or its tab is gone.
 #[derive(Debug, Default, PartialEq)]
 struct Open {
-    /// A composition the person has not committed: an empty one, sent
-    /// with none open, would delete the selection instead.
+    /// A composition the person has not committed. The page can have ended it
+    /// since: an engine then deletes nothing for the cancel.
     composing: bool,
     /// Where the left button is down.
     pressed: Option<[f64; 2]>,
@@ -6972,9 +6972,11 @@ impl Service {
                 "it is not open".into(),
             )));
         }
-        // Recorded before it is sent: a press or a density that fails
-        // midway may still have landed, and undoing it is harmless.
+        // Recorded before it is sent: a press, a composition or a density that
+        // fails midway may still have landed, and undoing it is harmless.
+        let composed = lock(&state.open).composing;
         match &input {
+            D::Compose { text, .. } if !text.is_empty() => lock(&state.open).composing = true,
             D::Down { at, .. } | D::Move { at, pressed: true } => {
                 lock(&state.open).pressed = Some(*at);
             }
@@ -7008,8 +7010,13 @@ impl Service {
         }
         // An input whose page opened a dialog was still applied: the
         // composition it showed is the person's to cancel at Hand back.
-        if let (Some(composing), true) = (composing, applied) {
-            lock(&state.open).composing = composing;
+        match composing {
+            Some(composing) if applied => lock(&state.open).composing = composing,
+            // One whose answer is late can still show.
+            Some(true) if !matches!(reply, Err(EngineError::Timeout(_))) => {
+                lock(&state.open).composing = composed;
+            }
+            _ => {}
         }
         if !driving
             && entry.hosted.is_some()

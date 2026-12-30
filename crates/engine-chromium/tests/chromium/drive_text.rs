@@ -3,7 +3,9 @@
 
 use std::time::Duration;
 
-use clast_browser_engine::{Context, DriveInput, Driven, Engine, PageScriptValue, TabId};
+use clast_browser_engine::{
+    Context, DriveInput, Driven, Engine, EngineError, PageScriptValue, TabId,
+};
 use clast_browser_engine_chromium::{
     Chromium, ChromiumContext, LaunchOptions, default_cache_dir, ensure_chrome,
 };
@@ -36,6 +38,7 @@ const here = what => {
     document.designMode = 'on';
     getSelection().collapse(document.body, 0);
   }
+  else if (what === 'selected') { at('area').value = 'kept'; at('area').focus(); at('area').select(); }
   else if (what) (inside[what] ?? at(what)).focus();
   return {
     text: at('text').value, area: at('area').value, rich: at('rich').textContent,
@@ -59,6 +62,14 @@ if (location.pathname === '/') for (const [id, host] of [['same', location.hostn
 </script>"#;
 
 async fn open(isolate_sites: bool) -> (Chromium, ChromiumContext, TabId) {
+    open_with(LaunchOptions {
+        isolate_sites,
+        ..LaunchOptions::default()
+    })
+    .await
+}
+
+async fn open_with(opts: LaunchOptions) -> (Chromium, ChromiumContext, TabId) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(async move {
@@ -80,8 +91,7 @@ async fn open(isolate_sites: bool) -> (Chromium, ChromiumContext, TabId) {
         .unwrap();
     let opts = LaunchOptions {
         no_sandbox: std::env::var_os("CLAST_BROWSER_NO_SANDBOX").is_some_and(|v| v == "1"),
-        isolate_sites,
-        ..LaunchOptions::default()
+        ..opts
     };
     let chromium = Chromium::launch(&exe, &opts).await.unwrap();
     let context = chromium.create_context().await.unwrap();
@@ -92,11 +102,20 @@ async fn open(isolate_sites: bool) -> (Chromium, ChromiumContext, TabId) {
 
 /// Focuses `what` in the page or a frame of it, and tells what is where.
 async fn ask(context: &ChromiumContext, tab: &TabId, place: &str, what: &str) -> Value {
-    let source = format!("ask({}, {})", json!(place), json!(what));
+    run(
+        context,
+        tab,
+        &format!("ask({}, {})", json!(place), json!(what)),
+    )
+    .await
+}
+
+async fn run(context: &ChromiumContext, tab: &TabId, source: &str) -> Value {
     let within = Duration::from_secs(10);
-    match context.run_page_script(tab, &source, within).await.unwrap() {
-        (_, PageScriptValue::Returned(state)) => state,
-        other => panic!("{place} {what}: {other:?}"),
+    match context.run_page_script(tab, source, within).await {
+        Ok((_, PageScriptValue::Returned(value))) => value,
+        Ok((_, PageScriptValue::Undefined)) => Value::Null,
+        other => panic!("{source}: {other:?}"),
     }
 }
 
@@ -192,6 +211,123 @@ async fn a_paste_on_a_button_leaves_no_composition_to_cancel() {
     let state = ask(&context, &tab, "page", "").await;
     assert_eq!(state["area"], "kept", "{state}");
     assert_eq!(state["text"], "ni", "{state}");
+}
+
+/// #1180: the page moved the focus or was replaced, which ends a composition.
+/// A hand back must not delete what is selected by then.
+#[tokio::test]
+async fn a_hand_back_keeps_text_selected_after_the_composition_ended() {
+    let (_chromium, context, tab) = open(false).await;
+    for place in ["page", "same", "other"] {
+        ask(&context, &tab, place, "text").await;
+        drive(&context, &tab, compose("ni")).await;
+        ask(&context, &tab, place, "selected").await;
+        drive(&context, &tab, compose("")).await;
+        let state = ask(&context, &tab, place, "").await;
+        assert_eq!(state["area"], "kept", "{place}: {state}");
+        assert_eq!(state["text"], "ni", "{place}: {state}");
+    }
+    ask(&context, &tab, "page", "text").await;
+    drive(&context, &tab, compose("ni")).await;
+    let url = run(&context, &tab, "location.href").await;
+    context
+        .navigate(&tab, &format!("{}?next", url.as_str().unwrap()))
+        .await
+        .unwrap();
+    ask(&context, &tab, "page", "selected").await;
+    drive(&context, &tab, compose("")).await;
+    let state = ask(&context, &tab, "page", "").await;
+    assert_eq!(state["area"], "kept", "{state}");
+}
+
+/// #1180: an alert opens just before the composition or its cancel is sent,
+/// while it is on its way or right after. Chromium applies what it got once the
+/// alert closes.
+#[tokio::test]
+async fn an_alert_beside_a_composition_leaves_none_and_deletes_nothing() {
+    let (_chromium, context, tab) = open(false).await;
+    let field = "at('text').value = 'kept', at('text').focus(), at('text').setSelectionRange(4, 4)";
+    for (opens_after, before) in (0..8).flat_map(|ms| [(ms, None), (ms, Some("ni"))]) {
+        run(&context, &tab, field).await;
+        if let Some(text) = before {
+            drive(&context, &tab, compose(text)).await;
+        }
+        let alert = format!("setTimeout(() => alert('later'), {opens_after})");
+        // At once, it can open before the script is done.
+        let within = Duration::from_secs(10);
+        match context.run_page_script(&tab, &alert, within).await {
+            Ok(_) | Err(EngineError::DialogOpen(_) | EngineError::DialogOpened(_)) => {}
+            Err(error) => panic!("{error:?}"),
+        }
+        // The second is the hand back.
+        for text in [if before.is_some() { "nih" } else { "ni" }, ""] {
+            match context.drive(&tab, &compose(text)).await {
+                Ok(_) | Err(EngineError::DialogOpen(_) | EngineError::DialogOpened(_)) => {}
+                Err(error) => panic!("{error:?}"),
+            }
+        }
+        while context.answer_dialog(&tab, true, None).await.is_err() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // What waited for the alert comes before the next input.
+        let end = DriveInput::Key("End".parse().unwrap());
+        drive(&context, &tab, end).await;
+        let state = ask(&context, &tab, "page", "").await;
+        assert_eq!(
+            state["text"], "kept",
+            "{opens_after} ms, {before:?}: {state}"
+        );
+        ask(&context, &tab, "page", "selected").await;
+        drive(&context, &tab, compose("")).await;
+        let state = ask(&context, &tab, "page", "").await;
+        assert_eq!(
+            state["area"], "kept",
+            "{opens_after} ms, {before:?}: {state}"
+        );
+    }
+}
+
+/// #1180: Chromium answers too late, but the composition is in the field.
+#[tokio::test]
+async fn a_hand_back_cancels_a_composition_that_was_answered_too_late() {
+    let (_chromium, context, tab) = open_with(LaunchOptions {
+        call_timeout: Duration::from_secs(3),
+        ..LaunchOptions::default()
+    })
+    .await;
+    ask(&context, &tab, "page", "text").await;
+    let busy = "void addEventListener('compositionstart', () => { \
+                for (const end = Date.now() + 4000; Date.now() < end;); }, { once: true })";
+    run(&context, &tab, busy).await;
+    let late = context.drive(&tab, &compose("ni")).await;
+    assert!(matches!(late, Err(EngineError::Timeout(_))), "{late:?}");
+    let state = ask(&context, &tab, "page", "").await;
+    assert_eq!(state["text"], "ni", "{state}");
+    drive(&context, &tab, compose("")).await;
+    let state = ask(&context, &tab, "page", "").await;
+    assert_eq!(state["text"], "", "{state}");
+}
+
+/// #1180: a paste handler puts another document in the place of its frame's,
+/// with the focus in a field.
+#[tokio::test]
+async fn a_paste_does_not_reach_a_document_that_came_after_it() {
+    let (_chromium, context, tab) = open(false).await;
+    ask(&context, &tab, "same", "text").await;
+    let swaps = "void at('same').contentWindow.addEventListener('paste', () => { \
+                 at('same').remove(); \
+                 const next = document.body.appendChild(document.createElement('iframe')); \
+                 next.id = 'same'; next.contentDocument.body.innerHTML = '<input>'; \
+                 next.contentDocument.querySelector('input').focus(); })";
+    run(&context, &tab, swaps).await;
+    let field = "at('same').contentDocument.querySelector('input').value";
+    let paste = DriveInput::Paste("pasted".into());
+    let pasted = context.drive(&tab, &paste).await;
+    assert!(matches!(pasted, Err(EngineError::Engine(_))), "{pasted:?}");
+    assert_eq!(run(&context, &tab, field).await, "");
+    // The document that is there now takes the next one.
+    drive(&context, &tab, paste).await;
+    assert_eq!(run(&context, &tab, field).await, "pasted");
 }
 
 #[tokio::test]

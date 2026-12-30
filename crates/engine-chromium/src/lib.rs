@@ -1279,8 +1279,8 @@ struct Tab {
     /// A frame stream ([`Context::frames`]) runs; it and a recording share
     /// the tab's one screencast.
     streaming: AtomicBool,
-    /// A person's composition is open in the page (#14): an empty one,
-    /// sent with none open, would delete the selection instead.
+    /// A person's composition may be open in the page (#14). The page can have
+    /// ended it, as it does when it moves the focus ([`cancel_composition`]).
     composing: AtomicBool,
     /// The running element pick, if any ([`pick`]).
     picking: std::sync::Mutex<Option<pick::Picking>>,
@@ -1561,6 +1561,19 @@ fn loads_again() -> EngineError {
          tab"
         .into(),
     )
+}
+
+const COMPOSE: &str = "Input.imeSetComposition";
+
+/// What cancels the composition in the page. With none open, Chromium deletes
+/// what is selected, and only the page knows that. With a range to replace it
+/// first selects that, and this one is empty: the caret moves to the start of
+/// the field and no text goes. An open composition ends as without the range.
+fn cancel_composition() -> Value {
+    json!({
+        "text": "", "selectionStart": 0, "selectionEnd": 0,
+        "replacementStart": 0, "replacementEnd": 0,
+    })
 }
 
 /// Resolves with the dialog once the page has one open, at once if it has;
@@ -6544,12 +6557,7 @@ impl ChromiumContext {
         // composition would stay down there. Text that commits a composition
         // is dropped, so the composition is cancelled.
         let composing = live.composing.load(Ordering::Relaxed);
-        let cancel = || {
-            (
-                "Input.imeSetComposition",
-                json!({ "text": "", "selectionStart": 0, "selectionEnd": 0 }),
-            )
-        };
+        let cancel = || (COMPOSE, cancel_composition());
         let release = match input {
             D::Up { at: [x, y], count } => Some((
                 "Input.dispatchMouseEvent",
@@ -6559,7 +6567,7 @@ impl ChromiumContext {
                     "modifiers": keys_of(press),
                 }),
             )),
-            // Cancelling with none open would delete the selection.
+            // Cancelling with none open would move the caret.
             D::Compose { text, .. } if composing && text.is_empty() => Some(cancel()),
             D::Text(_) if composing => Some(cancel()),
             _ => None,
@@ -6595,6 +6603,8 @@ impl ChromiumContext {
     /// [`Context::paste`], with the tab's turn held.
     async fn paste_in(&self, tab: &Tab, r: Option<&str>, text: &str) -> Result<()> {
         let revision = tab.revision.get();
+        // The document that has the focus as it hears of the paste.
+        let mut shown = None;
         let (element, answer) = match r {
             Some(r) => {
                 let element = self.input_element(tab, r).await?;
@@ -6615,6 +6625,7 @@ impl ChromiumContext {
             // Any node of the page: the focus says where.
             None => {
                 self.hear_stops(tab, &tab.session).await?;
+                shown = self.text_focus_now(tab).await.map(|focus| focus.document);
                 tab.mark_input();
                 let answer = self
                     .in_world(tab, &format!("({PASTE_EVENT})({})", json!(text)))
@@ -6629,10 +6640,16 @@ impl ChromiumContext {
         // A paste the page handled itself inserts nothing more, as in a
         // browser; neither does one with nothing in it, or without a field.
         let insert = answer == "insert" && !text.is_empty();
-        let takes = insert && self.focus_takes_text(tab).await;
+        let focus = match insert {
+            true => self.text_focus_now(tab).await,
+            false => None,
+        };
+        let takes = insert && focus.as_ref().is_none_or(|focus| focus.takes_text);
+        let elsewhere = matches!((&shown, &focus), (Some(was), Some(now)) if *was != now.document);
         // A handler that replaced the document gets no text: it would land
-        // in a page the caller never saw.
-        if self.moved(tab, revision, &element).await? {
+        // in a page the caller never saw. The same for a frame's document, and
+        // for a field in another frame, where no browser pastes.
+        if (takes && elsewhere) || self.moved(tab, revision, &element).await? {
             return Err(match r {
                 Some(r) => EngineError::StaleRef(r.to_owned()),
                 None => EngineError::Engine("the page changed during the paste".into()),
@@ -6906,7 +6923,7 @@ impl ChromiumContext {
                 return self.pick(&tab, "color", *popup, json!(value)).await;
             }
             DriveInput::Compose { text, selection } => {
-                // Cancelling with none open would delete the selection.
+                // Cancelling with none open would move the caret.
                 if text.is_empty() && !tab.composing.load(Ordering::Relaxed) {
                     return Ok(Driven::Done);
                 }
@@ -6919,36 +6936,36 @@ impl ChromiumContext {
                 // caret at the composition's end.
                 let end = text.encode_utf16().count();
                 let [start, end] = selection.unwrap_or([end, end]);
-                let compose = json!({ "text": text, "selectionStart": start, "selectionEnd": end });
-                let method = "Input.imeSetComposition";
+                let compose = match text.is_empty() {
+                    true => cancel_composition(),
+                    false => json!({ "text": text, "selectionStart": start, "selectionEnd": end }),
+                };
                 // Once it is on its way, a hand back must cancel it, also when
                 // nobody waits for the answer.
                 let before = tab.composing.load(Ordering::Relaxed);
                 tab.composing
                     .store(before || !text.is_empty(), Ordering::Relaxed);
-                match self.call(&tab, method, compose.clone()).await {
+                match self.call_sent(&tab, COMPOSE, compose.clone()).await {
                     // A cancel is teardown (a hand back): under a dialog it
                     // is sent once the dialog closes, never dropped.
                     Err(EngineError::DialogOpen(_)) if text.is_empty() => {
-                        self.after_dialog(&tab, method, compose);
+                        self.after_dialog(&tab, COMPOSE, compose);
                     }
-                    // Nor does a page that crashed hold it.
-                    Err(EngineError::PageCrashed) if text.is_empty() => {
-                        tab.composing.store(false, Ordering::Relaxed);
-                        return Err(EngineError::PageCrashed);
-                    }
-                    // The page's dialog opened once the composition was
-                    // in: it is open, and a hand back must cancel it.
+                    // The page's dialog opened first or during it. Chromium has
+                    // it and applies it, at the latest once the dialog closes.
                     Err(EngineError::DialogOpened(dialog)) => {
                         tab.composing.store(!text.is_empty(), Ordering::Relaxed);
                         return Err(EngineError::DialogOpened(dialog));
                     }
-                    reply => {
-                        if reply.is_err() {
-                            tab.composing.store(before, Ordering::Relaxed);
-                        }
-                        reply?;
+                    // It can still be applied: a hand back cancels it.
+                    Err(late @ EngineError::Timeout(_)) => return Err(late),
+                    Err(error) => {
+                        // Nor does a page that crashed hold it.
+                        let open = before && !matches!(error, EngineError::PageCrashed);
+                        tab.composing.store(open, Ordering::Relaxed);
+                        return Err(error);
                     }
+                    Ok(_) => {}
                 }
                 tab.composing.store(!text.is_empty(), Ordering::Relaxed);
             }

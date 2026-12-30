@@ -944,6 +944,33 @@ async fn handing_back_cancels_a_composition_the_person_left_open() {
     );
 }
 
+/// #1180: the composition can be in the page although its answer is late.
+#[tokio::test]
+async fn a_hand_back_cancels_a_composition_that_timed_out() {
+    let env = start().await;
+    let mut agent = env.agent().await;
+    let tab = agent
+        .open_tab(Some("http://fixture.test/answers-late"))
+        .await
+        .unwrap();
+    let mut driver = env.owner().await;
+    let compose = DriveInput::Compose {
+        text: "^".into(),
+        selection: None,
+    };
+    let late = driver.browser().drive(&env.session, &tab, compose).await;
+    assert_eq!(code(late), Some(ErrorCode::Timeout));
+    driver
+        .browser()
+        .drive_end(&env.session, &tab)
+        .await
+        .unwrap();
+    assert_eq!(
+        env.lines("drive_"),
+        ["drive_compose t2 ^", "drive_compose t2 "]
+    );
+}
+
 #[tokio::test]
 async fn a_clipboard_chord_or_a_bare_letter_is_refused_as_a_drive_key() {
     let env = start().await;
