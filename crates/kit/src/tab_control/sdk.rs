@@ -4,8 +4,8 @@
 use std::time::Duration;
 
 use clast_browser_sdk::{
-    AnyEndpoint, Client, DialogKind, DriveInput, Error, ErrorCode, Press, Tab, Watch, WatchFrame,
-    WatchedDialogState,
+    AnyEndpoint, Client, DialogKind, DriveInput, Error, ErrorCode, NetworkFilter, Press, Tab,
+    Watch, WatchFrame, WatchedDialogState,
 };
 use tokio::time::{Instant, timeout};
 
@@ -655,11 +655,33 @@ fn load_failure(input: &DriveInput, error: &Error) -> String {
         DriveInput::Navigate { url } => url,
         _ => return error.to_string(),
     };
-    let host = host(url);
     let reason = match error {
         Error::Service(body) => body.message.rsplit(": ").next().unwrap_or_default(),
         _ => "",
     };
+    no_page(url, reason)
+}
+
+/// Why `tab` has no page of `url`, where it went last: the words of a driver
+/// that sent it there, for a tab that a link or its page did. `None` when the
+/// browser does not tell.
+pub async fn failed_load(
+    client: &mut Client,
+    tab: &Tab,
+    url: &str,
+) -> Result<Option<String>, Error> {
+    let documents = NetworkFilter {
+        failed_only: true,
+        resource_type: Some("document"),
+        ..NetworkFilter::default()
+    };
+    let log = client.inspect().network(tab, documents).await?;
+    let reason = (log.requests.into_iter().rev()).find_map(|request| request.failure);
+    Ok(reason.map(|reason| no_page(url, &reason)))
+}
+
+fn no_page(url: &str, reason: &str) -> String {
+    let host = host(url);
     match reason {
         "net::ERR_NAME_NOT_RESOLVED" => format!("Could not find {host}."),
         "net::ERR_CONNECTION_REFUSED" => format!("{host} refused the connection."),

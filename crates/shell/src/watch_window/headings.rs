@@ -18,6 +18,8 @@ pub(super) struct Headings {
     started: HashMap<String, String>,
     /// Where the person sent each tab, until its page came or did not.
     entered: HashMap<String, Entered>,
+    /// Why a tab has no page of where it last set out for, for the person.
+    failed: HashMap<String, String>,
 }
 
 struct Entered {
@@ -79,6 +81,7 @@ impl Headings {
                     entered.set_out(url);
                 }
                 self.started.insert(tab.clone(), url.clone());
+                self.failed.remove(tab);
             }
             Event::NavigationCommitted { tab, .. } | Event::NavigationFailed { tab, .. } => {
                 let ahead = |entered: &Entered| entered.way == Way::Ahead;
@@ -97,9 +100,21 @@ impl Headings {
             Event::TabClosed { tab } => {
                 self.started.remove(tab);
                 self.entered.remove(tab);
+                self.failed.remove(tab);
             }
             _ => {}
         }
+    }
+
+    /// `tab` did not get the page of `url`. It can have gone on since.
+    pub fn fail(&mut self, tab: &Tab, url: &str, why: String) {
+        if self.started(tab) == Some(url) {
+            self.failed.insert(tab.0.clone(), why);
+        }
+    }
+
+    pub fn failed(&self, tab: &Tab) -> Option<&str> {
+        self.failed.get(&tab.0).map(String::as_str)
     }
 
     pub fn started(&self, tab: &Tab) -> Option<&str> {

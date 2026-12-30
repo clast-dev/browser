@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::Duration;
 
-use clast_browser_kit::tab_control::sdk::DialogDriver;
+use clast_browser_kit::tab_control::sdk::{DialogDriver, failed_load};
 use clast_browser_kit::tab_control::{Drive, DriveError, Reach, Sent};
 use clast_browser_kit::tabs::Load;
 use clast_browser_kit::watched_input::SERVICE_STOPPED;
@@ -54,6 +54,8 @@ const CRASHED: &str = "The browser crashed. Choose a tab to open your tabs again
 const STOPPED: &str = "The browser service stopped. Choose a tab to open your tabs again.";
 const CLOSED_ELSEWHERE: &str = "This tab was closed in another copy of the app.";
 const OTHER_APP: &str = "Your tabs are open in another copy of the app. Quit that one first.";
+/// The title of a tab whose page did not load.
+const NO_PAGE: &str = "Page did not load";
 /// The sides of a page, in CSS pixels, whatever the window's size.
 const SIDES: std::ops::RangeInclusive<f64> = 100.0..=4096.0;
 
@@ -725,6 +727,12 @@ impl OwnTabs {
         next.or_else(|| self.frame.active().map(|row| &row.tab))
     }
 
+    /// Why the shown tab has no page, once that is known.
+    pub fn failure(&self) -> Option<&str> {
+        let why = self.frame.active()?.navigation_error.as_deref();
+        why.filter(|why| *why != NO_PAGE)
+    }
+
     /// Where the shown tab goes from the start page, while it loads.
     pub fn first_heading(&self) -> Option<&str> {
         let row = self.frame.active().filter(|row| row.loading)?;
@@ -1253,6 +1261,7 @@ async fn run(
     let mut shown = Frame::default();
     let mut headings = Headings::default();
     let mut empty = EmptyTabs::default();
+    let mut reasons = JoinSet::new();
     let open = reopen(&mut session, last, saver, asked, meanwhile).await?;
     let Some(open) = open else { return Ok(()) };
     let reopened: HashMap<_, _> = (open.iter())
@@ -1345,6 +1354,11 @@ async fn run(
                     look.settle(&mut session).await?;
                 }
             }
+            Some(reason) = reasons.join_next() => {
+                if let Ok((tab, url, Some(why))) = reason {
+                    headings.fail(&tab, &url, why);
+                }
+            }
             event = session.recv() => {
                 let SessionEvent::Browser(event) = event? else { continue };
                 // An address the person entered is known before its load is.
@@ -1363,6 +1377,12 @@ async fn run(
                 match &event {
                     Event::NavigationStarted { tab, url } if !is_error_page(url) => {
                         tell.send(Told::Started(tab.clone(), url.clone())).ok();
+                    }
+                    Event::NavigationCommitted { tab, url } if is_error_page(url) => {
+                        let tab = Tab(tab.clone());
+                        if let Some(url) = headings.started(&tab) {
+                            reasons.spawn(reason(person.clone(), tab.clone(), url.to_owned()));
+                        }
                     }
                     Event::TabClosed { tab } => {
                         empty.openers.remove(tab);
@@ -1392,6 +1412,18 @@ async fn run(
             }
         }
     }
+}
+
+/// Why `tab` has no page of `url`.
+async fn reason(person: Endpoint, tab: Tab, url: String) -> (Tab, String, Option<String>) {
+    let asks = async {
+        let token = person.person_token().await?;
+        let mut client = Client::connect(&person.socket, &token).await?;
+        failed_load(&mut client, &tab, &url).await
+    };
+    let why = timeout(RELEASED_WITHIN, asks).await;
+    let why = why.ok().and_then(Result::ok).flatten();
+    (tab, url, why)
 }
 
 /// Whether the person asked for `tab` behind the shown one. One that the
@@ -1549,8 +1581,9 @@ fn readable(mut frame: Frame, headings: &Headings, unloaded: &HashMap<String, Sa
             }
         } else if is_error_page(&row.url) {
             row.url = (headings.started(&row.tab).unwrap_or_default()).to_owned();
-            row.title = "Page did not load".into();
-            row.navigation_error = Some(row.title.clone());
+            row.title = NO_PAGE.into();
+            let why = headings.failed(&row.tab).unwrap_or(NO_PAGE);
+            row.navigation_error = Some(why.to_owned());
         }
     }
     frame
@@ -2974,6 +3007,50 @@ pub(super) mod tests {
                 let settled = timeout(Duration::from_secs(20), settled).await;
                 assert_eq!(settled.expect("the end of the load"), (url.clone(), fails));
             }
+        }
+
+        /// A link sends one there, and the window sends off another that the
+        /// person left.
+        #[tokio::test]
+        async fn a_tab_says_why_its_page_did_not_load_whoever_sent_it() {
+            let (_daemon, endpoint) = daemon::start().await;
+            let mut worker = Worker::start(&endpoint).await;
+            // Nobody listens there, and no other test gets the port.
+            let server = tokio::net::TcpSocket::new_v4().unwrap();
+            server.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+            let at = server.local_addr().unwrap();
+            let url = format!("http://{at}/");
+            let why = format!("{at} refused the connection.");
+            async fn says(worker: &mut Worker, tab: &Tab, why: Option<&str>) {
+                let says = async {
+                    loop {
+                        if let Told::Changed(frame) = worker.told.recv().await.expect("the worker")
+                            && let Some(row) = frame.tabs.get(tab)
+                            && row.url != "about:blank"
+                            && row.navigation_error.as_deref() == why
+                        {
+                            return;
+                        }
+                    }
+                };
+                let says = timeout(Duration::from_secs(10), says).await;
+                says.unwrap_or_else(|_| panic!("{tab:?}: {why:?}"));
+            }
+            let (_answer, late) = channel();
+            let linked = follow_link(&mut worker, &url, late).await;
+            says(&mut worker, &linked, Some(&why)).await;
+
+            let frame = worker.act(TabCommand::Open(None)).await;
+            let left = frame.active().unwrap().tab.clone();
+            let person = worker.workspace.endpoint.clone();
+            send_off(&person, &left, &url, &Way::default()).await.ok();
+            says(&mut worker, &left, Some(&why)).await;
+            // It goes with the next page.
+            let page = serve_web("<title>arrived</title>");
+            send_off(&person, &left, &page, &Way::default())
+                .await
+                .unwrap();
+            says(&mut worker, &left, None).await;
         }
 
         /// The driver of a tab that is left finishes what it is sending, so

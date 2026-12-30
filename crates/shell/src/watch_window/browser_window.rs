@@ -715,6 +715,10 @@ impl BrowserWindow {
             // Back at the start page, which covers the tab's page.
             self.focus_address(false, window, cx);
         }
+        if let Some(page) = self.page.clone() {
+            let why = self.own.read(cx).failure().map(str::to_owned);
+            page.update(cx, |page, cx| page.has_no_page(why.as_deref(), cx));
+        }
         self.at_home = self.shows_home(cx);
         self.sync_home(cx);
         self.refresh_suggestions(SuggestionUpdate::Refresh, cx);
@@ -2164,6 +2168,46 @@ mod tests {
             frame.tabs.tab_mut("t0").unwrap().loading = false;
         });
         assert_eq!(state(&mut window), Some("Loaded"), "after a reload");
+    }
+
+    #[gpui::test]
+    fn a_tab_without_its_page_says_why_until_the_person_closes_that(cx: &mut TestAppContext) {
+        let mut window = open(cx, &[ONE, TWO]);
+        let why = "one.test refused the connection.";
+        let says = |window: &mut Opened| {
+            window.view.read_with(window.cx, |view, cx| {
+                let page = view.page.as_ref().unwrap().read(cx);
+                page.notice().map(|(_, why)| why.into_owned())
+            })
+        };
+        let fails = |window: &mut Opened, why: Option<&str>| {
+            let why = why.map(str::to_owned);
+            window.change(|frame| frame.tabs.tab_mut("t0").unwrap().navigation_error = why);
+        };
+        let select = |window: &mut Opened, id: &str| {
+            window.change(|frame| assert!(frame.tabs.select(&Tab(id.into()))));
+        };
+        // The reason comes after the failure.
+        fails(&mut window, Some("Page did not load"));
+        assert_eq!(says(&mut window), None);
+        fails(&mut window, Some(why));
+        assert_eq!(says(&mut window).as_deref(), Some(why));
+        select(&mut window, "t1");
+        assert_eq!(says(&mut window), None, "another tab");
+        select(&mut window, "t0");
+        assert_eq!(says(&mut window).as_deref(), Some(why));
+        window.view.update(window.cx, |view, cx| {
+            let page = view.page.clone().unwrap();
+            page.update(cx, |page, cx| page.close_notice(Notice::Load, cx));
+        });
+        window.change(|_| {});
+        assert_eq!(says(&mut window), None, "it stays closed");
+        // The tab goes somewhere else, and there it fails again.
+        fails(&mut window, None);
+        fails(&mut window, Some(why));
+        assert_eq!(says(&mut window).as_deref(), Some(why));
+        fails(&mut window, None);
+        assert_eq!(says(&mut window), None);
     }
 
     #[gpui::test]

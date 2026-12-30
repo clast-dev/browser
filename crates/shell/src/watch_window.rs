@@ -716,6 +716,9 @@ struct WatchWindow {
     /// The popup shown last, which never opens again.
     last_popup: Option<u64>,
     loads: Loads,
+    /// Why the person's tab has no page, whoever sent it there, and whether
+    /// they closed that.
+    no_page: Option<(String, bool)>,
     /// The document the last press or key was for, and a popup it opens.
     input_revision: Cell<u64>,
     page_bounds: Cell<Bounds<Pixels>>,
@@ -818,6 +821,7 @@ impl WatchWindow {
             popup: None,
             last_popup: None,
             loads: Loads::default(),
+            no_page: None,
             input_revision: Cell::default(),
             page_bounds: Cell::default(),
             copies_pending: 0,
@@ -904,6 +908,14 @@ impl WatchWindow {
         }
         self.send_load(input);
         cx.notify();
+    }
+
+    /// The person's tab has no page because of `why`, or it has one.
+    fn has_no_page(&mut self, why: Option<&str>, cx: &mut Context<Self>) {
+        if self.no_page.as_ref().map(|(why, _)| why.as_str()) != why {
+            self.no_page = why.map(|why| (why.to_owned(), false));
+            cx.notify();
+        }
     }
 
     /// The address of the page on show.
@@ -1235,12 +1247,14 @@ impl WatchWindow {
             };
         }
         let error = self.control.error.as_deref();
+        let no_page = self.no_page.as_ref().filter(|(_, closed)| !closed);
+        let no_page = no_page.map(|(why, _)| why.as_str());
         let right_click = self.control.right_click_notice
             && !self.control.right_click
             && !self.right_click_closed;
         [
             (Notice::Control, error.filter(|_| !self.error_closed)),
-            (Notice::Load, self.loads.error()),
+            (Notice::Load, self.loads.error().or(no_page)),
             (Notice::Stay, self.stay_notice),
             (Notice::Recording, self.recording_error.as_deref()),
             (Notice::Notes, self.notes.error.as_deref()),
@@ -1266,7 +1280,12 @@ impl WatchWindow {
     fn close_notice(&mut self, notice: Notice, cx: &mut Context<Self>) {
         match notice {
             Notice::Control => self.error_closed = true,
-            Notice::Load => self.loads.reset(),
+            Notice::Load => {
+                self.loads.reset();
+                if let Some((_, closed)) = &mut self.no_page {
+                    *closed = true;
+                }
+            }
             Notice::Stay => self.clear_stay_notice(),
             Notice::Recording => self.recording_error = None,
             Notice::Notes => self.notes.error = None,
