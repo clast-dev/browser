@@ -2198,7 +2198,9 @@ mod tests {
         assert_eq!(says(&mut window).as_deref(), Some(why));
         window.view.update(window.cx, |view, cx| {
             let page = view.page.clone().unwrap();
-            page.update(cx, |page, cx| page.close_notice(Notice::Load, cx));
+            page.update(cx, |page, cx| {
+                page.close_notice(crate::watch_window::Notice::Load, cx)
+            });
         });
         window.change(|_| {});
         assert_eq!(says(&mut window), None, "it stays closed");

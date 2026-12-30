@@ -1264,7 +1264,7 @@ async fn run(
     let mut shown = Frame::default();
     let mut headings = Headings::default();
     let mut empty = EmptyTabs::default();
-    let mut reasons = JoinSet::new();
+    let mut reasons = JoinSet::<(Tab, String, Option<String>)>::new();
     let open = reopen(&mut session, last, saver, asked, meanwhile).await?;
     let Some(open) = open else { return Ok(()) };
     let reopened: HashMap<_, _> = (open.iter())
