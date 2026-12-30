@@ -853,6 +853,9 @@ impl NotesView {
                                     .font_semibold()
                                     .text_color(theme.muted_foreground)
                                     .truncate()
+                                    // Else a list that scrolls takes its height.
+                                    .flex_shrink_0()
+                                    .debug_selector(|| "notes-page-title".into())
                                     .child(title),
                             )
                         },
@@ -3264,6 +3267,32 @@ mod tests {
         window.run_until_parked();
         cx.read(|cx| assert!(view.read(cx).others));
         assert!(window.debug_bounds("note-save").is_some());
+    }
+
+    /// #969: the cards do not shrink, so the title gave way.
+    #[gpui::test]
+    fn the_page_title_keeps_its_height_in_a_list_that_scrolls(cx: &mut TestAppContext) {
+        let (view, _, mut window) = panel(cx, &separate(&[NoteStatus::Open]), true);
+        let height = |window: &mut VisualTestContext| {
+            let title = window.debug_bounds("notes-page-title").unwrap();
+            title.size.height
+        };
+        window.simulate_resize(gpui::size(px(600.), px(400.)));
+        window.run_until_parked();
+        let fits = height(&mut window);
+        assert!(fits > px(10.), "{fits:?}");
+        window.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                // As high as the window, as in the app.
+                view.facts.fills = true;
+                view.set_frame(&separate(&[NoteStatus::Open; 12]), cx);
+                cx.notify();
+            });
+        });
+        window.run_until_parked();
+        let last = window.debug_bounds("note-card-n12").unwrap();
+        assert!(last.bottom() > px(400.), "more cards than fit: {last:?}");
+        assert_eq!(height(&mut window), fits);
     }
 
     /// #1039: the longest line of states a note can have, in the Mac panel.

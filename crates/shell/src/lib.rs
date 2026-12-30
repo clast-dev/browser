@@ -544,6 +544,15 @@ pub fn share_notice(copied: &str, notes: u64) -> String {
     }
 }
 
+/// `notice` of a copied code without what [`share_notice`] said of drafts,
+/// once the tab has none left.
+pub fn share_notice_without_notes(notice: &str) -> Option<&'static str> {
+    // The first two start with the last.
+    [SHARE_WARNING, PERSONAL_COPIED, SHARE_COPIED]
+        .into_iter()
+        .find(|copied| notice.starts_with(copied))
+}
+
 const SHARE_WARNED_FILE: &str = "shell-share-warned";
 
 /// Whether the person has seen [`SHARE_WARNING`], kept in the service's
@@ -616,10 +625,11 @@ pub fn save_interface_size(state_dir: &Path, percent: u32) -> std::io::Result<()
 #[cfg(test)]
 mod tests {
     use super::{
-        Event, Frame, INTERFACE_SIZES, PERSONAL_COPIED, SHARE_COPIED, SHARE_WARNING, Tab, TabRow,
-        Usage, interface_size, navigation_url, reads_notes, save_interface_size, save_share_warned,
-        save_sidebar_collapsed, save_sidebar_width, share_notice, share_text, share_warned,
-        shares_tab, sidebar_collapsed, sidebar_width, usage_label,
+        Event, Frame, INTERFACE_SIZES, PERSONAL_COPIED, SHARE_CLAIMED, SHARE_COPIED, SHARE_WARNING,
+        Tab, TabRow, Usage, interface_size, navigation_url, reads_notes, save_interface_size,
+        save_share_warned, save_sidebar_collapsed, save_sidebar_width, share_notice,
+        share_notice_without_notes, share_text, share_warned, shares_tab, sidebar_collapsed,
+        sidebar_width, usage_label,
     };
 
     #[test]
@@ -840,6 +850,11 @@ mod tests {
         assert_eq!(share_notice(SHARE_COPIED, 0), SHARE_COPIED);
         assert!(share_notice(SHARE_COPIED, 1).contains("Your note stays private until"));
         assert!(share_notice(SHARE_WARNING, 2).contains("Your 2 notes stay private until"));
+        for copied in [SHARE_COPIED, SHARE_WARNING, PERSONAL_COPIED] {
+            let notice = share_notice(copied, 2);
+            assert_eq!(share_notice_without_notes(&notice), Some(copied));
+        }
+        assert_eq!(share_notice_without_notes(SHARE_CLAIMED), None);
         // The window takes either notice down by its first words.
         assert!(SHARE_WARNING.starts_with(SHARE_COPIED));
         assert!(PERSONAL_COPIED.starts_with(SHARE_COPIED));

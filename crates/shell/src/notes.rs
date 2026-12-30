@@ -611,6 +611,15 @@ impl NotesFrame {
         }
     }
 
+    /// The list could not be read.
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) fn unread_for_test() -> Self {
+        Self {
+            unavailable: Some("The service did not answer.".into()),
+            ..Self::default()
+        }
+    }
+
     /// Answers the pinned notes with captures that line up with the first.
     #[cfg(all(test, any(target_os = "linux", windows)))]
     pub(crate) fn answer_for_test(&mut self) {
@@ -761,6 +770,12 @@ impl NotesFrame {
             .iter()
             .filter(|note| note.tab == tab.0 && note.status == NoteStatus::Draft)
             .count()
+    }
+
+    /// Whether the tab has no draft for sure: a list that could not be read
+    /// does not tell.
+    pub fn no_drafts_on(&self, tab: &Tab) -> bool {
+        self.unavailable.is_none() && self.drafts_on(tab) == 0
     }
 
     pub fn picker(&self, tab: &Tab) -> Option<&PickerState> {
