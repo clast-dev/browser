@@ -359,7 +359,7 @@ mod tests {
 
     use super::super::screens::Screen;
     use super::super::screens::tests::{endpoint, press, start_page};
-    use super::super::tests::frame;
+    use super::super::tests::{frame, stops_listening};
     use super::*;
 
     fn settings(cx: &mut VisualTestContext) -> Option<Entity<SettingsScreen>> {
@@ -393,6 +393,7 @@ mod tests {
         let read = read_settings(&endpoint).await;
         assert!(matches!(read, Read::Elsewhere), "no token here: {read:?}");
         drop(service);
+        stops_listening(&endpoint.socket).await;
         let read = read_settings(&endpoint).await;
         assert!(stopped(&read), "only this ends a mismatch: {read:?}");
     }

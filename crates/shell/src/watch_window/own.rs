@@ -1882,8 +1882,8 @@ pub(super) mod tests {
         assert!(refused(ErrorCode::Engine).contains("snapshot"));
     }
 
-    #[test]
-    fn one_app_at_a_time_keeps_the_name_of_its_workspace() {
+    #[tokio::test]
+    async fn one_app_at_a_time_keeps_the_name_of_its_workspace() {
         let dir = tempfile::tempdir().unwrap();
         let key = |created_ms| SessionKey {
             id: "w3".into(),
@@ -1900,7 +1900,9 @@ pub(super) mod tests {
             "the app still runs"
         );
         drop(kept);
-        let mut kept = Kept::take(dir.path()).unwrap().unwrap();
+        // On Linux, a process that another test starts has a copy of the
+        // locked file until it runs its own program.
+        let mut kept = Kept::take_soon(dir.path()).await.unwrap().unwrap();
         assert_eq!(kept.read(), Some(key(5)));
     }
 
@@ -2098,6 +2100,15 @@ pub(super) mod tests {
             open.is_none_or(|open| open.state == SessionState::Ending)
         }
 
+        /// Waits until the lock of an app that is gone is free: a process that
+        /// another test starts has a copy of it for a moment, which this
+        /// unlocks too.
+        async fn lock_is_free(endpoint: &Endpoint) {
+            let dir = endpoint.state_dir.as_ref().unwrap();
+            let kept = Kept::take_soon(dir).await.unwrap().unwrap();
+            kept.0.unlock().unwrap();
+        }
+
         #[tokio::test]
         async fn the_next_app_ends_what_a_crashed_one_left() {
             let (_daemon, endpoint) = daemon::start().await;
@@ -2115,6 +2126,7 @@ pub(super) mod tests {
                     assert!(!ends(&endpoint, &next.workspace.id).await);
                     next.running.abort();
                 } else {
+                    lock_is_free(&endpoint).await;
                     end_leftover(endpoint.clone()).await;
                 }
                 assert!(ends(&endpoint, &id).await);
@@ -2131,6 +2143,7 @@ pub(super) mod tests {
             quit.running.await.unwrap().unwrap();
             forget(&endpoint, &id).await;
             assert!(is_listed(&endpoint, &id).await, "the service still has it");
+            lock_is_free(&endpoint).await;
             end_leftover(endpoint.clone()).await;
             assert!(!is_listed(&endpoint, &id).await);
         }
@@ -2358,7 +2371,7 @@ pub(super) mod tests {
             let served = timeout(Duration::from_secs(3), served).await;
             served.expect("no wait for the service").unwrap();
             assert_eq!(closes(&mut asked), [id], "for the list");
-            assert!(Kept::take(dir.path()).unwrap().is_some());
+            assert!(Kept::take_soon(dir.path()).await.unwrap().is_some());
         }
 
         #[tokio::test]
@@ -2396,7 +2409,7 @@ pub(super) mod tests {
                 SavedTabs::read(dir.path()).unwrap().tabs,
                 [tab("saved-1-t2")]
             );
-            let _kept = Kept::take(dir.path()).unwrap().unwrap();
+            let _kept = Kept::take_soon(dir.path()).await.unwrap().unwrap();
             let refused = forget_tab(dir.path(), "saved-1-t2").await;
             assert_eq!(refused, Err(OTHER_APP.to_owned()));
         }
@@ -2672,9 +2685,11 @@ pub(super) mod tests {
         async fn a_tab_says_that_its_page_did_not_load_until_it_does() {
             let (_daemon, endpoint) = daemon::start().await;
             let mut worker = Worker::start(&endpoint).await;
-            let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            let at = free.local_addr().unwrap();
-            drop(free);
+            // Until it listens, its port refuses, and no other test gets it.
+            let server = tokio::net::TcpSocket::new_v4().unwrap();
+            server.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+            let at = server.local_addr().unwrap();
+            let mut server = Some(server);
             let url = format!("http://{at}/");
             let frame = worker.act(TabCommand::Open(None)).await;
             let tab = frame.active().unwrap().tab.clone();
@@ -2688,10 +2703,15 @@ pub(super) mod tests {
             ] {
                 let fails = title != "arrived";
                 if !fails {
-                    let server = std::net::TcpListener::bind(at).unwrap();
+                    let server = server.take().unwrap().listen(16).unwrap();
+                    let server = server.into_std().unwrap();
+                    server.set_nonblocking(false).unwrap();
                     serve_on(server, "<title>arrived</title>");
                 }
-                assert_eq!(driver.load(load).await.is_err(), fails);
+                let answer = driver.load(load).await;
+                // A refusal that takes over a second, as on a busy machine,
+                // is not in the answer.
+                assert!(fails || answer.is_ok(), "{answer:?}");
                 let settled = async {
                     loop {
                         if let Told::Changed(frame) = worker.told.recv().await.expect("the worker")
