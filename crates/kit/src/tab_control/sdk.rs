@@ -408,7 +408,9 @@ impl DialogDriver {
                 DriveError::Dialog(self.legacy.then(|| DIALOG_OPEN.into()))
             }
             Some(ErrorCode::NotInteractable) => DriveError::NotInteractable(message),
-            Some(ErrorCode::HostUnavailable) => DriveError::Failed(BROWSER_SILENT.into()),
+            Some(ErrorCode::HostUnavailable | ErrorCode::Timeout) => {
+                DriveError::Failed(BROWSER_SILENT.into())
+            }
             Some(ErrorCode::HostGone) => DriveError::Failed(BROWSER_ENDED.into()),
             _ => DriveError::Failed(message),
         }
