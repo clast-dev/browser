@@ -43,6 +43,8 @@ public static class Desk {
   [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr LoadKeyboardLayout(string id, uint f);
   [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindow(string c, string t);
   [DllImport("shell32.dll")] public static extern int Shell_NotifyIconGetRect(ref IconId i, out Box r);
+  [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(Point p);
+  [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint p);
   [DllImport("user32.dll")] static extern bool SetCursorPos(int x, int y);
   [DllImport("user32.dll")] static extern void mouse_event(uint f, int x, int y, int d, IntPtr e);
   [DllImport("user32.dll")] static extern void keybd_event(byte k, byte s, uint f, IntPtr e);
@@ -80,6 +82,8 @@ public static class Desk {
     }
     return lines.ToString();
   }
+  // The process whose window is on top at a point of the screen.
+  public static uint ProcessAt(int x, int y) { GetWindowThreadProcessId(WindowFromPoint(new Point(x, y)), out var id); return id; }
   public static uint Pixel(int x, int y) { var d = GetDC(IntPtr.Zero); var c = GetPixel(d, x, y); ReleaseDC(IntPtr.Zero, d); return c; }
   // The milliseconds from each key press until the pixel changes.
   public static double[] Times(int key, int count, int x, int y) {
@@ -224,13 +228,32 @@ function SettledIcon {
   Icon
 }
 
+# The program whose window is on top at a point of the screen.
+function ProgramAt($at) { (Get-Process -Id ([Desk]::ProcessAt($at.X, $at.Y)) -ErrorAction SilentlyContinue).ProcessName }
+
+# Where the icon is once nothing covers it. The app's own notification can, and
+# it stays as long as the pointer rests on it.
+function FreeIcon {
+  $at = SettledIcon
+  $over = if ($at) { ProgramAt $at }
+  if (-not $at -or $over -eq 'explorer') { return $at }
+  Write-Host "in the way of the icon at ${at}: $over"
+  [Desk]::Move(20, 20)
+  $until = (Get-Date).AddSeconds(20)
+  do {
+    Start-Sleep -Milliseconds 250
+    $at = SettledIcon
+  } while ($at -and (ProgramAt $at) -ne 'explorer' -and (Get-Date) -lt $until)
+  $at
+}
+
 # Opens the icon's menu and returns its entries. Windows keeps a new icon
 # behind the arrow, in a panel that may be open still. Clicking the arrow
 # opens a closed panel and closes an open one, so it is clicked only while
 # the icon is behind it.
 function Menu {
   foreach ($try in 1..3) {
-    $at = SettledIcon
+    $at = FreeIcon
     if (-not $at) { $text = 'no icon'; Start-Sleep 1; continue }
     [Desk]::RightClick($at.X, $at.Y)
     Start-Sleep -Milliseconds 700
