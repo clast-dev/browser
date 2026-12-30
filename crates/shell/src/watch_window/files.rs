@@ -474,12 +474,18 @@ impl Files {
         (self.stops.iter().chain(before)).any(|stop| stop.is_focused(window))
     }
 
-    /// Gives the keys to the card's first button. `root` is the view of the
-    /// whole window.
-    pub fn take_keys(&mut self, root: &FocusHandle, window: &mut Window, cx: &mut Context<Self>) {
-        self.came_from = window.focused(cx).map(|before| CameFrom {
+    /// Gives the keys to the card's first button. With `root`, the view of the
+    /// whole window, what has them now gets them back.
+    pub fn take_keys(
+        &mut self,
+        root: Option<FocusHandle>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let before = window.focused(cx).zip(root);
+        self.came_from = before.map(|(before, root)| CameFrom {
             before,
-            root: root.clone(),
+            root,
             stops: self.stops.clone(),
         });
         self.stops[0].focus(window, cx);
@@ -1066,10 +1072,10 @@ impl Render for Files {
             self.front_since = front.map(|id| (id, now));
             self.stops = new_stops(cx);
         }
-        let has_keys = self.has_keys(window);
-        if !has_keys {
+        if !self.has_keys(window) {
             self.came_from = None;
         }
+        let has_keys = self.stops.iter().any(|stop| stop.is_focused(window));
         let Some(item) = self.front() else {
             return place;
         };
@@ -1177,7 +1183,10 @@ impl Render for Files {
                     .track_focus(&self.stops[1])
                     .small()
                     .label("Show in Folder")
-                    .on_click(move |_, _, cx| cx.reveal_path(&path));
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        cx.reveal_path(&path);
+                        cx.emit(Answered);
+                    }));
                 // Not where Save was: a second click would press it.
                 card.child(div().flex_none().flex().child(show))
             });

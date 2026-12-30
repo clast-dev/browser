@@ -1325,9 +1325,13 @@ impl BrowserWindow {
                 page.update(cx, |page, cx| page.lend_keys(cx));
             }
             let address = self.address.read(cx);
-            let typed = address.has_focus(window, cx) && address.is_edited(cx);
+            let in_address = address.has_focus(window, cx);
+            let typed = in_address && address.is_edited(cx);
             self.address_waits = typed.then(|| address.prefix().cloned());
-            let root = &self.focus;
+            // Not back to a button: the next Enter would press it.
+            let notes = |page: &Entity<WatchWindow>| page.read(cx).notes.has_keys(window, cx);
+            let writes = in_address || self.agent().is_some_and(notes);
+            let root = writes.then(|| self.focus.clone());
             files.update(cx, |files, cx| files.take_keys(root, window, cx));
         } else if !self.leave_card(window, cx) {
             self.focus_page(window, cx);
@@ -3056,6 +3060,14 @@ mod tests {
         press_keys(window.cx, "f6");
         assert!(window.page_has_keys(), "it goes back, too");
 
+        // Tab leaves the card for the window's buttons.
+        press_keys(window.cx, "f6 tab tab tab");
+        assert!(!window.card_has_keys(&files) && !window.page_has_keys());
+        press_keys(window.cx, "f6");
+        assert!(window.card_has_keys(&files));
+        press_keys(window.cx, "f6");
+        assert!(window.page_has_keys(), "not a button again");
+
         // From Don't Save over Save As… to Save.
         press_keys(window.cx, "f6 tab tab enter");
         let (request, answer) = answered.try_recv().unwrap();
@@ -3230,11 +3242,12 @@ mod tests {
         files.update_in(window.cx, |files, window, cx| {
             // A button that is not drawn any more.
             cx.focus_handle().focus(window, cx);
-            files.take_keys(&root, window, cx);
+            files.take_keys(Some(root), window, cx);
         });
         window.cx.run_until_parked();
         assert!(window.card_has_keys(&files));
-        press_keys(window.cx, "f6");
+        let end = AppRequestEnd::Timeout;
+        window.hear(&files, News::Ended { request: 1, end });
         assert!(window.page_has_keys());
     }
 
