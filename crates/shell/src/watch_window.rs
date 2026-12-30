@@ -13,8 +13,8 @@ use std::{
 };
 
 use clast_browser_sdk::{
-    AnyEndpoint, Client, DRIVE_KEYS, DialogKind, DriveInput, Endpoint, Error, FrameFormat, Press,
-    RemoteEndpoint, SessionInfo, Tab,
+    AnyEndpoint, Client, DRIVE_KEYS, DialogKind, DriveInput, Endpoint, Error, ErrorCode,
+    FrameFormat, LocalEndpoint, Press, RemoteEndpoint, Tab,
 };
 use gpui::{
     AnyView, App, Bounds, ClipboardItem, Context, CursorStyle, DispatchPhase, Edges,
@@ -31,7 +31,7 @@ use gpui_component::{
     window_paddings,
 };
 use gpui_kit_assets::IconName;
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{mpsc, watch};
 use tokio::time::timeout;
 
 mod agent_files;
@@ -81,8 +81,7 @@ use crate::watched_input::dialogs::{
     dialog_origin, prompt_for,
 };
 use crate::watched_input::{
-    Composer, Composition, Field, PageCursor, ended_message, page_point, page_point_clamped,
-    visible_char,
+    Composer, Composition, Field, PageCursor, page_point, page_point_clamped, visible_char,
 };
 use crate::watched_notes::PICK_WAIT;
 
@@ -94,9 +93,6 @@ const SHORTENED_ROOM: f32 = 24.;
 
 /// How long a window keeps its size before the page of an own tab follows.
 const RESIZED_AFTER: Duration = Duration::from_millis(150);
-
-/// The same words as [`ended_message`] has for it.
-const SESSION_ENDED: &str = "The watched session ended.";
 
 /// It goes by itself once the person takes that back.
 const ENDS_SOON: &str = "This session is about to end. Undo in the sidebar keeps it.";
@@ -166,17 +162,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         let options = window_options(cx);
         let opened = match watched {
             Some((session, tab)) => {
-                let link = Link {
-                    home: endpoint,
-                    server: None,
-                    session,
-                    created_ms: None,
-                    own: None,
-                    tasks,
-                    svg,
-                };
-                let (endpoint, tasks, svg) =
-                    (link.home.clone(), link.tasks.clone(), link.svg.clone());
+                let link = Link::new(&endpoint, &session, None, tasks.clone(), svg.clone());
                 let first = Some(Target::Tab(link.into(), tab));
                 cx.open_window(options, move |window, cx| {
                     rooted(window, cx, |window, cx| {
@@ -295,15 +281,13 @@ fn on_resize_band(padding: Edges<Pixels>, window: Size<Pixels>, at: Point<Pixels
 #[derive(Clone)]
 struct Link {
     /// This computer's service, wherever the session is. [`Link::here`] and
-    /// [`Link::service`] are for what is done with the session.
-    home: Endpoint,
+    /// [`Link::service`] are for what is done with the session. All that
+    /// connects for it shares when the session was made, once known.
+    home: LocalEndpoint,
     /// The server the session is on, if it is not on this computer. Its id
     /// and those of its tabs can be those of other ones here.
     server: Option<OnServer>,
     session: String,
-    /// When the session was made, once known: the list marks it when the
-    /// person leaves it.
-    created_ms: Option<u64>,
     /// The person's own tabs: the endpoint acts for them in the session, and
     /// no agent has these.
     own: Option<own::Unsent>,
@@ -349,38 +333,61 @@ struct Connection {
 }
 
 impl Link {
-    /// The tab of an agent on a server. For it the window only looks and
-    /// helps: it is no host there.
-    fn on_server(
-        on: &ServerTab,
-        servers: Entity<Servers>,
-        home: Endpoint,
+    /// To `session` on this computer. The command line does not know when it
+    /// was made.
+    fn new(
+        home: &Endpoint,
+        session: &str,
+        created_ms: Option<u64>,
         tasks: tokio::runtime::Handle,
         svg: SvgRenderer,
     ) -> Self {
         Self {
-            home,
-            server: Some(OnServer {
-                id: on.server,
-                name: on.name.clone(),
-                endpoint: on.endpoint.clone(),
-                servers,
-            }),
-            session: on.session.id.clone(),
-            created_ms: Some(on.session.created_ms),
+            home: LocalEndpoint::from(home).for_session(session, created_ms),
+            server: None,
+            session: session.to_owned(),
             own: None,
             tasks,
             svg,
         }
     }
 
+    /// The tab of an agent on a server. For it the window only looks and
+    /// helps: it is no host there.
+    fn on_server(
+        on: &ServerTab,
+        servers: Entity<Servers>,
+        home: &Endpoint,
+        tasks: tokio::runtime::Handle,
+        svg: SvgRenderer,
+    ) -> Self {
+        let session = &on.session;
+        Self {
+            server: Some(OnServer {
+                id: on.server,
+                name: on.name.clone(),
+                endpoint: on.endpoint.clone(),
+                servers,
+            }),
+            ..Self::new(home, &session.id, Some(session.created_ms), tasks, svg)
+        }
+    }
+
+    /// When the session was made, once known: the list marks it when the
+    /// person leaves it.
+    fn created_ms(&self) -> Option<u64> {
+        self.home.created_ms()
+    }
+
+    /// Not if only the other knows when its session was made: this one can
+    /// still find a later session with the id.
     fn same_session(&self, other: &Self) -> bool {
         let server = |link: &Self| link.server.as_ref().map(|on| on.id);
-        // On this computer the time may not be known yet.
-        let known = self.created_ms.zip(other.created_ms);
-        server(self) == server(other)
-            && self.session == other.session
-            && known.is_none_or(|(one, other)| one == other)
+        let same_time = match (self.created_ms(), other.created_ms()) {
+            (None, made) => made.is_none(),
+            (Some(made), other) => other.is_none_or(|other| made == other),
+        };
+        server(self) == server(other) && self.session == other.session && same_time
     }
 
     /// Whether the person took its server off the list.
@@ -388,7 +395,7 @@ impl Link {
         (self.server.as_ref()).is_some_and(|on| !on.servers.read(cx).has(on.id))
     }
 
-    /// The service that has the session.
+    /// The service that has the session, for that session alone.
     fn service(&self) -> AnyEndpoint {
         match &self.server {
             Some(on) => on.endpoint.clone().into(),
@@ -398,7 +405,9 @@ impl Link {
 
     /// The same if it is this computer's. Notes, recordings, settings and
     /// the person's own tabs work with no other.
-    fn here(&self) -> Option<&Endpoint> {
+    ///
+    /// Notes and recordings still go by the session's id alone (#1213).
+    fn here(&self) -> Option<&LocalEndpoint> {
         self.server.is_none().then_some(&self.home)
     }
 
@@ -406,7 +415,7 @@ impl Link {
     fn left(&self) -> Option<Selected> {
         let session = SessionKey {
             id: self.session.clone(),
-            created_ms: self.created_ms?,
+            created_ms: self.created_ms()?,
         };
         Some(match &self.server {
             Some(on) => Selected::There(Chosen {
@@ -415,25 +424,6 @@ impl Link {
             }),
             None => Selected::Here(session),
         })
-    }
-
-    /// Whether the service still has that very session, or why the watch ends:
-    /// a restarted one gives the id to another. The endpoint of a server sees
-    /// to that by itself.
-    async fn check_session(&self) -> Result<(), String> {
-        let Some(created_ms) = self.created_ms else {
-            return Ok(());
-        };
-        let Some(endpoint) = self.here().filter(|_| self.own.is_none()) else {
-            return Ok(());
-        };
-        let listed = endpoint.list_sessions().await;
-        let listed = listed.map_err(|error| ended_message(&error))?;
-        let same = |s: &SessionInfo| s.id == self.session && s.created_ms == created_ms;
-        match listed.iter().any(same) {
-            true => Ok(()),
-            false => Err(SESSION_ENDED.into()),
-        }
     }
 
     fn open(&self, tab: &Tab) -> Connection {
@@ -448,7 +438,6 @@ impl Link {
             copied,
         };
         // Dropped with its task, the driver's connection hands the tab back.
-        let (is_same, goes) = oneshot::channel();
         let drives = match self.own.clone() {
             Some(unsent) => self.tasks.spawn(drive(
                 OwnDriver::new(self.home.clone(), session, tab.clone(), unsent),
@@ -457,25 +446,12 @@ impl Link {
             )),
             None => {
                 let driver = DialogDriver::new(self.service(), session, tab.clone());
-                self.tasks.spawn(async move {
-                    if goes.await.is_ok() {
-                        drive(driver, receive, window).await;
-                    }
-                })
+                self.tasks.spawn(drive(driver, receive, window))
             }
         };
-        let (link, tab) = (self.clone(), tab.clone());
-        let driver = drives.abort_handle();
-        let watches = self.tasks.spawn(async move {
-            match link.check_session().await {
-                Ok(()) => {
-                    is_same.send(()).ok();
-                    let (service, session) = (link.service(), link.session.clone());
-                    read_frames(service, session, tab, link.svg, frames, driver).await;
-                }
-                Err(message) => drop(frames.send(Feed::Ended(message))),
-            }
-        });
+        let (service, session) = (self.service(), self.session.clone());
+        let (tab, svg, driver) = (tab.clone(), self.svg.clone(), drives.abort_handle());
+        let watches = (self.tasks).spawn(read_frames(service, session, tab, svg, frames, driver));
         let tasks = vec![watches, drives];
         Connection {
             send,
@@ -1046,9 +1022,8 @@ impl WatchWindow {
         });
     }
 
-    /// Which browser it is. And a notification and the command line
-    /// know only the session's id, while the list marks the session by when it
-    /// was made, too.
+    /// Which browser it is. And the command line knows only the session's id,
+    /// while the list marks the session by when it was made, too.
     fn learn_session(&self, cx: &mut Context<Self>) {
         let Some(endpoint) = self.link.here().cloned() else {
             return;
@@ -1063,18 +1038,19 @@ impl WatchWindow {
                 let listed = tasks.spawn(async move {
                     timeout(Duration::from_secs(3), endpoint.list_sessions()).await
                 });
-                let Ok(Ok(Ok(sessions))) = listed.await else {
-                    cx.background_executor().timer(Duration::from_secs(2)).await;
-                    continue;
+                let sessions = match listed.await {
+                    Ok(Ok(Ok(sessions))) => sessions,
+                    // The id of another one by now: the watch ends.
+                    Ok(Ok(Err(error))) if error.code() == Some(ErrorCode::UnknownSession) => {
+                        return;
+                    }
+                    _ => {
+                        cx.background_executor().timer(Duration::from_secs(2)).await;
+                        continue;
+                    }
                 };
                 if let Some(session) = sessions.into_iter().find(|s| s.id == session) {
                     this.update(cx, |view, cx| {
-                        // The id of another one by now: that watch ends.
-                        let known = view.link.created_ms;
-                        if known.is_some_and(|known| known != session.created_ms) {
-                            return;
-                        }
-                        view.link.created_ms = Some(session.created_ms);
                         view.chromium = session.engine.as_deref() == Some("chromium");
                         cx.notify();
                     })
@@ -1357,7 +1333,7 @@ impl WatchWindow {
 
     /// Records the element the person picks next in the page.
     fn record(&mut self, cx: &mut Context<Self>) {
-        let Some(endpoint) = self.link.here().cloned() else {
+        let Some(endpoint) = self.link.here().map(LocalEndpoint::endpoint).cloned() else {
             return;
         };
         if !self.can_pick(cx) || self.annotating() {
@@ -2830,21 +2806,14 @@ mod tests {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();
-        let link = Link {
-            server: None,
-            home: Endpoint {
-                socket: "/nowhere/browser.sock".into(),
-                state_dir: None,
-                token: None,
-                host_token: None,
-            },
-            session: "w1".into(),
-            created_ms: None,
-            own: None,
-            tasks: runtime.handle().clone(),
-            svg: cx.update(|cx| cx.svg_renderer()),
+        let endpoint = Endpoint {
+            socket: "/nowhere/browser.sock".into(),
+            state_dir: None,
+            token: None,
+            host_token: None,
         };
-        let (endpoint, tasks, svg) = (link.home.clone(), link.tasks.clone(), link.svg.clone());
+        let (tasks, svg) = (runtime.handle().clone(), cx.update(|cx| cx.svg_renderer()));
+        let link = Link::new(&endpoint, "w1", None, tasks.clone(), svg.clone());
         let first = Some(Target::Tab(link.into(), Tab("t1".into())));
         let (_, window) = cx.add_window_view(|window, cx| {
             let view = cx.new(|cx| BrowserWindow::new(endpoint, tasks, svg, first, window, cx));

@@ -52,7 +52,7 @@ impl Target {
                 "{:?}-{}-{:?}-{}",
                 link.server.as_ref().map(|on| on.id),
                 link.session,
-                link.created_ms,
+                link.created_ms(),
                 canonical(&tab.0)
             ),
             Self::Server(chosen) => format!("{chosen:?}"),

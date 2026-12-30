@@ -2,6 +2,8 @@
 //! all with the same session and tab ids. Bash stands in for `ssh`.
 
 use std::collections::BTreeSet;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -13,7 +15,7 @@ use clast_browser_service::Service;
 use gpui::{AppContext as _, Entity, TestAppContext, VisualTestContext, px, size};
 use gpui_component::Root;
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
-use tokio::net::{TcpListener, TcpStream, UnixListener};
+use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
 use tokio::runtime::Runtime;
 use tokio::sync::Notify;
 use tokio::task::JoinSet;
@@ -22,10 +24,13 @@ use super::background::Background;
 use super::browser_window::{BrowserWindow, Showing};
 use super::leave::Target;
 use super::{Command, Link, Notice, WatchWindow, shown};
+use crate::NotesAction;
 use crate::alerts::{self, Alerts, Permission, Step};
 use crate::servers::Server;
 use crate::ui::servers::{Servers, set_app_servers};
 use crate::ui::sidebar::Selected;
+
+const SESSION_ENDED: &str = "The watched session ended.";
 
 const CLICK: DriveInput = DriveInput::Click {
     x: 10.,
@@ -194,6 +199,160 @@ async fn bridge(stream: TcpStream, endpoint: Endpoint, line: Arc<Mutex<Line>>) {
     tokio::select! {
         () = runs => {}
         () = ended.notified() => {}
+    }
+}
+
+/// This computer's service, which restarts: from then on another one is at its
+/// socket, with the same ids.
+struct Restarts {
+    endpoint: Endpoint,
+    line: Arc<Mutex<Restart>>,
+    _dir: tempfile::TempDir,
+}
+
+struct Restart {
+    /// The socket of the service there now, and its owner token.
+    now: (PathBuf, String),
+    /// The one after the restart.
+    next: Option<(PathBuf, String)>,
+    /// It restarts once a new connection has had the list of sessions.
+    after_a_look: bool,
+    connections: JoinSet<()>,
+    /// What came to the second one, by the name of the operation.
+    asked: BTreeSet<String>,
+}
+
+impl Restarts {
+    fn new(first: &Machine, second: &Machine) -> Self {
+        let service = |machine: &Machine| {
+            let endpoint = &machine.browser.endpoint;
+            let token = endpoint.state_dir.as_ref().unwrap().join("owner-token");
+            let token = std::fs::read_to_string(token).unwrap();
+            (endpoint.socket.clone(), token)
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let endpoint = Endpoint {
+            socket: dir.path().join("browser.sock"),
+            state_dir: Some(dir.path().to_owned()),
+            token: None,
+            host_token: None,
+        };
+        let (now, next) = (service(first), service(second));
+        std::fs::write(dir.path().join("owner-token"), &now.1).unwrap();
+        let line = Arc::new(Mutex::new(Restart {
+            now,
+            next: Some(next),
+            after_a_look: false,
+            connections: JoinSet::new(),
+            asked: BTreeSet::new(),
+        }));
+        let _runs = first.runtime.enter();
+        let near = UnixListener::bind(&endpoint.socket).unwrap();
+        tokio::spawn(accept(near, line.clone()));
+        Self {
+            endpoint,
+            line,
+            _dir: dir,
+        }
+    }
+
+    fn restart(&self) {
+        let mut line = self.line.lock().unwrap();
+        line.connections.abort_all();
+        line.now = line.next.take().unwrap();
+    }
+
+    fn restart_after_a_look(&self) {
+        self.line.lock().unwrap().after_a_look = true;
+    }
+
+    fn has_restarted(&self) -> bool {
+        self.line.lock().unwrap().next.is_none()
+    }
+
+    fn asked(&self) -> BTreeSet<String> {
+        self.line.lock().unwrap().asked.clone()
+    }
+}
+
+async fn accept(near: UnixListener, line: Arc<Mutex<Restart>>) {
+    let first = line.lock().unwrap().now.1.clone();
+    loop {
+        let (stream, _) = near.accept().await.unwrap();
+        let mut open = line.lock().unwrap();
+        // Now: it can restart before the task runs.
+        let at = At {
+            to: open.now.clone(),
+            is_second: open.next.is_none(),
+            looks: open.after_a_look,
+        };
+        let passes = pass(stream, first.clone(), at, line.clone());
+        open.connections.spawn(passes);
+    }
+}
+
+/// Where a connection goes.
+struct At {
+    to: (PathBuf, String),
+    is_second: bool,
+    /// The service restarts once this one has had the list of sessions.
+    looks: bool,
+}
+
+/// To the service of `at`, whose token takes the place of `first`.
+async fn pass(near: UnixStream, first: String, at: At, line: Arc<Mutex<Restart>>) {
+    let At {
+        to: (socket, token),
+        is_second,
+        looks,
+    } = at;
+    let (read, mut write) = near.into_split();
+    let far = UnixStream::connect(socket).await.unwrap();
+    let (answers, mut asks) = far.into_split();
+    let looked = AtomicBool::new(false);
+    let there = async {
+        let mut lines = BufReader::new(read).lines();
+        while let Ok(Some(text)) = lines.next_line().await {
+            let said: serde_json::Value = serde_json::from_str(&text).unwrap();
+            if let Some(op) = said["op"]["op"].as_str().or(said["op"].as_str()) {
+                looked.fetch_or(op == "list_sessions", Ordering::Relaxed);
+                if is_second {
+                    line.lock().unwrap().asked.insert(op.to_owned());
+                }
+            }
+            let text = text.replace(&first, &token);
+            if asks
+                .write_all(format!("{text}\n").as_bytes())
+                .await
+                .is_err()
+            {
+                return;
+            }
+        }
+    };
+    let back = async {
+        let mut answers = BufReader::new(answers);
+        let mut answer = Vec::new();
+        while answers
+            .read_until(b'\n', &mut answer)
+            .await
+            .is_ok_and(|n| n > 0)
+        {
+            if write.write_all(&answer).await.is_err() {
+                return;
+            }
+            if looks && looked.load(Ordering::Relaxed) {
+                let mut line = line.lock().unwrap();
+                if let Some(next) = line.next.take() {
+                    line.now = next;
+                }
+            }
+            answer.clear();
+        }
+    };
+    tokio::select! {
+        () = there => {}
+        () = back => {}
     }
 }
 
@@ -407,15 +566,13 @@ fn the_person_helps_on_the_server_they_picked(cx: &mut TestAppContext) {
     });
 
     // A notification is about the tab of the same name here.
-    let link = Link {
-        home: here.browser.endpoint.clone(),
-        server: None,
-        session: two.browser.session.clone(),
-        created_ms: None,
-        own: None,
-        tasks: person.runtime.handle().clone(),
-        svg: person.cx.update(|_, cx| cx.svg_renderer()),
-    };
+    let link = Link::new(
+        &here.browser.endpoint,
+        &two.browser.session,
+        None,
+        person.runtime.handle().clone(),
+        person.cx.update(|_, cx| cx.svg_renderer()),
+    );
     person.go_to(Target::Tab(link.into(), two.browser.tab.clone()));
     let on_here = person.watched();
     assert!(on_here.read_with(person.cx, |view, _| view.link.server.is_none()));
@@ -458,15 +615,13 @@ fn keys_alone_take_control_hand_it_back_and_leave(cx: &mut TestAppContext) {
         person.press("enter");
         let machine = if on_server { &mut there } else { &mut here };
         if !on_server {
-            let link = Link {
-                home: machine.browser.endpoint.clone(),
-                server: None,
-                session: machine.browser.session.clone(),
-                created_ms: None,
-                own: None,
-                tasks: person.runtime.handle().clone(),
-                svg: person.cx.update(|_, cx| cx.svg_renderer()),
-            };
+            let link = Link::new(
+                &machine.browser.endpoint,
+                &machine.browser.session,
+                None,
+                person.runtime.handle().clone(),
+                person.cx.update(|_, cx| cx.svg_renderer()),
+            );
             person.go_to(Target::Tab(link.into(), machine.browser.tab.clone()));
         }
         let watched = person.watched();
@@ -552,14 +707,15 @@ fn each_alert_opens_the_tab_on_its_own_server(cx: &mut TestAppContext) {
     assert_eq!(told.update_servers(&heard), []);
 
     let sessions = here.runtime.block_on(here.browser.endpoint.list_sessions());
-    let requests = alerts::open_requests(&sessions.unwrap());
+    let sessions = sessions.unwrap();
+    let requests = alerts::open_requests(&sessions);
     let on_here = requests[0].id();
     let mut background = Background {
         endpoint: here.browser.endpoint.clone(),
         tasks: person.runtime.handle().clone(),
         svg: person.cx.update(|_, cx| cx.svg_renderer()),
         window: person.cx.windows()[0],
-        requests,
+        requests: vec![(requests[0].clone(), sessions[0].created_ms)],
         servers: person.servers.clone(),
         waiting: None,
     };
@@ -599,6 +755,7 @@ fn each_alert_opens_the_tab_on_its_own_server(cx: &mut TestAppContext) {
         let shown = window.update(person.cx, |root, _, cx| {
             let view = shown(root, cx).expect("the frame");
             let view = view.read(cx).agent().expect("a watched tab").read(cx);
+            assert!(view.link.created_ms().is_some(), "the alert knows which");
             let server = view.link.server.as_ref().map(|on| on.name.clone());
             (server, view.tab.clone())
         });
@@ -726,14 +883,14 @@ fn a_session_here_that_got_the_id_since_is_never_driven(cx: &mut TestAppContext)
     let mut person = Person::new(&[], here.browser.endpoint.clone(), cx);
     let listed = here.runtime.block_on(here.browser.endpoint.list_sessions());
     let made = listed.unwrap()[0].created_ms;
-    let link = |created_ms, person: &mut Person| Link {
-        home: here.browser.endpoint.clone(),
-        server: None,
-        session: here.browser.session.clone(),
-        created_ms: Some(created_ms),
-        own: None,
-        tasks: person.runtime.handle().clone(),
-        svg: person.cx.update(|_, cx| cx.svg_renderer()),
+    let link = |created_ms, person: &mut Person| {
+        Link::new(
+            &here.browser.endpoint,
+            &here.browser.session,
+            Some(created_ms),
+            person.runtime.handle().clone(),
+            person.cx.update(|_, cx| cx.svg_renderer()),
+        )
     };
     let (earlier, same) = (link(made - 1, &mut person), link(made, &mut person));
     let tab = here.browser.tab.clone();
@@ -745,17 +902,200 @@ fn a_session_here_that_got_the_id_since_is_never_driven(cx: &mut TestAppContext)
         assert!(view.pending.is_some());
     });
     person.until("the watch ends", |person| {
-        person.notice() == Some((Notice::Ended, super::SESSION_ENDED.to_owned()))
+        person.notice() == Some((Notice::Ended, SESSION_ENDED.to_owned()))
     });
     watched.read_with(person.cx, |view, _| {
         assert!(view.frame.is_none(), "nor does the person see it");
-        assert_eq!(view.link.created_ms, Some(made - 1));
+        assert_eq!(view.link.created_ms(), Some(made - 1));
     });
     assert!(!here.held_by_the_person());
 
     person.go_to(Target::Tab(same.into(), tab));
     person.take_control();
     assert!(here.held_by_the_person());
+}
+
+/// The two sessions of a computer whose service restarts, and the window.
+fn restarts<'a>(cx: &'a mut TestAppContext) -> (Machine, Machine, Restarts, Person<'a>) {
+    let first = Machine::new("first");
+    // Only the time tells the two sessions apart.
+    std::thread::sleep(Duration::from_millis(5));
+    let second = Machine::new("second");
+    let service = Restarts::new(&first, &second);
+    let person = Person::new(&[], service.endpoint.clone(), cx);
+    (first, second, service, person)
+}
+
+/// Nothing of the person's came to the session that has the id now.
+fn is_untouched(second: &mut Machine, service: &Restarts) {
+    assert!(!second.held_by_the_person());
+    assert!(second.browser.driven().is_empty());
+    let asked = service.asked();
+    // What the window lists, and what it asks of a service as such.
+    let of_a_tab = |op: &&String| {
+        ["watch", "drive", "session_tabs", "grant"]
+            .iter()
+            .any(|of| op.contains(of))
+    };
+    let touched: Vec<_> = asked.iter().filter(of_a_tab).collect();
+    assert!(touched.is_empty(), "{asked:?}");
+}
+
+/// The service restarts right after a connection found the session.
+#[gpui::test]
+fn a_restart_between_two_connections_leads_to_no_other_session(cx: &mut TestAppContext) {
+    restarts_after_a_look(true, cx);
+}
+
+/// An alert and the command line know the id alone. The first connection finds
+/// out which session that is, for all of them.
+#[gpui::test]
+fn a_restart_after_the_first_look_leads_to_no_other_session(cx: &mut TestAppContext) {
+    restarts_after_a_look(false, cx);
+}
+
+fn restarts_after_a_look(known: bool, cx: &mut TestAppContext) {
+    let (first, mut second, service, mut person) = restarts(cx);
+    let listed = (first.runtime).block_on(first.browser.endpoint.list_sessions());
+    let made = listed.unwrap()[0].created_ms;
+    let link = Link::new(
+        &service.endpoint,
+        &first.browser.session,
+        known.then_some(made),
+        person.runtime.handle().clone(),
+        person.cx.update(|_, cx| cx.svg_renderer()),
+    );
+    let frame = person.frame();
+    person.until("the sidebar has its own connection", |person| {
+        let sidebar = frame.read_with(person.cx, |view, _| view.sidebar.clone());
+        !sidebar
+            .read_with(person.cx, |view, cx| view.stops(cx))
+            .is_empty()
+    });
+    service.restart_after_a_look();
+    let tab = first.browser.tab.clone();
+    person.go_to(Target::Tab(link.clone().into(), tab.clone()));
+    person.until("the service restarts", |_| service.has_restarted());
+    person.until("the session is known", |_| link.created_ms() == Some(made));
+    // What connected before that is still with the first one. Now all of it
+    // connects again.
+    person.go_to(Target::Home);
+    person.go_to(Target::Tab(link.into(), tab));
+    let watched = person.watched();
+    watched.update_in(person.cx, |view, window, cx| {
+        view.change_control(window, cx)
+    });
+    person.until("the watch ends", |person| {
+        person.notice() == Some((Notice::Ended, SESSION_ENDED.to_owned()))
+    });
+    assert!(service.asked().contains("list_sessions"));
+    is_untouched(&mut second, &service);
+}
+
+/// The person chooses in the list, which knows the session, what the window
+/// shows by its id alone and has not reached yet.
+#[gpui::test]
+fn a_session_the_window_does_not_know_yet_is_not_the_one_of_the_list(cx: &mut TestAppContext) {
+    let (_first, _second, service, person) = restarts(cx);
+    let tasks = person.runtime.handle().clone();
+    let svg = person.cx.update(|_, cx| cx.svg_renderer());
+    let link = |made| Link::new(&service.endpoint, "w1", made, tasks.clone(), svg.clone());
+    let (unknown, known, later) = (link(None), link(Some(1)), link(Some(2)));
+    assert!(!unknown.same_session(&known));
+    assert!(unknown.same_session(&link(None)));
+    assert!(known.same_session(&unknown), "an alert opens in its watch");
+    assert!(known.same_session(&known.clone()));
+    assert!(!known.same_session(&later));
+}
+
+/// The window takes a tab of the person's own by itself.
+#[gpui::test]
+fn after_a_restart_no_other_tab_is_taken_for_the_persons_own(cx: &mut TestAppContext) {
+    let (first, mut second, service, mut person) = restarts(cx);
+    let listed = (first.runtime).block_on(first.browser.endpoint.list_sessions());
+    let mut link = Link::new(
+        &service.endpoint,
+        &first.browser.session,
+        Some(listed.unwrap()[0].created_ms),
+        person.runtime.handle().clone(),
+        person.cx.update(|_, cx| cx.svg_renderer()),
+    );
+    link.own = Some(Default::default());
+    service.restart();
+    let mut own = link.open(&first.browser.tab);
+    own.tasks.remove(0).abort();
+    own.send.send(Command::TakeControl).unwrap();
+    person.until("it is refused", |_| own.control.borrow().error.is_some());
+    is_untouched(&mut second, &service);
+}
+
+/// Each part of the window connects again after the restart.
+#[gpui::test]
+fn after_a_restart_no_part_of_the_window_takes_another_session(cx: &mut TestAppContext) {
+    // An alert and the command line know the id alone.
+    let (first, mut second, service, mut person) = restarts(cx);
+    let link = Link::new(
+        &service.endpoint,
+        &first.browser.session,
+        None,
+        person.runtime.handle().clone(),
+        person.cx.update(|_, cx| cx.svg_renderer()),
+    );
+    person.go_to(Target::Tab(link.into(), first.browser.tab.clone()));
+    person.take_control();
+    let watched = person.watched();
+    person.until("the window knows the session and its tab", |person| {
+        watched.read_with(person.cx, |view, _| {
+            view.tabs.is_some() && view.link.created_ms().is_some()
+        })
+    });
+    service.restart();
+    person.until("the watch ends", |person| {
+        watched.read_with(person.cx, |view, _| view.ended.is_some())
+    });
+    person.until("its tabs go from the list", |person| {
+        watched.read_with(person.cx, |view, _| view.tabs.is_none())
+    });
+    // As with a click just before that, with Notes open.
+    let link = watched.read_with(person.cx, |view, _| view.link.clone());
+    person.go_to(Target::Tab(link.into(), Tab("t9".into())));
+    watched.update_in(person.cx, |view, window, cx| {
+        assert!(view.ended.is_none());
+        view.start_notes(window, cx);
+        view.send.send(Command::TakeControl).unwrap();
+        view.send.send(Command::Input(CLICK)).unwrap();
+    });
+    person.until("the session is gone", |person| {
+        person.notice() == Some((Notice::Ended, SESSION_ENDED.to_owned()))
+    });
+    is_untouched(&mut second, &service);
+}
+
+/// Only the look before the notes fails: no new connection gets in.
+#[gpui::test]
+fn a_pick_whose_notes_do_not_start_does_not_wait_on(cx: &mut TestAppContext) {
+    let here = Machine::new("here");
+    let endpoint = here.browser.endpoint.clone();
+    let mut person = Person::new(&[], endpoint.clone(), cx);
+    let (tasks, svg) = (
+        person.runtime.handle().clone(),
+        person.cx.update(|_, cx| cx.svg_renderer()),
+    );
+    let link = Link::new(&endpoint, &here.browser.session, None, tasks, svg);
+    let tab = here.browser.tab.clone();
+    person.go_to(Target::Tab(link.into(), tab.clone()));
+    person.take_control();
+    let watched = person.watched();
+    let token = endpoint.state_dir.unwrap().join("owner-token");
+    std::fs::remove_file(token).unwrap();
+    watched.update_in(person.cx, |view, window, cx| {
+        view.start_pick(NotesAction::Annotate(tab), window, cx);
+        assert!(view.annotating());
+    });
+    person.until("the pick is over", |person| {
+        watched.read_with(person.cx, |view, _| !view.annotating())
+    });
+    watched.read_with(person.cx, |view, _| assert!(view.ended.is_none()));
 }
 
 /// The person sees nothing any more, while the connection they drive over

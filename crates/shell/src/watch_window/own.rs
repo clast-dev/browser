@@ -16,8 +16,9 @@ use clast_browser_kit::tab_control::{Drive, DriveError, Reach, Sent};
 use clast_browser_kit::tabs::Load;
 use clast_browser_kit::watched_input::SERVICE_STOPPED;
 use clast_browser_sdk::{
-    AppWant, Client, DriveInput, Endpoint, Error, ErrorCode, Event, Press, SessionInfo,
-    SessionState, Tab, Viewport, WatchedDialogState, WorkspaceEngine, WorkspaceOptions,
+    AppWant, Client, DriveInput, Endpoint, Error, ErrorCode, Event, LocalEndpoint, Press,
+    SessionInfo, SessionState, Tab, Viewport, WatchedDialogState, WorkspaceEngine,
+    WorkspaceOptions,
 };
 use gpui::{App, Context, Entity, Global, Task, prelude::*};
 use tokio::sync::{mpsc, watch};
@@ -208,8 +209,7 @@ enum Ask {
 
 /// What the worker tells the window.
 enum Told {
-    /// The workspace's id, and how to act in it for the person.
-    Ready(String, Endpoint),
+    Ready(Workspace),
     Changed(Box<Frame>),
     /// The tabs from the last time that have no page yet, by id, with where
     /// they go. Comes before the list with them.
@@ -231,6 +231,8 @@ enum Told {
 #[derive(Clone)]
 pub(super) struct Workspace {
     pub id: String,
+    /// When it was made, if the service said.
+    pub created_ms: Option<u64>,
     /// With the token that acts for the person in it.
     pub endpoint: Endpoint,
 }
@@ -827,7 +829,7 @@ impl OwnTabs {
 
     fn take(&mut self, told: Told, cx: &mut Context<Self>) {
         match told {
-            Told::Ready(id, endpoint) => self.workspace = Some(Workspace { id, endpoint }),
+            Told::Ready(workspace) => self.workspace = Some(workspace),
             Told::Unloaded(urls) => {
                 self.unloaded.retain(|id, _| urls.contains_key(id));
                 for (id, url) in urls {
@@ -978,8 +980,10 @@ async fn serve(
     }
     hide(&own);
     drop(making);
+    let created_ms = Some(own.created_ms).filter(|made| *made != 0);
+    let bound = LocalEndpoint::from(&person).for_session(&own.id, created_ms);
     // Before the first tab: a page asks nobody while no app is there.
-    let Some(app) = unless_quit(tell, files::attach(&person, &own.id)).await else {
+    let Some(app) = unless_quit(tell, files::attach(&bound, &own.id)).await else {
         if let Some(kept) = &mut kept {
             kept.end(&endpoint).await;
         }
@@ -987,14 +991,19 @@ async fn serve(
     };
     let (hear, news) = mpsc::unbounded_channel();
     let hear = |news| drop(hear.send(news));
-    tell.send(Told::Ready(own.id.clone(), person.clone())).ok();
+    let workspace = Workspace {
+        id: own.id.clone(),
+        created_ms,
+        endpoint: person.clone(),
+    };
+    tell.send(Told::Ready(workspace)).ok();
     let mut saver = Saver::new(dir, own.created_ms, last.clone());
     let ran = tokio::select! {
         // What the person asked for last, such as a close, counts.
         biased;
         ran = run(&person, last, &mut saver, &mut *asked, news, tell) => ran,
         () = tell.closed() => Ok(()),
-        never = files::relay(&person, &own.id, app, answered, hear) => match never {},
+        never = files::relay(&bound, &own.id, app, answered, hear) => match never {},
     };
     for tab in closes(asked) {
         saver.forget(&tab);
@@ -1540,7 +1549,7 @@ pub(super) fn page_sides(area: [f64; 2]) -> [f64; 2] {
 /// agent's tab keeps the size its agent works in.
 pub(super) struct OwnDriver {
     drive: DialogDriver,
-    person: Endpoint,
+    person: LocalEndpoint,
     tab: Tab,
     /// The size the page is still to get.
     owed: Option<[f64; 2]>,
@@ -1549,7 +1558,13 @@ pub(super) struct OwnDriver {
 }
 
 impl OwnDriver {
-    pub fn new(person: Endpoint, session: String, tab: Tab, unsent: Unsent) -> Self {
+    pub fn new(
+        person: impl Into<LocalEndpoint>,
+        session: String,
+        tab: Tab,
+        unsent: Unsent,
+    ) -> Self {
+        let person = person.into();
         Self {
             drive: DialogDriver::new(person.clone(), session, tab.clone())
                 .taking_within(RELEASED_WITHIN),
@@ -1564,8 +1579,9 @@ impl OwnDriver {
     async fn resize(&self, area: [f64; 2]) -> Result<(), Error> {
         let [width, height] = page_sides(area).map(|side| side as u32);
         let viewport = Viewport::new(width, height, 1.0);
-        let token = self.person.person_token().await?;
-        let mut client = Client::connect(&self.person.socket, &token).await?;
+        let person = self.person.endpoint();
+        let token = person.person_token().await?;
+        let mut client = Client::connect(&person.socket, &token).await?;
         client.set_viewport(&self.tab, Some(viewport)).await
     }
 
@@ -1725,6 +1741,7 @@ impl OwnTabs {
         self.asks = Some(asks);
         self.workspace = Some(Workspace {
             id: "w9".into(),
+            created_ms: None,
             endpoint: self.endpoint.clone(),
         });
         self.change(change, cx);
@@ -1761,7 +1778,11 @@ impl OwnTabs {
         }
         assert!(frame.tabs.select(&Tab(shown.into())));
         let told = match step {
-            0 => Told::Ready("w9".into(), self.endpoint.clone()),
+            0 => Told::Ready(Workspace {
+                id: "w9".into(),
+                created_ms: None,
+                endpoint: self.endpoint.clone(),
+            }),
             1 => Told::Reopened(ids),
             2 => Told::Unloaded(urls),
             _ => Told::Changed(Box::new(frame)),
@@ -1979,14 +2000,14 @@ pub(super) mod tests {
                 let running = tokio::spawn(async move {
                     serve(service, shown, &mut asked, answered, &tell).await
                 });
-                let Some(Told::Ready(id, endpoint)) = told.recv().await else {
+                let Some(Told::Ready(workspace)) = told.recv().await else {
                     panic!("no workspace");
                 };
                 Self {
                     asks,
                     answers,
                     told,
-                    workspace: Workspace { id, endpoint },
+                    workspace,
                     running,
                 }
             }
@@ -2570,7 +2591,7 @@ pub(super) mod tests {
             let left = frame.active().unwrap().tab.clone();
             let frame = worker.act(TabCommand::Open(None)).await;
             let shown = frame.active().unwrap().tab.clone();
-            let Workspace { id, endpoint } = worker.workspace.clone();
+            let Workspace { id, endpoint, .. } = worker.workspace.clone();
             let driver = |tab: &Tab| {
                 OwnDriver::new(endpoint.clone(), id.clone(), tab.clone(), Unsent::default())
             };
@@ -2615,7 +2636,7 @@ pub(super) mod tests {
             let mut worker = Worker::start(&endpoint).await;
             let frame = worker.act(TabCommand::Open(None)).await;
             let tab = frame.active().unwrap().tab.clone();
-            let Workspace { id, endpoint } = worker.workspace.clone();
+            let Workspace { id, endpoint, .. } = worker.workspace.clone();
             let driver =
                 || OwnDriver::new(endpoint.clone(), id.clone(), tab.clone(), Unsent::default());
             let (mut old, mut new) = (driver(), driver());
@@ -2650,7 +2671,7 @@ pub(super) mod tests {
             let mut worker = Worker::start(&endpoint).await;
             let frame = worker.act(TabCommand::Open(None)).await;
             let tab = frame.active().unwrap().tab.clone();
-            let Workspace { id, endpoint } = worker.workspace.clone();
+            let Workspace { id, endpoint, .. } = worker.workspace.clone();
             for back_after in [0, 2, 4, 6, 8, 12, 20, 60] {
                 let mut server = HeldPage::serve();
                 // Chromium drops a repeat while the first has no answer.
@@ -2681,7 +2702,7 @@ pub(super) mod tests {
             let mut worker = Worker::start(&endpoint).await;
             let frame = worker.act(TabCommand::Open(None)).await;
             let tab = frame.active().unwrap().tab.clone();
-            let Workspace { id, endpoint } = worker.workspace.clone();
+            let Workspace { id, endpoint, .. } = worker.workspace.clone();
             let mut server = HeldPage::serve();
             server.answer.send_replace(true);
             let mut old =
@@ -2711,7 +2732,7 @@ pub(super) mod tests {
             let mut worker = Worker::start(&endpoint).await;
             let frame = worker.act(TabCommand::Open(None)).await;
             let tab = frame.active().unwrap().tab.clone();
-            let Workspace { id, endpoint } = worker.workspace.clone();
+            let Workspace { id, endpoint, .. } = worker.workspace.clone();
             let mut server = HeldPage::serve();
             let url = format!("{}?image", server.url);
             let way = Way::default();
@@ -2767,7 +2788,7 @@ pub(super) mod tests {
             let url = format!("http://{at}/");
             let frame = worker.act(TabCommand::Open(None)).await;
             let tab = frame.active().unwrap().tab.clone();
-            let Workspace { id, endpoint } = worker.workspace.clone();
+            let Workspace { id, endpoint, .. } = worker.workspace.clone();
             let mut driver = OwnDriver::new(endpoint, id, tab, Unsent::default());
             driver.take().await.unwrap();
             let there = DriveInput::Navigate { url: url.clone() };
@@ -2810,7 +2831,7 @@ pub(super) mod tests {
             let mut worker = Worker::start(&endpoint).await;
             let frame = worker.act(TabCommand::Open(None)).await;
             let tab = frame.active().unwrap().tab.clone();
-            let Workspace { id, endpoint } = worker.workspace.clone();
+            let Workspace { id, endpoint, .. } = worker.workspace.clone();
             let mut server = HeldPage::serve();
             let unsent = Unsent::default();
             let mut driver = OwnDriver::new(endpoint, id, tab, unsent.clone());
@@ -2907,7 +2928,7 @@ pub(super) mod tests {
         async fn follow_link(worker: &mut Worker, path: &str, late: Receiver<()>) -> Tab {
             let frame = worker.act(TabCommand::Open(None)).await;
             let opener = frame.active().unwrap().tab.clone();
-            let Workspace { id, endpoint } = worker.workspace.clone();
+            let Workspace { id, endpoint, .. } = worker.workspace.clone();
             let mut opening = OwnDriver::new(endpoint, id, opener.clone(), Unsent::default());
             opening.take().await.unwrap();
             let url = format!("{}?{path}", serve_link(late));
@@ -2943,7 +2964,7 @@ pub(super) mod tests {
             let mut worker = Worker::start(&endpoint).await;
             let (send_page, late) = channel();
             let tab = follow_link(&mut worker, "/late", late).await;
-            let Workspace { id, endpoint } = worker.workspace.clone();
+            let Workspace { id, endpoint, .. } = worker.workspace.clone();
             let mut watched = Watched::new(endpoint.clone(), id.clone(), tab.clone());
             let shown = tokio::spawn(async move {
                 let first = watched.shot().await;
@@ -2976,7 +2997,7 @@ pub(super) mod tests {
             let mut worker = Worker::start(&endpoint).await;
             let frame = worker.act(TabCommand::Open(None)).await;
             let tab = frame.active().unwrap().tab.clone();
-            let Workspace { id, endpoint } = worker.workspace.clone();
+            let Workspace { id, endpoint, .. } = worker.workspace.clone();
             let mut driver = OwnDriver::new(endpoint, id, tab, Unsent::default());
             driver.take().await.unwrap();
             let (send_page, late) = channel();
@@ -3010,7 +3031,7 @@ pub(super) mod tests {
             let (_daemon, endpoint) = daemon::start().await;
             let mut worker = Worker::start(&endpoint).await;
             let tab = follow_link(&mut worker, "/none", channel().1).await;
-            let Workspace { id, endpoint } = worker.workspace.clone();
+            let Workspace { id, endpoint, .. } = worker.workspace.clone();
             let mut driver =
                 OwnDriver::new(endpoint.clone(), id.clone(), tab.clone(), Unsent::default());
 

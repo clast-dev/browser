@@ -316,6 +316,8 @@ for session in server.list_sessions().await? {
 - Session ids are unique within one service, and a restarted one gives them out
   again. `for_session` with a session's id and `created_ms` checks each
   connection for that session, and fails with `UnknownSession` without it.
+  `LocalEndpoint` does the same for the service on this computer. There the
+  time can be `None`: the first connection then finds it out for the later ones.
 - Both ends give up after 30 seconds without a word from the other. The next
   call connects again.
 - `Error::Remote` says what is missing: `ssh` did not reach the server

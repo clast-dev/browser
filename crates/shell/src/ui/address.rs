@@ -76,6 +76,8 @@ type Hint = fn(&str, &mut Window, &mut App) -> AnyView;
 pub(crate) struct AddressView {
     input: Entity<InputState>,
     synced: String,
+    /// [`Self::sync`] replaced what an input method composed.
+    replaced: bool,
     prefix: Option<Prefix>,
     edit: Option<Edit>,
     facts: AddressFacts,
@@ -143,6 +145,7 @@ impl AddressView {
         Self {
             input,
             synced: String::new(),
+            replaced: false,
             prefix: None,
             edit: None,
             facts: AddressFacts::default(),
@@ -194,12 +197,12 @@ impl AddressView {
         cx: &mut Context<Self>,
     ) -> bool {
         let updated = self.input.update(cx, |state, cx| {
+            let composes = state.marked_text_range(window, cx).is_some();
             let editing = chrome_has_focus
                 && state.focus_handle(cx).is_focused(window)
-                && (state.value().as_ref() != self.synced
-                    || self.prefix.is_some()
-                    || state.marked_text_range(window, cx).is_some());
+                && (state.value().as_ref() != self.synced || self.prefix.is_some() || composes);
             if selected || !editing {
+                self.replaced |= composes;
                 state.set_value(address, window, cx);
                 true
             } else {
@@ -456,6 +459,12 @@ impl AddressView {
         (self.input).update(cx, |state, cx| {
             state.marked_text_range(window, cx).is_some()
         })
+    }
+
+    /// Whether the text it composed went from here since the last call. It does
+    /// not know, and can still commit it.
+    pub fn take_replaced(&mut self) -> bool {
+        std::mem::take(&mut self.replaced)
     }
 
     /// Keeps the text of an input method as it is once the keys are elsewhere.

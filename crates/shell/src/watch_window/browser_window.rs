@@ -780,15 +780,9 @@ impl BrowserWindow {
         if own.is_closing(&tab) {
             return;
         }
-        let mut link = Link {
-            home: workspace.endpoint.clone(),
-            server: None,
-            session: workspace.id.clone(),
-            created_ms: None,
-            own: None,
-            tasks: self.tasks.clone(),
-            svg: self.svg.clone(),
-        };
+        let (tasks, svg) = (self.tasks.clone(), self.svg.clone());
+        let made = workspace.created_ms;
+        let mut link = Link::new(&workspace.endpoint, &workspace.id, made, tasks, svg);
         let (load, before) = self.own.update(cx, |own, _| {
             let load = load.or_else(|| {
                 let (url, going) = own.take_back(&tab)?;
@@ -1470,21 +1464,15 @@ impl BrowserWindow {
             // There is one engine.
             SidebarEvent::Tabs(TabsEvent::EngineMenu(_)) => return,
             SidebarEvent::Watch { session, tab } => {
-                let link = Link {
-                    home: self.endpoint.clone(),
-                    server: None,
-                    session: session.id.clone(),
-                    created_ms: Some(session.created_ms),
-                    own: None,
-                    tasks: self.tasks.clone(),
-                    svg: self.svg.clone(),
-                };
+                let (tasks, svg) = (self.tasks.clone(), self.svg.clone());
+                let made = Some(session.created_ms);
+                let link = Link::new(&self.endpoint, &session.id, made, tasks, svg);
                 Target::Tab(link.into(), tab.clone())
             }
             SidebarEvent::WatchOnServer(on) => {
                 let servers = self.sidebar.read(cx).servers().read(cx).servers().clone();
-                let (home, tasks) = (self.endpoint.clone(), self.tasks.clone());
-                let link = Link::on_server(on, servers, home, tasks, self.svg.clone());
+                let (tasks, svg) = (self.tasks.clone(), self.svg.clone());
+                let link = Link::on_server(on, servers, &self.endpoint, tasks, svg);
                 Target::Tab(link.into(), on.tab.clone())
             }
             SidebarEvent::Ask(change) => {
@@ -1536,7 +1524,7 @@ impl BrowserWindow {
             Watched {
                 server: page.link.server.as_ref().map(|on| on.id),
                 session: page.link.session.clone(),
-                made: page.link.created_ms,
+                made: page.link.created_ms(),
                 tab: Tab(sessions::canonical(&page.tab.0)),
                 tabs: named.collect(),
             }
@@ -3455,14 +3443,9 @@ mod tests {
     impl Opened<'_> {
         /// Goes to a tab of an agent's session.
         fn watch(&mut self, id: &str) -> Entity<WatchWindow> {
-            let link = self.view.read_with(self.cx, |view, _| Link {
-                home: view.endpoint.clone(),
-                server: None,
-                session: "w1".into(),
-                created_ms: Some(0),
-                own: None,
-                tasks: view.tasks.clone(),
-                svg: view.svg.clone(),
+            let link = self.view.read_with(self.cx, |view, _| {
+                let (tasks, svg) = (view.tasks.clone(), view.svg.clone());
+                Link::new(&view.endpoint, "w1", Some(0), tasks, svg)
             });
             self.go_to(Target::Tab(link.into(), Tab(id.into())));
             self.watched().expect("the agent's tab")
@@ -4309,6 +4292,37 @@ mod tests {
         assert_eq!(window.address(), "語");
     }
 
+    #[gpui::test]
+    fn what_was_composed_in_the_address_goes_to_no_other_tabs(cx: &mut TestAppContext) {
+        let mut window = open(cx, &[ONE, "about:blank"]);
+        window.activate();
+        for to in ["a blank tab", "the start page", "a new tab"] {
+            window.go_to(Target::OwnTabs);
+            window.change(|frame| assert!(frame.tabs.select(&Tab("t0".into()))));
+            assert_eq!(window.address(), ONE);
+            mark_in_address(&mut window);
+            match to {
+                "a blank tab" => {
+                    window.change(|frame| assert!(frame.tabs.select(&Tab("t1".into()))));
+                }
+                "the start page" => window.go_to(Target::Home),
+                _ => window.cx.simulate_keystrokes("ctrl-t"),
+            }
+            assert_eq!(window.address(), "", "{to}");
+            commit(&mut window, "日本");
+            assert_eq!(window.address(), "", "{to}");
+            // The next one is this tab's.
+            let input = (window.view)
+                .read_with(window.cx, |view, cx| view.address.read(cx).input().clone());
+            input.update_in(window.cx, |input, window, cx| {
+                input.replace_and_mark_text_in_range(None, "ご", None, window, cx);
+            });
+            window.cx.run_until_parked();
+            commit(&mut window, "語");
+            assert_eq!(window.address(), "語", "{to}");
+        }
+    }
+
     /// The person drives their own tab on show.
     fn own_page(window: &mut Opened) -> Entity<WatchWindow> {
         let page = window
@@ -4519,16 +4533,19 @@ mod tests {
         assert_eq!(marked(&mut window).as_deref(), Some("w1"));
 
         // An alert names its session by the id alone.
-        let link = first.read_with(window.cx, |page, _| Link {
-            session: "w2".into(),
-            created_ms: None,
-            ..page.link.clone()
-        });
+        let link = |made| {
+            move |page: &WatchWindow, _: &gpui::App| {
+                let link = page.link.clone();
+                Link::new(link.home.endpoint(), "w2", made, link.tasks, link.svg)
+            }
+        };
+        let known = first.read_with(window.cx, link(Some(0)));
+        let link = first.read_with(window.cx, link(None));
         window.go_to(Target::Tab(link.into(), Tab("t1".into())));
         assert_eq!(marked(&mut window), None);
         let page = window.watched().expect("the tab of the alert");
         page.update(window.cx, |page, cx| {
-            page.link.created_ms = Some(0);
+            page.link = known;
             cx.notify();
         });
         window.cx.run_until_parked();
