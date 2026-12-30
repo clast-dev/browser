@@ -115,18 +115,29 @@ a row of icons, and the robot opens the agents' sessions.
 | Use the keyboard | Ctrl+T and Ctrl+W open and close a tab, Ctrl+Tab and Ctrl+Shift+Tab switch. Ctrl+L goes to the address, Alt+Left and Alt+Right through the history, and F5 or Ctrl+R reloads. |
 | Open a link in another tab | Ctrl+click or middle-click it: the tab waits behind the one you see. Shift+click or Ctrl+Shift+click shows it at once. |
 
-Your tabs last until you quit the app or the service stops. So does a download
-that still runs. What you signed in to stays: a site knows you again the next
-time you open it. As in other browsers, a site that asks to be remembered only
-until the browser closes forgets you. If Chromium itself is killed, the last
-half minute can be lost.
+Your tabs come back after you quit the app, and after the app, the service or
+Chromium crashed or stopped. The sidebar lists them in their order, dimmed and
+with a moon. They open again once you choose one, press Ctrl+T or go to an
+address; before that nothing starts. Each loads its page when you first show it.
+Ctrl+Tab goes to the one you saw last. A tab comes back with its address and
+title only. Its history, what you typed into a form and where you had scrolled do
+not come back. Neither does a blank tab, one whose address is longer than 8 KB,
+or a download that still ran. What changed in the last second before a crash can
+be missing, and a tab that its page closed by itself less than 10 seconds before
+the end can come back.
 
-Cookies and site data are in the `your-tabs` folder of the
+What you signed in to stays: a site knows you again the next time you open it.
+As in other browsers, a site that asks to be remembered only until the browser
+closes forgets you. If Chromium itself is killed, the last half minute of that
+can be lost.
+
+The list of your tabs is in `your-tabs.json`, cookies and site data are in the
+`your-tabs` folder, both in the
 [state directory](reference.md#use-it-from-an-agent), `~/.local/state/clast-browser`
 on Linux and `%LOCALAPPDATA%\clast-browser\state` on Windows. Only your account
-can open the folder, and no agent's session uses it. The cookies in it are not
-protected by a password. To sign out everywhere and clear this data, quit the
-app and delete `your-tabs` once its browser is gone, usually after 10 seconds.
+can open them, and no agent's session uses them. Neither the list nor the
+cookies are protected by a password. To sign out everywhere and clear this data,
+quit the app and delete both once the browser is gone, usually after 10 seconds.
 On Linux `pgrep -f your-tabs` prints nothing then. Windows says that a file is
 in use until then: try again a moment later.
 
