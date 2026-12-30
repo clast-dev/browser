@@ -1,7 +1,7 @@
 //! A tab whose page is stuck in a script (#687, #699).
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use clast_browser_engine::test_setup::SetupChange;
@@ -518,22 +518,23 @@ async fn navigate_until(
     tokio::join!(navigate, take).0.unwrap_err()
 }
 
-/// #772: a load waits for room before an unloaded tab gets its page back.
+/// #772, #811: a load waits for room before an unloaded tab gets its page
+/// back, and making that page takes a moment.
 #[tokio::test]
-async fn a_takeover_while_an_unloaded_tab_waits_keeps_it_unloaded() {
+async fn a_takeover_before_an_unloaded_tab_has_its_page_keeps_it_unloaded() {
     let (_chromium, context) = context().await;
     let pages = serve().await;
     context.set_max_loaded_tabs(Some(1)).unwrap();
     let tab = context.open_tab(Some(&pages.at("/first"))).await.unwrap();
     let _other = context.open_tab(None).await.unwrap();
     let next = pages.at("/next");
-    for navigates in [true, false] {
-        // The person takes the tab once the call waits. A navigation asks
-        // before that too, a reload does not.
-        let asked = AtomicBool::new(!navigates);
-        let check = move || match asked.swap(true, Ordering::Relaxed) {
-            false => Ok(()),
-            true => Err(EngineError::UnderHumanControl("taken".into())),
+    // The person takes the tab once the call waits, or while the page is
+    // made. A navigation asks before that too, a reload does not.
+    for (navigates, passes) in [(true, 1), (true, 2), (false, 0), (false, 1)] {
+        let asked = AtomicUsize::new(0);
+        let check = move || match asked.fetch_add(1, Ordering::Relaxed) < passes {
+            true => Ok(()),
+            false => Err(EngineError::UnderHumanControl("taken".into())),
         };
         let change = async {
             match navigates {
@@ -546,12 +547,19 @@ async fn a_takeover_while_an_unloaded_tab_waits_keeps_it_unloaded() {
             matches!(refused, EngineError::UnderHumanControl(_)),
             "{refused:?}"
         );
-        assert_eq!(context.usage().await.unwrap().loaded_tabs, 0);
+        // A page made for nothing counts until it is closed.
+        let unloaded = async {
+            while context.usage().await.unwrap().loaded_tabs != 0 {
+                sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let unloaded = timeout(Duration::from_secs(10), unloaded).await;
+        unloaded.expect("the tab stays unloaded");
+        let first = pages.at("/first");
+        assert_eq!(context.tab_info(&tab).await.unwrap().url, first);
     }
-    assert_eq!(
-        context.tab_info(&tab).await.unwrap().url,
-        pages.at("/first")
-    );
+    let first = context.snapshot(&tab).await.unwrap();
+    assert_eq!(first.url, pages.at("/first"));
 }
 
 /// The wait for the page can outlast the agent's control of the tab.

@@ -18,6 +18,19 @@ struct Tab {
     /// How many times the tab was taken, and by whom last.
     takeovers: u64,
     last: u64,
+    /// `takeovers` as of the last one by a connection other than `last`.
+    others: u64,
+}
+
+impl Tab {
+    /// `takeovers` as of the last one by a connection other than `conn`.
+    fn taken_from(&self, conn: u64) -> u64 {
+        if self.last == conn {
+            self.others
+        } else {
+            self.takeovers
+        }
+    }
 }
 
 /// A tab's takeovers when a call started, for [`Leases::check_since`].
@@ -41,13 +54,23 @@ impl Leases {
         Mark(self.map().get(tab).map_or(0, |t| t.takeovers))
     }
 
+    /// The mark of a call of `conn` that arrives now. While another
+    /// connection holds `tab`, it is from before that takeover, so
+    /// [`Leases::check_since`] refuses the call also after the hand-back.
+    pub(crate) fn arrive(&self, conn: u64, tab: &str) -> Mark {
+        Mark(self.map().get(tab).map_or(0, |t| match t.holder {
+            Some(holder) if holder != conn => t.takeovers - 1,
+            _ => t.takeovers,
+        }))
+    }
+
     /// As [`Leases::check`], and also fails when another connection took
     /// the tab since `mark`, even if it has handed it back: the person may
     /// have changed the page a running call planned against.
     pub(crate) fn check_since(&self, conn: u64, tab: &str, mark: Mark) -> Result<(), ErrorBody> {
         match self.map().get(tab) {
             Some(t) if t.holder.is_some_and(|h| h != conn) => Err(under_control(tab)),
-            Some(t) if t.takeovers != mark.0 && t.last != conn => Err(under_control(tab)),
+            Some(t) if t.taken_from(conn) > mark.0 => Err(was_under_control(tab)),
             _ => Ok(()),
         }
     }
@@ -63,6 +86,7 @@ impl Leases {
             Some(_) => Ok(()),
             None => {
                 t.holder = Some(conn);
+                t.others = t.taken_from(conn);
                 t.takeovers += 1;
                 t.last = conn;
                 taken();
@@ -158,12 +182,24 @@ impl Leases {
     }
 }
 
+/// The refusal while another connection holds `tab`.
 pub(crate) fn under_control(tab: &str) -> ErrorBody {
     ErrorBody {
         code: ErrorCode::UnderHumanControl,
         message: format!(
-            "tab {tab} is or was under human control during this call; \
-             wait for handed_back, then take a new snapshot"
+            "tab {tab} is under human control; wait for handed_back, then take \
+             a new snapshot and send again what did not run"
+        ),
+    }
+}
+
+/// The refusal after the hand-back, whose `handed_back` has already been sent.
+fn was_under_control(tab: &str) -> ErrorBody {
+    ErrorBody {
+        code: ErrorCode::UnderHumanControl,
+        message: format!(
+            "tab {tab} was under human control during this call and is free \
+             again; take a new snapshot and send again what did not run"
         ),
     }
 }
@@ -311,5 +347,33 @@ mod tests {
             "its own takeover"
         );
         assert!(leases.check_since(2, "t1", leases.mark("t1")).is_ok());
+    }
+
+    #[test]
+    fn a_call_that_arrives_during_a_takeover_is_refused_after_it_too() {
+        let leases = Leases::default();
+        leases.take(1, "t1", || ()).unwrap();
+        let (during, own) = (leases.arrive(2, "t1"), leases.arrive(1, "t1"));
+        let refusal = |mark| leases.check_since(2, "t1", mark).unwrap_err().message;
+        assert!(refusal(during).contains("wait for handed_back"));
+        assert!(leases.check_since(1, "t1", own).is_ok(), "the holder's own");
+        leases.release("t1", || ());
+        assert!(!refusal(during).contains("handed_back"), "it has passed");
+        let after = leases.arrive(2, "t1");
+        assert!(leases.check_since(2, "t1", after).is_ok());
+    }
+
+    #[test]
+    fn a_call_hears_of_a_takeover_before_its_own_connections() {
+        let leases = Leases::default();
+        let mark = leases.arrive(1, "t1");
+        leases.take(2, "t1", || ()).unwrap();
+        leases.release("t1", || ());
+        for _ in 0..2 {
+            leases.take(1, "t1", || ()).unwrap();
+            assert!(leases.check_since(1, "t1", mark).is_err());
+            assert!(leases.check_since(1, "t1", leases.arrive(1, "t1")).is_ok());
+            leases.release("t1", || ());
+        }
     }
 }

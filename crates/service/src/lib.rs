@@ -3395,7 +3395,7 @@ impl Service {
         conn: u64,
         agent: &Option<JournalAgent>,
         (id, mut op, action): (u64, Op, Option<String>),
-        (came, arrived): (Instant, Option<Result<lease::Mark, ErrorBody>>),
+        (came, arrived): (Instant, Option<lease::Mark>),
         v3_io: Option<(&mut BufReader<ReadHalf>, &mut Vec<u8>, &mut WriteHalf)>,
     ) -> std::io::Result<Option<(ServerMessage, Option<Unstarted>)>> {
         let tab = tab_of(&mut op).map(|t| canonical_tab(t));
@@ -4677,10 +4677,9 @@ impl Service {
                         return (Err(error(EngineError::UnknownTab(client))), restarted);
                     }
                     if mutates {
-                        let now = || Ok(ws.leases.mark(&client));
-                        let arrived = dispatched.arrived.clone().unwrap_or_else(now);
-                        let since = |mark| ws.leases.check_since(conn, &client, mark);
-                        if let Err(e) = arrived.clone().and_then(since) {
+                        let now = || ws.leases.arrive(conn, &client);
+                        let mut arrived = dispatched.arrived.unwrap_or_else(now);
+                        if let Err(e) = ws.leases.check_since(conn, &client, arrived) {
                             // A tab that closed by itself, or while it was
                             // being taken, leaves its lease behind.
                             // `list_tabs` drops targets that are gone, as
@@ -4691,8 +4690,9 @@ impl Service {
                                 return (Err(e), restarted);
                             }
                             ws.leases.remove(&client);
+                            arrived = now();
                         }
-                        mark = arrived.or_else(|_| now()).ok();
+                        mark = Some(arrived);
                     }
                     if input && let Err(e) = ws.check_input(conn, &client) {
                         return (Err(e), restarted);
@@ -5153,12 +5153,9 @@ impl Service {
         };
         let untaken = {
             let (entry, client) = (entry.clone(), client.clone());
-            let now = || Ok(entry.leases.mark(&client));
-            let arrived = dispatched.arrived.clone().unwrap_or_else(now);
-            move || {
-                let mark = arrived.clone()?;
-                entry.leases.check_since(conn, &client, mark)
-            }
+            let now = || entry.leases.arrive(conn, &client);
+            let arrived = dispatched.arrived.unwrap_or_else(now);
+            move || entry.leases.check_since(conn, &client, arrived)
         };
         // Input steps also wait for a hold or a picker, as direct
         // calls do; reads and navigation do not.
@@ -8445,7 +8442,7 @@ impl Service {
         grant: &Grant<Ctx<DynContext>>,
         conn: u64,
         op: &Op,
-    ) -> Option<Result<lease::Mark, ErrorBody>> {
+    ) -> Option<lease::Mark> {
         let (
             Grant::Owner,
             Op::RunSaved {
@@ -11937,7 +11934,7 @@ pub(crate) struct Dispatch {
     came: Option<Instant>,
     /// What [`arrival`] found: a takeover then or later refuses a change that
     /// has not started, and stops a workflow, also once it ended.
-    arrived: Option<Result<lease::Mark, ErrorBody>>,
+    arrived: Option<lease::Mark>,
     described: std::sync::Mutex<Option<clast_browser_engine::Described>>,
     /// The origin of the frame document the target is in, if it is in one.
     frame: std::sync::Mutex<Option<String>>,
@@ -11991,20 +11988,18 @@ async fn certificate_hosts(
     Ok(Reply::CertificateHosts(hosts))
 }
 
-/// The takeovers so far of the tab `op` names, for a call of `conn` that
-/// arrives, or its refusal if another connection holds the tab: a call that
-/// then queues must not start once the tab is handed back.
-fn arrival<C>(grant: &Grant<C>, conn: u64, op: &mut Op) -> Option<Result<lease::Mark, ErrorBody>> {
+/// The mark of the tab `op` names, for a call of `conn` that arrives: one
+/// that another connection's takeover meets, now or while the call queues,
+/// must not start once the tab is handed back.
+fn arrival<C>(grant: &Grant<C>, conn: u64, op: &mut Op) -> Option<lease::Mark> {
     match (grant, tab_of(op)) {
         (Grant::Workspace(w, _), Some(tab)) => Some(arrival_in(w, conn, tab)),
         _ => None,
     }
 }
 
-fn arrival_in<C>(ws: &WorkspaceEntry<C>, conn: u64, tab: &str) -> Result<lease::Mark, ErrorBody> {
-    let tab = canonical_tab(tab);
-    let mark = ws.leases.mark(&tab);
-    ws.leases.check(conn, &tab).map(|()| mark)
+fn arrival_in<C>(ws: &WorkspaceEntry<C>, conn: u64, tab: &str) -> lease::Mark {
+    ws.leases.arrive(conn, &canonical_tab(tab))
 }
 
 /// The tab an operation names.
