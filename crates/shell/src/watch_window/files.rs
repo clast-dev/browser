@@ -386,9 +386,16 @@ pub(super) struct Files {
     /// The focus of the card's buttons, from the first one on. Another item
     /// gets others: a key for one never presses a button of the next.
     stops: [FocusHandle; 3],
-    /// What had the keys before F6 gave them to the card, and the buttons that
-    /// got them.
-    came_from: Option<(FocusHandle, [FocusHandle; 3])>,
+    came_from: Option<CameFrom>,
+}
+
+/// Where F6 took the keys from for the card.
+struct CameFrom {
+    before: FocusHandle,
+    /// The view of the whole window, which `before` can leave meanwhile.
+    root: FocusHandle,
+    /// The buttons that got them.
+    stops: [FocusHandle; 3],
 }
 
 fn new_stops(cx: &App) -> [FocusHandle; 3] {
@@ -463,26 +470,31 @@ impl Files {
     /// Whether one of the card's buttons has the keys, or had them until its
     /// question went.
     pub fn has_keys(&self, window: &Window) -> bool {
-        let before = self.came_from.iter().flat_map(|(_, stops)| stops);
+        let before = self.came_from.iter().flat_map(|from| &from.stops);
         (self.stops.iter().chain(before)).any(|stop| stop.is_focused(window))
     }
 
-    /// Gives the keys to the card's first button.
-    pub fn take_keys(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let before = window.focused(cx);
-        self.came_from = before.map(|before| (before, self.stops.clone()));
+    /// Gives the keys to the card's first button. `root` is the view of the
+    /// whole window.
+    pub fn take_keys(&mut self, root: &FocusHandle, window: &mut Window, cx: &mut Context<Self>) {
+        self.came_from = window.focused(cx).map(|before| CameFrom {
+            before,
+            root: root.clone(),
+            stops: self.stops.clone(),
+        });
         self.stops[0].focus(window, cx);
     }
 
     /// Gives the keys back to what had them before [`Self::take_keys`]. `false`
-    /// if the card does not have them from there.
+    /// if the card does not have them from there, or that is gone.
     pub fn give_back(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let has_keys = self.has_keys(window);
-        let before = self.came_from.take().filter(|_| has_keys);
-        if let Some((before, _)) = &before {
-            before.focus(window, cx);
+        let from = self.came_from.take().filter(|_| has_keys);
+        let from = from.filter(|from| from.root.contains(&from.before, window));
+        if let Some(from) = &from {
+            from.before.focus(window, cx);
         }
-        before.is_some()
+        from.is_some()
     }
 
     /// Whether `tab` has a question that waits for the person.

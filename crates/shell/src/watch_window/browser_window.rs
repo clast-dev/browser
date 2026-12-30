@@ -102,9 +102,9 @@ pub(super) struct BrowserWindow {
     /// The address of the agent's tab that the field has, and whether the
     /// person can change it.
     agent_address: Option<(String, bool)>,
-    /// F6 went from the address to a card, and what was typed for an agent's
-    /// page waits for the way back.
-    address_waits: bool,
+    /// F6 went from the address to a card. What the person typed waits there
+    /// for the way back, with the engine they chose for it.
+    address_waits: Option<Option<Prefix>>,
     /// Why what the person entered went nowhere.
     error: Option<SharedString>,
     /// The text that error is about.
@@ -193,11 +193,16 @@ impl BrowserWindow {
                 if !window.is_window_active() {
                     return;
                 }
-                view.address_waits = view.agent().is_some() && view.card_has_keys(window, cx);
-                match view.agent() {
-                    Some(_) if !view.address_waits => view.restore_address(window, cx),
-                    _ => (view.address).update(cx, |address, cx| address.settle(window, cx)),
+                let waits = view.address_waits.clone();
+                if waits.is_none() && view.agent().is_some() {
+                    return view.restore_address(window, cx);
                 }
+                view.address.update(cx, |address, cx| {
+                    address.settle(window, cx);
+                    if let Some(engine) = waits {
+                        address.refused(engine, cx);
+                    }
+                });
             }),
             cx.observe_in(&input, window, |view, _, window, cx| {
                 view.follow_composition(window, cx);
@@ -228,6 +233,8 @@ impl BrowserWindow {
             // What had the keys is gone, as a button after its last use. They
             // stay as near as they can.
             cx.on_focus_lost(window, |view, window, cx| {
+                // GPUI draws no new focus that it gets here.
+                window.defer(cx, |window, _| window.refresh());
                 if view.leave_card(window, cx) {
                     return;
                 }
@@ -267,7 +274,7 @@ impl BrowserWindow {
             leaving: Leaving::No,
             at_home: true,
             agent_address: None,
-            address_waits: false,
+            address_waits: None,
             error: None,
             refused: SharedString::default(),
             area: Rc::default(),
@@ -512,9 +519,11 @@ impl BrowserWindow {
         });
         let edits = now.1;
         let typing = self.address.read(cx).has_focus(window, cx);
-        self.address.update(cx, |view, cx| {
-            view.sync(&editable(&now.0), !edits, true, window, cx);
-        });
+        if !edits || self.address_waits.is_none() {
+            self.address.update(cx, |view, cx| {
+                view.sync(&editable(&now.0), !edits, true, window, cx);
+            });
+        }
         if typing && !edits {
             self.focus_page(window, cx);
         }
@@ -674,9 +683,11 @@ impl BrowserWindow {
         {
             // What the person typed for the new tab meanwhile stays.
             let replaces = switched && arrival.is_none() && !drafted;
-            self.address.update(cx, |view, cx| {
-                view.sync(url, replaces, true, window, cx);
-            });
+            if replaces || self.address_waits.is_none() {
+                self.address.update(cx, |view, cx| {
+                    view.sync(url, replaces, true, window, cx);
+                });
+            }
         }
         if heading.is_some() {
             self.leaving = Leaving::Loading;
@@ -1294,7 +1305,7 @@ impl BrowserWindow {
     /// F6 goes to the card that tells of a file, and back. No page gets that
     /// key anyway.
     fn switch_card_keys(
-        &self,
+        &mut self,
         event: &KeyDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1313,7 +1324,11 @@ impl BrowserWindow {
             if let Some(page) = self.typed_page().cloned() {
                 page.update(cx, |page, cx| page.lend_keys(cx));
             }
-            files.update(cx, |files, cx| files.take_keys(window, cx));
+            let address = self.address.read(cx);
+            let typed = address.has_focus(window, cx) && address.is_edited(cx);
+            self.address_waits = typed.then(|| address.prefix().cloned());
+            let root = &self.focus;
+            files.update(cx, |files, cx| files.take_keys(root, window, cx));
         } else if !self.leave_card(window, cx) {
             self.focus_page(window, cx);
         }
@@ -1647,9 +1662,9 @@ impl Render for BrowserWindow {
         let narrow = width < theme::ui(NARROW_BELOW);
         let sidebar = PageSidebar::width(narrow);
         self.draw_composition(window, cx);
-        if self.address_waits && !self.card_has_keys(window, cx) {
-            self.address_waits = false;
-            if self.agent().is_some() && !self.address.read(cx).has_focus(window, cx) {
+        if self.address_waits.is_some() && !self.card_has_keys(window, cx) {
+            self.address_waits = None;
+            if !self.address.read(cx).has_focus(window, cx) {
                 self.restore_address(window, cx);
             }
         }
@@ -3110,6 +3125,8 @@ mod tests {
             window.address_has_keys(),
             "after a question nobody answered"
         );
+        window.cx.simulate_input("s");
+        assert_eq!(window.address(), "twos", "it takes text at once");
 
         window.hear(&files, asks_to_save(3, "t0"));
         press_keys(window.cx, "f6 tab enter");
@@ -3117,7 +3134,7 @@ mod tests {
         window.cx.simulate_new_path_selection(|_| None);
         window.cx.run_until_parked();
         assert!(window.address_has_keys(), "after it");
-        assert_eq!(window.address(), "two");
+        assert_eq!(window.address(), "twos");
         assert!(answered.try_recv().is_err());
     }
 
@@ -3168,6 +3185,57 @@ mod tests {
         }
         press_keys(window.cx, "space");
         assert_eq!(answered.try_recv(), Ok((1, AppAnswer::Refuse)));
+    }
+
+    #[gpui::test]
+    fn what_the_address_has_waits_while_a_card_has_the_keys(cx: &mut TestAppContext) {
+        let mut window = open(cx, &[ONE]);
+        window.activate();
+        let files = window
+            .view
+            .read_with(window.cx, |view, _| view.files.clone());
+        window.hear(&files, asks_to_save(1, "t0"));
+        window.enter("");
+        (window.view).update_in(window.cx, |view, window, cx| {
+            view.accept_prefix(Prefix::Settings, window, cx);
+        });
+        window.cx.simulate_input("lim");
+        press_keys(window.cx, "f6");
+        // Something else about the tabs changes meanwhile.
+        window.change(|_| ());
+        assert!(window.card_has_keys(&files));
+        press_keys(window.cx, "f6");
+        assert_eq!(window.address(), "lim");
+        let engine = (window.view).read_with(window.cx, |view, cx| {
+            view.address.read(cx).prefix().cloned()
+        });
+        assert_eq!(engine, Some(Prefix::Settings));
+
+        press_keys(window.cx, "f6");
+        (window.view).update_in(window.cx, |view, window, cx| view.focus_page(window, cx));
+        window.cx.run_until_parked();
+        assert_eq!(window.address(), ONE, "the person went elsewhere");
+    }
+
+    #[gpui::test]
+    fn the_page_gets_the_keys_when_what_had_them_is_gone(cx: &mut TestAppContext) {
+        let mut window = open(cx, &[ONE]);
+        window.activate();
+        own_page(&mut window);
+        let files = window
+            .view
+            .read_with(window.cx, |view, _| view.files.clone());
+        window.hear(&files, asks_to_save(1, "t0"));
+        let root = (window.view).read_with(window.cx, |view, _| view.focus.clone());
+        files.update_in(window.cx, |files, window, cx| {
+            // A button that is not drawn any more.
+            cx.focus_handle().focus(window, cx);
+            files.take_keys(&root, window, cx);
+        });
+        window.cx.run_until_parked();
+        assert!(window.card_has_keys(&files));
+        press_keys(window.cx, "f6");
+        assert!(window.page_has_keys());
     }
 
     #[gpui::test]
