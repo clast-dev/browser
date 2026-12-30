@@ -1888,13 +1888,17 @@ impl Session {
                     since: args.get("since").map(|_| arg("since").to_owned()),
                 };
                 let asked = scope.since.is_some();
+                let raise = match scope.max_items {
+                    Some(_) => "depth or max_items",
+                    None => "depth",
+                };
                 let snap = c.snapshot_scoped(&tab, scope).await;
                 main.capture(c);
                 let snap = snap?;
                 let omitted = match snap.omitted {
                     0 => String::new(),
                     n => format!(
-                        "omitted: {n} lines; to see them, raise depth or max_items, drop \
+                        "omitted: {n} lines; to see them, raise {raise}, drop \
                          interactive, or pass the ref of a line marked [+N] (children cut by depth)\n"
                     ),
                 };

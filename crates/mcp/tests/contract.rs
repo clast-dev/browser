@@ -1590,10 +1590,15 @@ async fn a_scoped_snapshot_names_what_it_left_out() {
         )
         .await;
     assert!(controls.contains("\nomitted: "), "{controls}");
+    assert!(controls.contains("raise depth or max_items"), "{controls}");
     assert!(
         !controls.contains("Generate"),
         "the third control: {controls}"
     );
+
+    let top = json!({ "tab": "t1", "depth": 0 });
+    let top = mcp.ok("snapshot", top).await;
+    assert!(top.contains("raise depth, drop"), "no limit set: {top}");
 
     let both = mcp
         .err(

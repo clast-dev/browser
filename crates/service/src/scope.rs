@@ -44,13 +44,18 @@ pub(crate) fn apply(text: &str, scope: &SnapshotScope) -> Scoped {
         }
         out.push('\n');
     }
-    let engine_cut = text.lines().next_back() == Some(CUT);
+    let engine_cut = engine_cut(text);
     Scoped {
         text: out,
         omitted: (total - kept.len()) as u64,
         truncated: kept.len() < within || engine_cut,
         engine_cut,
     }
+}
+
+/// Whether the engine reached a limit of its own in this whole snapshot.
+pub(crate) fn engine_cut(text: &str) -> bool {
+    text.lines().next_back() == Some(CUT)
 }
 
 /// How deep a line is.
