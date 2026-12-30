@@ -18,11 +18,11 @@ use clast_browser_sdk::{
 };
 use gpui::{
     AnyView, App, Bounds, ClipboardItem, Context, CursorStyle, DispatchPhase, Edges,
-    ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Image, ImageFormat, Img,
-    KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, MouseButton, MouseExitEvent, MouseMoveEvent,
-    MouseUpEvent, ObjectFit, Pixels, Point, RenderImage, ScrollDelta, ScrollHandle, SharedString,
-    Size, Subscription, SvgRenderer, Task, UTF16Selection, Window, WindowBounds, WindowDecorations,
-    WindowOptions, canvas, div, img, point, prelude::*, px, rgb, size,
+    ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Image, ImageFormat, KeyDownEvent,
+    KeyUpEvent, Keystroke, Modifiers, MouseButton, MouseExitEvent, MouseMoveEvent, MouseUpEvent,
+    Pixels, Point, RenderImage, ScrollDelta, ScrollHandle, SharedString, Size, Subscription,
+    SvgRenderer, Task, UTF16Selection, Window, WindowBounds, WindowDecorations, WindowOptions,
+    canvas, div, point, prelude::*, px, rgb, size,
 };
 use gpui_component::{
     Root, Sizable as _,
@@ -43,6 +43,7 @@ mod history;
 mod leave;
 mod notes;
 mod own;
+mod page_picture;
 mod popup;
 mod screens;
 #[cfg(all(test, target_os = "linux"))]
@@ -60,6 +61,7 @@ use files::Files;
 use leave::{Target, UNSAVED_CLIP};
 use notes::Notes;
 use own::OwnDriver;
+use page_picture::{page_picture, with_edge};
 use session_tabs::{SessionTab, ended_notice, poll_tabs};
 
 use clast_browser_kit::tab_control::sdk::{DialogDriver, Watched};
@@ -485,6 +487,7 @@ impl Link {
 
 #[derive(Clone)]
 struct Frame {
+    /// From [`with_edge`].
     image: Arc<RenderImage>,
     css: [f64; 2],
     /// Counts the tab's documents.
@@ -529,7 +532,7 @@ async fn read_frames(
                     .css_size
                     .unwrap_or([f64::from(size.width.0), f64::from(size.height.0)]);
                 let frame = Frame {
-                    image,
+                    image: with_edge(&image),
                     css,
                     revision: frame.revision,
                     url: frame.url.unwrap_or_default(),
@@ -2112,7 +2115,7 @@ impl WatchWindow {
                 }
             }))
             .children(self.frame.as_ref().map(|frame| {
-                page_picture(frame.image.clone()).when(ended, |image| image.opacity(0.4))
+                page_picture(frame.image.clone()).when(ended, |page| page.opacity(0.4))
             }))
             // An element hears moves only while hovered; a drag goes on
             // outside the page.
@@ -2614,17 +2617,6 @@ fn hint(text: SharedString, window: &mut Window, cx: &mut App) -> AnyView {
             .child(text.clone())
     };
     Tooltip::element(hint).build(window, cx)
-}
-
-/// The page, drawn where [`point_on_frame`] looks for it. In the flow the
-/// image's own aspect ratio would win over the height of the page area.
-fn page_picture(image: Arc<RenderImage>) -> Img {
-    img(image)
-        .absolute()
-        .top_0()
-        .left_0()
-        .size_full()
-        .object_fit(ObjectFit::Contain)
 }
 
 fn point_on_frame(
