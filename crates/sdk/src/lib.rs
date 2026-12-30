@@ -2817,7 +2817,7 @@ pub fn describe_receipt(r: &Receipt) -> String {
 }
 
 /// Whether this system's Clast Browser app can hold the person's sign-ins and
-/// saved logins. Elsewhere, opening it helps no agent before #542.
+/// saved logins. Elsewhere, opening it helps no agent.
 const APP_HOLDS_LOGINS: bool = cfg!(target_os = "macos");
 
 /// `e` from a login fill, with what to do next for a code that has advice

@@ -16,6 +16,7 @@ use super::screens::Closed;
 use super::session_list::{NO_ANSWER, failure};
 use crate::sessions::POLL_EVERY;
 use crate::ui::theme;
+use crate::ui::toolbar::strip;
 use crate::ui::usage::{UsageEvent, UsageView};
 use crate::usage::{Options, Process, Reading, sample, sample_stats};
 
@@ -169,15 +170,8 @@ impl Render for UsageScreen {
             .flex()
             .flex_col()
             .child(
-                div()
-                    .flex_none()
-                    .min_h(theme::ui(44.))
-                    .px(theme::ui(12.))
-                    .flex()
-                    .items_center()
+                strip(div())
                     .justify_between()
-                    .border_b_1()
-                    .border_color(theme::LINE)
                     .child(div().text_color(theme::FG_3).child("Usage"))
                     .child(gauge),
             )

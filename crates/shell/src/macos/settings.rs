@@ -7,13 +7,13 @@ use std::path::PathBuf;
 use clast_browser_cursor::Settings as CursorSettings;
 use clast_browser_sdk::settings::Setting;
 use gpui::{
-    AnyElement, Context, Entity, SharedString, Subscription, Task, Window, div, prelude::*, px,
+    AnyElement, Context, Entity, SharedString, Subscription, Task, Window, div, prelude::*,
 };
 use gpui_component::{Disableable as _, Selectable as _, Sizable as _, button::Button};
 use objc2::{class, msg_send, rc::Retained, runtime::AnyObject};
 
 use super::login::{self, LoginItem};
-use super::{Command, Shell, sidebar, theme};
+use super::{Command, Shell, theme};
 use crate::INTERFACE_SIZES;
 use crate::agents::{Action, Agent, Report};
 use crate::login::AtLogin;
@@ -400,18 +400,8 @@ impl Shell {
         let view = self.settings.as_ref().map(|ui| ui.view.read(cx));
         let section = view.map_or("", |view| view.section().label());
         let search = view.map(|view| view.search_field());
-        self.window_drag_area("settings-toolbar", cx)
-            .h(theme::ui(sidebar::TOOLBAR_HEIGHT))
-            .flex()
-            .items_center()
+        self.toolbar_strip("settings-toolbar", cx)
             .gap(theme::ui(8.))
-            .pl(px(10.
-                + (sidebar::TRAFFIC_LIGHTS_END - self.sidebar_width())
-                    .max(0.)))
-            .pr(theme::ui(12.))
-            .border_b_1()
-            .border_color(theme::LINE)
-            .child(self.sidebar_button(cx))
             .child(div().text_color(theme::FG_3).child("Settings"))
             .child(div().text_color(theme::FG_3).child("/"))
             .child(section)

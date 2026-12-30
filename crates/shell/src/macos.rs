@@ -107,6 +107,7 @@ use crate::search::{search_engine, search_url, submission_url};
 use crate::ui::address::{AddressFacts, Destination, address_input, submitted_address};
 use crate::ui::servers::ServerId;
 use crate::ui::settings::agents::{AgentApps, agent_apps};
+use crate::ui::toolbar::{self, Travel};
 use crate::ui::{
     self,
     pairing::{PairingAsk, PairingUpdate},
@@ -2318,23 +2319,15 @@ impl Shell {
         let [back, forward] = self.page_history();
         let shown = self.personal_tab().is_some() || self.own_page().is_some();
         let loading = self.page_row().is_some_and(|row| row.loading);
-        // Without a load, the button stops the one that runs.
-        let last = if loading {
-            ("Stop", IconName::Square, shown, None)
-        } else {
-            ("Reload", IconName::RefreshCw, shown, Some(Load::Reload))
-        };
         let mut buttons = Vec::new();
-        for (label, icon, available, load) in [
-            ("Back", IconName::ArrowLeft, back, Some(Load::Back)),
-            (
-                "Forward",
-                IconName::ArrowRight,
-                forward,
-                Some(Load::Forward),
-            ),
-            last,
-        ] {
+        for travel in Travel::all(loading) {
+            // Without a load, the button stops the one that runs.
+            let (available, load) = match travel {
+                Travel::Back => (back, Some(Load::Back)),
+                Travel::Forward => (forward, Some(Load::Forward)),
+                Travel::Reload => (shown, Some(Load::Reload)),
+                Travel::Stop => (shown, None),
+            };
             let press = target.clone().map(|(kind, tab)| match load {
                 Some(load) => (kind, TabCommand::Load(tab, load)),
                 None => (kind, TabCommand::Stop(tab)),
@@ -2344,7 +2337,7 @@ impl Shell {
                 command.missing(|need| tabs.supports(need)).is_none()
             });
             if can {
-                buttons.push(self.navigation_button(label, icon, available, press, cx));
+                buttons.push(self.navigation_button(travel, available, press, cx));
             }
         }
         buttons
@@ -2352,18 +2345,14 @@ impl Shell {
 
     fn navigation_button(
         &self,
-        label: &'static str,
-        icon: IconName,
+        travel: Travel,
         available: bool,
         press: Option<(Kind, TabCommand)>,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let button = Button::new(label)
-            .ghost()
-            .icon(icon)
-            .size(theme::ui(sidebar::TOOLBAR_BUTTON))
-            .accessibility_label(label)
-            .disabled(!available || !self.can_act())
+        let label = travel.label();
+        let button = travel
+            .button(label, available && self.can_act())
             .on_click(
                 cx.listener(move |shell, click: &gpui::ClickEvent, window, cx| {
                     shell.restore_page_after_click(click, window, cx);
@@ -2707,7 +2696,7 @@ impl Render for Shell {
         }
         if self.lights_size != theme::interface_size() {
             self.lights_size = theme::interface_size();
-            let center = theme::ui(sidebar::TOOLBAR_HEIGHT / 2.);
+            let center = theme::ui(toolbar::HEIGHT / 2.);
             window.set_traffic_light_position(point(px(14.), center - px(7.)));
         }
         let navigation = self.navigation_buttons(window, cx);
@@ -2861,18 +2850,8 @@ impl Render for Shell {
                             return column.child(self.history_header(cx));
                         }
                         column.child(
-                            self.window_drag_area("toolbar", cx)
-                                .h(theme::ui(sidebar::TOOLBAR_HEIGHT))
-                                .flex()
-                                .items_center()
-                                .gap(theme::ui(4.))
-                                .pl(px(10.
-                                    + (sidebar::TRAFFIC_LIGHTS_END - self.sidebar_width())
-                                        .max(0.)))
-                                .pr(theme::ui(12.))
-                                .border_b_1()
-                                .border_color(theme::LINE)
-                                .child(self.sidebar_button(cx))
+                            self.toolbar_strip("toolbar", cx)
+                                .gap(theme::ui(toolbar::GAP))
                                 .children(navigation)
                                 .child(
                                     div()
