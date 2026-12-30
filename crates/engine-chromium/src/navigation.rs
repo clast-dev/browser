@@ -386,6 +386,8 @@ impl Shared {
     /// their move through the history.
     pub(super) async fn start_load(&self, tab: &Tab, url: &str) -> Result<()> {
         let go = async || {
+            // A person can have taken the tab over while this waited.
+            clast_browser_engine::may_start()?;
             let go = async {
                 let reply = self.call(tab, "Page.navigate", json!({ "url": url }));
                 Ok(load_error(tab, &reply.await?).await)

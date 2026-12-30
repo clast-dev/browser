@@ -739,10 +739,11 @@ impl BrowserWindow {
             let (tab, unsent) = page.update(cx, |page, cx| {
                 (page.tab.clone(), page.leave_own(window, cx))
             });
-            if let Some((url, driver)) = unsent {
-                self.own.update(cx, |own, _| match own.is_closing(&tab) {
-                    true => driver.iter().for_each(|driver| driver.abort()),
-                    false => own.send_off(tab, url, driver),
+            if let Some((url, before)) = unsent {
+                self.own.update(cx, |own, _| {
+                    if !own.is_closing(&tab) {
+                        own.send_off(tab, url, before);
+                    }
                 });
             }
         }
@@ -758,19 +759,24 @@ impl BrowserWindow {
         if own.is_closing(&tab) {
             return;
         }
-        let link = Link {
+        let mut link = Link {
             home: workspace.endpoint.clone(),
             server: None,
             session: workspace.id.clone(),
             created_ms: None,
-            own: Some(own::Unsent::default()),
+            own: None,
             tasks: self.tasks.clone(),
             svg: self.svg.clone(),
         };
-        let load = load.or_else(|| {
-            let (url, going) = self.own.update(cx, |own, _| own.take_back(&tab))?;
-            (!going).then_some(DriveInput::Navigate { url })
+        let (load, before) = self.own.update(cx, |own, _| {
+            let load = load.or_else(|| {
+                let (url, going) = own.take_back(&tab)?;
+                (!going).then_some(DriveInput::Navigate { url })
+            });
+            let before = load.as_ref().and_then(|load| own.hand_over(&tab, load));
+            (load, before)
         });
+        link.own = Some(own::Unsent::after(before));
         let area = self.area.get();
         let page = cx.new(|cx| WatchWindow::own(link, tab, area, load, window, cx));
         cx.observe_in(&page, window, |view, _, window, cx| {
@@ -809,9 +815,6 @@ impl BrowserWindow {
 
     /// A page whose watch ended starts again.
     fn send_page(&mut self, input: DriveInput, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(tab) = &self.shown {
-            self.own.update(cx, |own, _| own.end_departure(tab));
-        }
         self.leaving = match &input {
             DriveInput::Navigate { url } if url != "about:blank" => Leaving::Asked,
             _ => Leaving::No,
@@ -820,6 +823,10 @@ impl BrowserWindow {
             .page
             .clone()
             .filter(|page| page.read(cx).ended.is_none());
+        // A page that starts goes on from it.
+        if let (Some(tab), Some(_)) = (&self.shown, &running) {
+            self.own.update(cx, |own, _| own.end_departure(tab));
+        }
         match running {
             Some(page) => page.update(cx, |page, cx| page.load_own(input, cx)),
             None => self.show_page(Some(input), window, cx),
@@ -1972,7 +1979,8 @@ mod tests {
             .read_with(window.cx, |view, _| (view.own.clone(), view.tasks.clone()));
         own.update(window.cx, |own, _| {
             let driver = tasks.spawn(std::future::pending());
-            own.send_off(Tab("t0".into()), TWO.into(), Some(driver));
+            let driven = own::Departure::driven(TWO.into(), driver);
+            own.send_off(Tab("t0".into()), TWO.into(), Some(driven));
         });
         window.change(|frame| assert!(frame.tabs.select(&Tab("t0".into()))));
         let departing = own.read_with(window.cx, |own, _| own.departing());
@@ -1993,7 +2001,8 @@ mod tests {
             });
             own.update(window.cx, |own, _| {
                 let driver = tasks.spawn(std::future::pending());
-                own.send_off(Tab("t0".into()), ONE.into(), Some(driver));
+                let driven = own::Departure::driven(ONE.into(), driver);
+                own.send_off(Tab("t0".into()), ONE.into(), Some(driven));
             });
             window.change(|frame| assert!(frame.tabs.select(&Tab("t0".into()))));
             assert_eq!(window.shows_home(), !loading);
