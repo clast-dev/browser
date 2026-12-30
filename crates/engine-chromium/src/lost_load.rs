@@ -5,6 +5,7 @@
 //! goes out, and nothing starts either again. Asked anew, Chromium starts the
 //! worker and loads the page.
 
+use std::collections::HashSet;
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -26,6 +27,9 @@ struct Watched {
     /// The page's request and its address, while nothing says that the network
     /// took it or that it ended.
     open: Option<(String, String)>,
+    /// The requests that the network took before the page told of them:
+    /// Chromium reports the two in any order.
+    early: HashSet<String>,
     /// Each registration's id and scope.
     scopes: Vec<(Value, String)>,
     /// The registrations whose active worker is stopped.
@@ -39,13 +43,19 @@ impl Watched {
         match method {
             "Network.requestWillBeSent" if p["type"] == "Document" && p["frameId"] == main => {
                 let text = |value: &Value| Some(value.as_str()?.to_owned());
-                self.open = text(&p["requestId"]).zip(text(&p["request"]["url"]));
+                let open = text(&p["requestId"]).zip(text(&p["request"]["url"]));
+                self.open = open.filter(|(request, _)| !self.early.remove(request));
             }
             "Network.requestWillBeSentExtraInfo"
             | "Network.responseReceived"
             | "Network.loadingFailed" => {
-                let request = self.open.as_ref().map(|(request, _)| request.as_str());
-                if request.is_none() || p["requestId"].as_str() != request {
+                let Some(request) = p["requestId"].as_str() else {
+                    return false;
+                };
+                if self.open.as_ref().is_none_or(|(open, _)| open != request) {
+                    if method == "Network.requestWillBeSentExtraInfo" {
+                        self.early.insert(request.to_owned());
+                    }
                     return false;
                 }
                 self.open = None;
@@ -113,7 +123,10 @@ impl Shared {
         let mut asked = None;
         let mut quiet = Instant::now() + QUIET;
         loop {
-            let waits = watched.open.is_some() && (asked.is_none() || watched.lost());
+            // With rules the requests of a page pass its worker by.
+            let waits = watched.open.is_some()
+                && tab.revision.rules().is_empty()
+                && (asked.is_none() || watched.lost());
             tokio::select! {
                 biased;
                 event = events.recv() => match event {
@@ -214,5 +227,17 @@ mod tests {
             assert!(!after("L"), "{method}");
             assert!(after("other"), "{method}");
         }
+        // The network can take it before the page tells of it.
+        let wire = |request: &str| {
+            let took = json!({ "requestId": request });
+            ("Network.requestWillBeSentExtraInfo", took)
+        };
+        let sent = || sent("http://a.test/");
+        let early = |more: &[(&'static str, Value)]| lost(&[&site[..], more].concat());
+        assert!(!early(&[wire("L"), sent()]));
+        assert!(early(&[wire("other"), sent()]));
+        // Once for each step of a redirect.
+        assert!(early(&[wire("L"), sent(), sent()]));
+        assert!(!early(&[sent(), wire("L"), wire("L"), sent()]));
     }
 }
