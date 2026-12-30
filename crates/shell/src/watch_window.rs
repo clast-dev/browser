@@ -650,11 +650,13 @@ struct Loads {
     count: u64,
     /// Why the tab did not go there.
     error: Option<String>,
+    /// The same, once the person closed the notice.
+    closed: Option<String>,
 }
 
 impl Loads {
     fn next(&mut self) -> u64 {
-        self.error = None;
+        (self.error, self.closed) = (None, None);
         self.count += 1;
         self.count
     }
@@ -913,7 +915,9 @@ impl WatchWindow {
     /// The person's tab has no page because of `why`, or it has one.
     fn has_no_page(&mut self, why: Option<&str>, cx: &mut Context<Self>) {
         if self.no_page.as_ref().map(|(why, _)| why.as_str()) != why {
-            self.no_page = why.map(|why| (why.to_owned(), false));
+            // The driver can have said so first.
+            let closed = self.loads.closed.take();
+            self.no_page = why.map(|why| (why.to_owned(), closed.as_deref() == Some(why)));
             cx.notify();
         }
     }
@@ -1281,7 +1285,7 @@ impl WatchWindow {
         match notice {
             Notice::Control => self.error_closed = true,
             Notice::Load => {
-                self.loads.reset();
+                self.loads.closed = self.loads.error.take();
                 if let Some((_, closed)) = &mut self.no_page {
                     *closed = true;
                 }

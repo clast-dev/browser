@@ -2210,6 +2210,17 @@ mod tests {
         assert_eq!(says(&mut window).as_deref(), Some(why));
         fails(&mut window, None);
         assert_eq!(says(&mut window), None);
+        // The driver said so first, and the person closed that.
+        window.view.update(window.cx, |view, cx| {
+            let page = view.page.clone().unwrap();
+            page.update(cx, |page, cx| {
+                let load = page.loads.next();
+                page.loads.failed(&(load, why.into()));
+                page.close_notice(crate::watch_window::Notice::Load, cx);
+            });
+        });
+        fails(&mut window, Some(why));
+        assert_eq!(says(&mut window), None);
     }
 
     #[gpui::test]

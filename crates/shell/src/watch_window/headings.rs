@@ -20,6 +20,8 @@ pub(super) struct Headings {
     entered: HashMap<String, Entered>,
     /// Why a tab has no page of where it last set out for, for the person.
     failed: HashMap<String, String>,
+    /// How many times each tab set out, by id.
+    loads: HashMap<String, u64>,
 }
 
 struct Entered {
@@ -82,6 +84,7 @@ impl Headings {
                 }
                 self.started.insert(tab.clone(), url.clone());
                 self.failed.remove(tab);
+                *self.loads.entry(tab.clone()).or_default() += 1;
             }
             Event::NavigationCommitted { tab, .. } | Event::NavigationFailed { tab, .. } => {
                 let ahead = |entered: &Entered| entered.way == Way::Ahead;
@@ -100,14 +103,20 @@ impl Headings {
                 self.started.remove(tab);
                 self.entered.remove(tab);
                 self.failed.remove(tab);
+                self.loads.remove(tab);
             }
             _ => {}
         }
     }
 
-    /// `tab` did not get the page of `url`. It can have gone on since.
-    pub fn fail(&mut self, tab: &Tab, url: &str, why: String) {
-        if self.started(tab) == Some(url) {
+    /// The load of `tab` that is on, for [`Self::fail`].
+    pub fn load(&self, tab: &Tab) -> Option<u64> {
+        self.loads.get(&tab.0).copied()
+    }
+
+    /// `load` of `tab` ended without its page. The tab can have gone on since.
+    pub fn fail(&mut self, tab: &Tab, load: u64, why: String) {
+        if self.load(tab) == Some(load) {
             self.failed.insert(tab.0.clone(), why);
         }
     }
@@ -169,6 +178,23 @@ mod tests {
 
     const ONE: &str = "https://one.test/";
     const TWO: &str = "https://two.test/";
+
+    #[test]
+    fn a_reason_counts_for_its_own_load_alone() {
+        let tab = Tab("t1".into());
+        let mut headings = Headings::of(&[("t1", ONE)]);
+        let first = headings.load(&tab).unwrap();
+        // The same address again.
+        let (id, url) = (tab.0.clone(), ONE.to_owned());
+        headings.follow(&Event::NavigationStarted { tab: id, url });
+        let second = headings.load(&tab).unwrap();
+        headings.fail(&tab, second, "refused".into());
+        headings.fail(&tab, first, "reset".into());
+        assert_eq!(headings.failed(&tab), Some("refused"));
+        let (id, url) = (tab.0.clone(), TWO.to_owned());
+        headings.follow(&Event::NavigationStarted { tab: id, url });
+        assert_eq!(headings.failed(&tab), None);
+    }
 
     #[test]
     fn an_address_counts_until_its_own_page_came_or_did_not() {

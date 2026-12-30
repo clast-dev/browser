@@ -4,8 +4,8 @@
 use std::time::Duration;
 
 use clast_browser_sdk::{
-    AnyEndpoint, Client, DialogKind, DriveInput, Error, ErrorCode, NetworkFilter, Press, Tab,
-    Watch, WatchFrame, WatchedDialogState,
+    AnyEndpoint, Client, DialogKind, DriveInput, Error, ErrorCode, NetworkFilter, NetworkRequest,
+    Press, Tab, Watch, WatchFrame, WatchedDialogState,
 };
 use tokio::time::{Instant, timeout};
 
@@ -671,13 +671,28 @@ pub async fn failed_load(
     url: &str,
 ) -> Result<Option<String>, Error> {
     let documents = NetworkFilter {
-        failed_only: true,
         resource_type: Some("document"),
         ..NetworkFilter::default()
     };
     let log = client.inspect().network(tab, documents).await?;
-    let reason = (log.requests.into_iter().rev()).find_map(|request| request.failure);
-    Ok(reason.map(|reason| no_page(url, &reason)))
+    Ok(failure_of(&log.requests, url).map(|reason| no_page(url, reason)))
+}
+
+/// How the last load of `url` failed. The frames of a page load documents,
+/// too.
+fn failure_of<'a>(requests: &'a [NetworkRequest], url: &str) -> Option<&'a str> {
+    // The log has no fragments.
+    let asked = url.split('#').next();
+    let mut newest = requests.iter().rev();
+    let load = newest.find(|request| Some(request.url.as_str()) == asked)?;
+    // A redirect goes on as one more request with the same id.
+    let mut hops = requests.iter().rev();
+    let last = hops.find(|request| request.id == load.id)?;
+    match last.failure.as_deref() {
+        // An error without a page of its own.
+        None if last.status >= Some(400) => Some("net::ERR_HTTP_RESPONSE_CODE_FAILURE"),
+        failure => failure,
+    }
 }
 
 fn no_page(url: &str, reason: &str) -> String {
@@ -706,6 +721,47 @@ fn host(url: &str) -> String {
 mod tests {
     use super::*;
     use clast_browser_sdk::ErrorBody;
+
+    #[test]
+    fn a_failed_load_is_told_from_those_of_frames_and_of_earlier_pages() {
+        let request = |id: &str, url: &str, status, failure: Option<&str>| NetworkRequest {
+            id: id.into(),
+            method: "GET".into(),
+            url: url.into(),
+            resource_type: "Document".into(),
+            status,
+            mime_type: None,
+            failure: failure.map(str::to_owned),
+            script: None,
+            messages: None,
+        };
+        let (page, reset) = ("http://a.test/", Some("net::ERR_CONNECTION_RESET"));
+        let refused = Some("net::ERR_CONNECTION_REFUSED");
+        let frame = request("3", "http://frame.test/", None, reset);
+        let failed = [
+            request("1", page, None, reset),
+            request("2", page, None, refused),
+            frame.clone(),
+        ];
+        assert_eq!(failure_of(&failed, "http://a.test/#top"), refused);
+        assert_eq!(failure_of(&failed, "http://other.test/"), None);
+        let sent_on = [
+            request("2", page, Some(302), None),
+            request("2", "http://b.test/", None, refused),
+            frame,
+        ];
+        assert_eq!(failure_of(&sent_on, page), refused);
+        let empty = [
+            request("1", page, None, refused),
+            request("2", page, Some(500), None),
+        ];
+        let status = Some("net::ERR_HTTP_RESPONSE_CODE_FAILURE");
+        assert_eq!(failure_of(&empty, page), status);
+        assert_eq!(
+            failure_of(&[request("1", page, Some(200), None)], page),
+            None
+        );
+    }
 
     #[test]
     fn a_failed_load_names_the_host_and_the_reason() {

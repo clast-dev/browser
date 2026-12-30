@@ -1264,7 +1264,7 @@ async fn run(
     let mut shown = Frame::default();
     let mut headings = Headings::default();
     let mut empty = EmptyTabs::default();
-    let mut reasons = JoinSet::<(Tab, String, Option<String>)>::new();
+    let mut reasons = JoinSet::<(Tab, u64, Option<String>)>::new();
     let open = reopen(&mut session, last, saver, asked, meanwhile).await?;
     let Some(open) = open else { return Ok(()) };
     let reopened: HashMap<_, _> = (open.iter())
@@ -1358,8 +1358,8 @@ async fn run(
                 }
             }
             Some(reason) = reasons.join_next() => {
-                if let Ok((tab, url, Some(why))) = reason {
-                    headings.fail(&tab, &url, why);
+                if let Ok((tab, load, Some(why))) = reason {
+                    headings.fail(&tab, load, why);
                 }
             }
             event = session.recv() => {
@@ -1383,8 +1383,12 @@ async fn run(
                     }
                     Event::NavigationCommitted { tab, url } if is_error_page(url) => {
                         let tab = Tab(tab.clone());
-                        if let Some(url) = headings.started(&tab) {
-                            reasons.spawn(reason(person.clone(), tab.clone(), url.to_owned()));
+                        if let (Some(url), Some(load)) = (headings.started(&tab), headings.load(&tab)) {
+                            let (person, url) = (person.clone(), url.to_owned());
+                            reasons.spawn(async move {
+                                let why = reason(&person, &tab, &url).await;
+                                (tab, load, why)
+                            });
                         }
                     }
                     Event::TabClosed { tab } => {
@@ -1418,15 +1422,14 @@ async fn run(
 }
 
 /// Why `tab` has no page of `url`.
-async fn reason(person: Endpoint, tab: Tab, url: String) -> (Tab, String, Option<String>) {
+async fn reason(person: &Endpoint, tab: &Tab, url: &str) -> Option<String> {
     let asks = async {
         let token = person.person_token().await?;
         let mut client = Client::connect(&person.socket, &token).await?;
-        failed_load(&mut client, &tab, &url).await
+        failed_load(&mut client, tab, url).await
     };
     let why = timeout(RELEASED_WITHIN, asks).await;
-    let why = why.ok().and_then(Result::ok).flatten();
-    (tab, url, why)
+    why.ok().and_then(Result::ok).flatten()
 }
 
 /// Whether the person asked for `tab` behind the shown one. One that the
