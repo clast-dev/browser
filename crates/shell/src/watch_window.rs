@@ -44,7 +44,6 @@ mod history;
 mod leave;
 mod notes;
 mod own;
-mod page_picture;
 mod popup;
 mod saved_tabs;
 mod screens;
@@ -63,7 +62,6 @@ use files::Files;
 use leave::{Target, UNSAVED_CLIP};
 use notes::Notes;
 use own::OwnDriver;
-use page_picture::{page_picture, with_edge};
 use session_tabs::{SessionTab, ended_notice, poll_tabs};
 
 use clast_browser_kit::tab_control::sdk::{DialogDriver, Watched};
@@ -76,7 +74,7 @@ use crate::ui::recording::{RecordingFailed, RecordingView};
 use crate::ui::servers::{Chosen, ServerId, ServerTab, Servers, app_servers};
 use crate::ui::settings::agents::agent_apps;
 use crate::ui::sidebar::Selected;
-use crate::ui::{self, RAW_KEYS, ShellAssets, scrollbar, theme};
+use crate::ui::{self, RAW_KEYS, ShellAssets, picture, scrollbar, theme};
 use crate::watched_input::dialogs::{
     DialogInput, DialogKey, LineEdit, Prompt, dialog_key, dialog_labels, dialog_message,
     dialog_origin, prompt_for,
@@ -466,7 +464,7 @@ impl Link {
 
 #[derive(Clone)]
 struct Frame {
-    /// From [`with_edge`].
+    /// From [`picture::with_edge`].
     image: Arc<RenderImage>,
     css: [f64; 2],
     /// Counts the tab's documents.
@@ -511,7 +509,7 @@ async fn read_frames(
                     .css_size
                     .unwrap_or([f64::from(size.width.0), f64::from(size.height.0)]);
                 let frame = Frame {
-                    image: with_edge(&image),
+                    image: picture::with_edge(&image),
                     css,
                     revision: frame.revision,
                     url: frame.url.unwrap_or_default(),
@@ -771,6 +769,15 @@ struct WatchWindow {
     /// How often it was given that size again.
     layouts: u32,
     layout: Option<Task<()>>,
+}
+
+/// The page, drawn where `point_on_frame` looks for it.
+fn page_picture(page: Arc<RenderImage>) -> gpui::Div {
+    picture::picture(page)
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
 }
 
 impl WatchWindow {
