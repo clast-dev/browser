@@ -1,6 +1,7 @@
-//! What is at the top beside the sidebar in every window: the strip over a
-//! page or a screen, and the buttons that send the page back, forward and
-//! around again. The window adds what it has for the tab on show.
+//! What the windows share at the top beside the sidebar: the strip over a
+//! screen, on a Mac over the page too, and the buttons that send the page
+//! back, forward and around again. On Linux and Windows the page's toolbar
+//! has rows of its own, as it can need two.
 
 use gpui::{ElementId, Styled};
 use gpui_component::{
