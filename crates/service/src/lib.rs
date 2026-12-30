@@ -923,10 +923,16 @@ impl<C> WorkspaceEntry<C> {
         tab: &str,
     ) -> Result<tokio::sync::OwnedMutexGuard<()>, ErrorBody> {
         let guard = self.holds.gate(tab).lock_owned().await;
-        // A takeover that finished while this waited.
-        self.leases.check(conn, tab)?;
+        self.check_lease(conn, tab)?;
         self.check_input(conn, tab)?;
         Ok(guard)
+    }
+
+    /// Fails under the tab's gate when another connection holds the tab, or
+    /// had it while the running call waited.
+    fn check_lease(&self, conn: u64, tab: &str) -> Result<(), ErrorBody> {
+        self.leases.check(conn, tab)?;
+        clast_browser_engine::may_start().map_err(error)
     }
 
     /// Fails when `conn`'s input to `tab` is refused before dispatch: a
@@ -4679,7 +4685,7 @@ impl Service {
                     if mutates {
                         let now = || ws.leases.arrive(conn, &client);
                         let mut arrived = dispatched.arrived.unwrap_or_else(now);
-                        if let Err(e) = ws.leases.check_since(conn, &client, arrived) {
+                        if ws.leases.check_since(conn, &client, arrived).is_err() {
                             // A tab that closed by itself, or while it was
                             // being taken, leaves its lease behind.
                             // `list_tabs` drops targets that are gone, as
@@ -4687,9 +4693,11 @@ impl Service {
                             let open = context.list_tabs().await;
                             let gone = open.is_ok_and(|tabs| tabs.iter().all(|(t, _)| t.0 != id));
                             if !gone {
-                                // The hand-back can come during the list.
+                                // The hand-back can come during the list, or
+                                // a close, which ends the lease's record.
                                 let now = ws.leases.check_since(conn, &client, arrived);
-                                return (Err(now.err().unwrap_or(e)), restarted);
+                                let closed = || error(EngineError::UnknownTab(client.clone()));
+                                return (Err(now.err().unwrap_or_else(closed)), restarted);
                             }
                             ws.leases.remove(&client);
                             arrived = now();
@@ -5471,7 +5479,7 @@ impl Service {
                 let tab = TabId(tab);
                 let gate = entry.holds.gate(&client);
                 let _gate = gate.lock().await;
-                entry.leases.check(conn, &client)?;
+                entry.check_lease(conn, &client)?;
                 let timeout =
                     Duration::from_millis(timeout_ms.unwrap_or(PAGE_SCRIPT_DEFAULT_TIMEOUT_MS));
                 let call = ws.run_page_script(&tab, &source.0, timeout);
@@ -5891,11 +5899,7 @@ impl Service {
             }
             Op::KeyDown { tab, key } => {
                 let client = client_tab(tab.clone(), epoch);
-                let gate = entry.holds.gate(&client);
-                let _gate = gate.lock().await;
-                // A takeover or pick that finished while this waited.
-                entry.leases.check(conn, &client)?;
-                entry.check_input(conn, &client)?;
+                let _gate = entry.input_gate(conn, &client).await?;
                 let held = entry.holds.claim(conn, &client, &key)?;
                 if let Err(e) = ws.key_down(&TabId(tab), &held).await {
                     entry.holds.forget(&client, &held);
@@ -5906,10 +5910,7 @@ impl Service {
             }
             Op::KeyUp { tab, key } => {
                 let client = client_tab(tab.clone(), epoch);
-                let gate = entry.holds.gate(&client);
-                let _gate = gate.lock().await;
-                entry.leases.check(conn, &client)?;
-                entry.check_input(conn, &client)?;
+                let _gate = entry.input_gate(conn, &client).await?;
                 let held = entry.holds.find(conn, &client, &key)?;
                 ws.key_up(&TabId(tab), &held).await.map_err(fail)?;
                 entry.holds.forget(&client, &held);
@@ -6146,8 +6147,7 @@ impl Service {
                 let _stopping = goes_ahead.then(|| entry.holds.gestures.stop(&client));
                 let gate = entry.holds.gate(&client);
                 let _gate = gate.lock().await;
-                // A takeover that finished while this waited.
-                entry.leases.check(conn, &client)?;
+                entry.check_lease(conn, &client)?;
                 // A running pick refuses a second start, as the engine
                 // would, before anyone's keys are released.
                 if entry.events.pickers.is_armed(&client) {
@@ -6185,7 +6185,7 @@ impl Service {
                 // this one ends is not disarmed with it.
                 let gate = entry.holds.gate(&client);
                 let _gate = gate.lock().await;
-                entry.leases.check(conn, &client)?;
+                entry.check_lease(conn, &client)?;
                 cancel_pick(entry, ws.as_ref(), &TabId(tab), &client)
                     .await
                     .map_err(fail)?;

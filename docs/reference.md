@@ -3307,9 +3307,10 @@ connection that took it. While it lasts:
   another call during the takeover stops at step 1. A call already
   running when the tab is taken finishes, and the hand-back waits for it;
   only a drag stops early ([Pointer](#pointer), `interrupted`). A page load,
-  `stop` or `close_tab` that still waits, as behind another call in the tab,
-  has not started and gets `under_human_control`, also when the person handed
-  the tab back before it could start. One that the service already sent to the
+  `stop`, `close_tab` or input that still waits, as behind another call in the
+  tab or for the person's answer to a login fill, has not started and gets
+  `under_human_control`, also when the person handed the tab back before it
+  could start. One that the service already sent to the
   Mac app for a WebKit tab still runs. The error's message says whether to wait
   for `handed_back` or that the person has already handed the tab back.
   A leased tab whose browser exited answers `unknown_tab` like any other.
