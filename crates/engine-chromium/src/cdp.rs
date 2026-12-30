@@ -1472,6 +1472,7 @@ fn spawn_with_pipes(
             Ok(())
         });
     }
+    clast_browser_os::process::ready_to_fork();
     cmd.spawn()
 }
 

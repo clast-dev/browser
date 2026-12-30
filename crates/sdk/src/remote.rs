@@ -313,6 +313,8 @@ impl RemoteEndpoint {
                 _ => Ok(()),
             });
         }
+        #[cfg(unix)]
+        clast_browser_os::process::ready_to_fork();
         command.spawn().map_err(|e| Error::Remote {
             reason: RemoteFailure::Ssh,
             message: format!(
