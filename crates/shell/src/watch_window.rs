@@ -716,6 +716,12 @@ struct WatchWindow {
     /// The popup shown last, which never opens again.
     last_popup: Option<u64>,
     loads: Loads,
+    /// Why the person's tab has no page, whoever sent it there.
+    no_page: Option<String>,
+    /// That was so before they last sent the tab somewhere.
+    no_page_before: bool,
+    /// They closed that, and the list of their tabs has yet to hear of it.
+    load_closed: bool,
     /// The document the last press or key was for, and a popup it opens.
     input_revision: Cell<u64>,
     page_bounds: Cell<Bounds<Pixels>>,
@@ -818,6 +824,9 @@ impl WatchWindow {
             popup: None,
             last_popup: None,
             loads: Loads::default(),
+            no_page: None,
+            no_page_before: false,
+            load_closed: false,
             input_revision: Cell::default(),
             page_bounds: Cell::default(),
             copies_pending: 0,
@@ -906,6 +915,15 @@ impl WatchWindow {
         cx.notify();
     }
 
+    /// The person's tab has no page because of `why`, or it has one.
+    fn has_no_page(&mut self, why: Option<&str>, cx: &mut Context<Self>) {
+        if self.no_page.as_deref() != why {
+            self.no_page = why.map(str::to_owned);
+            self.no_page_before = false;
+            cx.notify();
+        }
+    }
+
     /// The address of the page on show.
     fn address(&self) -> &str {
         self.frame.as_ref().map_or("", |frame| frame.url.as_str())
@@ -946,6 +964,7 @@ impl WatchWindow {
 
     fn send_load(&mut self, input: DriveInput) {
         let id = self.loads.next();
+        self.no_page_before = true;
         self.send.send(Command::Load { id, input }).ok();
     }
 
@@ -1235,12 +1254,19 @@ impl WatchWindow {
             };
         }
         let error = self.control.error.as_deref();
+        let (no_page, driver) = (self.no_page.as_deref(), self.loads.error());
+        let load = match self.no_page_before {
+            // The tab did not even set out.
+            true => driver.or(no_page),
+            // It names the server that a redirect led to.
+            false => no_page.or(driver),
+        };
         let right_click = self.control.right_click_notice
             && !self.control.right_click
             && !self.right_click_closed;
         [
             (Notice::Control, error.filter(|_| !self.error_closed)),
-            (Notice::Load, self.loads.error()),
+            (Notice::Load, load),
             (Notice::Stay, self.stay_notice),
             (Notice::Recording, self.recording_error.as_deref()),
             (Notice::Notes, self.notes.error.as_deref()),
@@ -1266,7 +1292,12 @@ impl WatchWindow {
     fn close_notice(&mut self, notice: Notice, cx: &mut Context<Self>) {
         match notice {
             Notice::Control => self.error_closed = true,
-            Notice::Load => self.loads.reset(),
+            Notice::Load => {
+                // The driver can have yet to say the same.
+                self.loads.next();
+                self.no_page = None;
+                self.load_closed = true;
+            }
             Notice::Stay => self.clear_stay_notice(),
             Notice::Recording => self.recording_error = None,
             Notice::Notes => self.notes.error = None,

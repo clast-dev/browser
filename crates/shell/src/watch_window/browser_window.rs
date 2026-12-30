@@ -756,6 +756,10 @@ impl BrowserWindow {
             // Back at the start page, which covers the tab's page.
             self.focus_address(false, window, cx);
         }
+        if let Some(page) = self.page.clone() {
+            let why = self.own.read(cx).failure().map(str::to_owned);
+            page.update(cx, |page, cx| page.has_no_page(why.as_deref(), cx));
+        }
         self.at_home = self.shows_home(cx);
         self.sync_home(cx);
         self.refresh_suggestions(SuggestionUpdate::Refresh, cx);
@@ -835,7 +839,13 @@ impl BrowserWindow {
         link.own = Some(own::Unsent::after(before));
         let area = self.area.get();
         let page = cx.new(|cx| WatchWindow::own(link, tab, area, load, window, cx));
-        cx.observe_in(&page, window, |view, _, window, cx| {
+        cx.observe_in(&page, window, |view, page, window, cx| {
+            let tab = page.update(cx, |page, _| {
+                std::mem::take(&mut page.load_closed).then(|| page.tab.clone())
+            });
+            if let Some(tab) = tab {
+                view.own.update(cx, |own, _| own.dismiss(&tab));
+            }
             view.follow_composition(window, cx);
             cx.notify();
         })
@@ -2236,6 +2246,122 @@ mod tests {
             frame.tabs.tab_mut("t0").unwrap().loading = false;
         });
         assert_eq!(state(&mut window), Some("Loaded"), "after a reload");
+    }
+
+    #[gpui::test]
+    fn a_tab_without_its_page_says_why_until_the_person_closes_that(cx: &mut TestAppContext) {
+        let mut window = open(cx, &[ONE, TWO]);
+        let why = "one.test refused the connection.";
+        let says = |window: &mut Opened| {
+            window.view.read_with(window.cx, |view, cx| {
+                let page = view.page.as_ref().unwrap().read(cx);
+                page.notice().map(|(_, why)| why.into_owned())
+            })
+        };
+        let fails = |window: &mut Opened, why: Option<&str>| {
+            let why = why.map(str::to_owned);
+            window.change(|frame| frame.tabs.tab_mut("t0").unwrap().navigation_error = why);
+        };
+        let select = |window: &mut Opened, id: &str| {
+            window.change(|frame| assert!(frame.tabs.select(&Tab(id.into()))));
+        };
+        // The reason comes after the failure.
+        fails(&mut window, Some("Page did not load"));
+        assert_eq!(says(&mut window), None);
+        fails(&mut window, Some(why));
+        assert_eq!(says(&mut window).as_deref(), Some(why));
+        // The browser refuses the next address, and the error page stays.
+        let page = window
+            .view
+            .read_with(window.cx, |view, _| view.page.clone());
+        page.unwrap().update(window.cx, |page, _| {
+            page.send_load(DriveInput::Navigate { url: "x:".into() });
+            page.loads.failed(&(page.loads.count, "Refused.".into()));
+        });
+        assert_eq!(says(&mut window).as_deref(), Some("Refused."));
+        select(&mut window, "t1");
+        assert_eq!(says(&mut window), None, "another tab");
+        select(&mut window, "t0");
+        assert_eq!(says(&mut window).as_deref(), Some(why));
+        let closes = |window: &mut Opened, meanwhile: fn(&mut WatchWindow)| {
+            window.view.update(window.cx, |view, cx| {
+                let page = view.page.clone().unwrap();
+                page.update(cx, |page, cx| {
+                    meanwhile(page);
+                    page.close_notice(crate::watch_window::Notice::Load, cx);
+                });
+            });
+            window.cx.run_until_parked();
+        };
+        closes(&mut window, |_| {});
+        window.change(|_| {});
+        assert_eq!(says(&mut window), None, "it stays closed");
+        select(&mut window, "t1");
+        select(&mut window, "t0");
+        assert_eq!(says(&mut window), None, "also after another tab");
+        // The tab goes somewhere else, and there it fails again.
+        let own = window.view.read_with(window.cx, |view, _| view.own.clone());
+        own.update(window.cx, |own, cx| own.starts("t0", ONE, cx));
+        window.change(|frame| frame.tabs.tab_mut("t0").unwrap().loading = true);
+        assert_eq!(says(&mut window), None, "it loads");
+        window.change(|frame| frame.tabs.tab_mut("t0").unwrap().loading = false);
+        assert_eq!(says(&mut window).as_deref(), Some(why));
+        fails(&mut window, None);
+        assert_eq!(says(&mut window), None);
+        // The driver says so first, and the person closes that.
+        own.update(window.cx, |own, cx| own.starts("t0", ONE, cx));
+        closes(&mut window, |page| {
+            let load = page.loads.next();
+            page.loads.failed(&(load, "The same.".into()));
+        });
+        fails(&mut window, Some(why));
+        assert_eq!(says(&mut window), None);
+        // Or it says so only after they closed the reason.
+        own.update(window.cx, |own, cx| own.starts("t0", ONE, cx));
+        window.change(|_| {});
+        assert_eq!(says(&mut window).as_deref(), Some(why));
+        let page = window
+            .view
+            .read_with(window.cx, |view, _| view.page.clone());
+        let load = page.unwrap().update(window.cx, |page, _| page.loads.next());
+        closes(&mut window, |_| {});
+        let page = window
+            .view
+            .read_with(window.cx, |view, _| view.page.clone());
+        page.unwrap().update(window.cx, |page, _| {
+            page.loads.failed(&(load, "The same.".into()));
+        });
+        assert_eq!(says(&mut window), None, "it stays closed");
+    }
+
+    #[gpui::test]
+    fn a_tab_that_fails_while_another_is_on_show_says_why_later(cx: &mut TestAppContext) {
+        let mut window = open(cx, &[ONE, TWO]);
+        window.enter("three.test");
+        window.cx.simulate_keystrokes("enter");
+        window.change(|frame| assert!(frame.tabs.select(&Tab("t1".into()))));
+        let own = window.view.read_with(window.cx, |view, _| view.own.clone());
+        let departing = own.read_with(window.cx, |own, _| own.departing());
+        assert_eq!(departing, ["t0"], "it goes there meanwhile");
+        let why = "three.test refused the connection.";
+        own.update(window.cx, |own, cx| {
+            own.starts("t0", "https://three.test/", cx)
+        });
+        window.change(|frame| {
+            let row = frame.tabs.tab_mut("t0").unwrap();
+            row.url = "https://three.test/".into();
+            row.navigation_error = Some(why.into());
+        });
+        window.change(|frame| assert!(frame.tabs.select(&Tab("t0".into()))));
+        let page = window
+            .view
+            .read_with(window.cx, |view, _| view.page.clone());
+        let page = page.unwrap();
+        let says = page.read_with(window.cx, |page, _| {
+            page.notice().map(|(_, why)| why.into_owned())
+        });
+        assert_eq!(says.as_deref(), Some(why));
+        assert_eq!(window.address(), "https://three.test/");
     }
 
     #[gpui::test]
