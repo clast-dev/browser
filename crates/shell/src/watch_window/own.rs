@@ -65,18 +65,19 @@ static WORKERS: LazyLock<watch::Sender<()>> = LazyLock::new(watch::Sender::defau
 /// Held from before a workspace is made until [`WORKSPACES`] has it.
 static MAKING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// Whether `session` holds the person's own tabs. A restarted service gives
-/// the id to another session, made at another time.
+/// Whether this app made `session` for the person's own tabs. A restarted
+/// service gives the id to another session, made at another time.
 fn is_own(session: &SessionInfo) -> bool {
     let own = WORKSPACES.lock().unwrap_or_else(PoisonError::into_inner);
     own.iter().any(|own| is(session, own))
 }
 
-/// `listed` without the person's own workspaces, also one that was made just
-/// before the service listed them.
+/// `listed` without the person's own workspaces, also those of another copy
+/// of the app. A service from before `person` does not name them: then only
+/// this app's go, also one that was made just before the service listed them.
 pub(super) async fn agents_only(mut listed: Vec<SessionInfo>) -> Vec<SessionInfo> {
     drop(timeout(END_WITHIN, MAKING.lock()).await);
-    listed.retain(|session| !is_own(session));
+    listed.retain(|session| !session.person && !is_own(session));
     listed
 }
 
@@ -2030,6 +2031,23 @@ pub(super) mod tests {
         }
 
         #[tokio::test]
+        async fn a_second_window_lists_the_agents_session_alone() {
+            let (_daemon, endpoint) = daemon::start().await;
+            let own = Worker::start(&endpoint).await.workspace.id;
+            let mut owner = endpoint.for_person().await.unwrap();
+            let options = WorkspaceOptions::new(WorkspaceEngine::Chromium);
+            let agents = owner.create_workspace_on(options).await.unwrap();
+            let lists = async || {
+                let listed = agents_only(endpoint.list_sessions().await.unwrap()).await;
+                listed.into_iter().map(|open| open.id).collect::<Vec<_>>()
+            };
+            assert_eq!(lists().await, [agents.workspace.clone()]);
+            // A window of its own process.
+            forget(&endpoint, &own).await;
+            assert_eq!(lists().await, [agents.workspace.clone()]);
+        }
+
+        #[tokio::test]
         async fn a_page_follows_its_area_while_the_person_has_it_and_then_closes() {
             let (_daemon, endpoint) = daemon::start().await;
             let mut worker = Worker::start(&endpoint).await;
@@ -3006,7 +3024,8 @@ pub(super) mod tests {
             sessions.into_iter().find(|open| open.id == id)
         }
 
-        /// Whether the session list has it.
+        /// Whether the session list has it, from a service that does not say
+        /// which are the person's.
         async fn is_listed(endpoint: &Endpoint, id: &str) -> bool {
             let open = find(endpoint, id).await;
             open.is_some_and(|open| !is_own(&open))
