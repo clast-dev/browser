@@ -809,6 +809,11 @@ impl HostedViews {
             // Cleanup can outlive the service's wait. The tab queue keeps it
             // ahead of any later set on this layer.
             HostOp::ClearOverlay { .. } => self.answer(call, sender, close).await,
+            // The service keeps a close that it sent until this answer.
+            HostOp::CloseTab if call.expired() => {
+                let late = EngineError::HostUnavailable("the call expired before it ran".into());
+                sender.reply(call.id, 0, Err(error_body(late))).await
+            }
             _ if call.expired() => Ok(()),
             HostOp::Stop => self.answer_stop(call, sender).await,
             HostOp::CloseTab => self.answer_close(call, sender).await,

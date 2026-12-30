@@ -2131,6 +2131,18 @@ async fn a_close_ends_a_load_that_hangs(
     closed_meanwhile(navigation.await.unwrap());
     closed_meanwhile(waiting);
 
+    // The step of a workflow.
+    let tab = clients.app.open_tab(Some(FIRST)).await.unwrap();
+    let (listener, url) = slow_page().await;
+    let steps = serde_json::json!([{ "step": "navigate", "url": url }]);
+    let steps: Vec<Step> = serde_json::from_value(steps).unwrap();
+    let (report, ()) = tokio::join!(peer.automation().workflow(&tab, steps), async {
+        let held = held_request(&listener, "the workflow").await;
+        close_during_a_load(clients, &tab, held).await;
+    });
+    let failed = report.unwrap().failed.unwrap();
+    assert_eq!(failed.error.message, "the tab closed during the call");
+
     // The person's own load.
     let (listener, url) = slow_page().await;
     let tab = clients.app.open_tab(Some(FIRST)).await.unwrap();
@@ -2165,6 +2177,13 @@ async fn a_close_ends_a_load_that_hangs(
     });
     let tab = tab.unwrap();
     host.sleep(&tab).await.unwrap();
+    // A call from before the service knows is refused instead of waking it.
+    eventually(async {
+        while clients.agent.usage().await.unwrap().unloaded_tabs != 1 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
     let (woken, ()) = tokio::join!(peer.snapshot(&tab), async {
         let held = held_request(&listener, "the tab that wakes").await;
         close_during_a_load(clients, &tab, held).await;

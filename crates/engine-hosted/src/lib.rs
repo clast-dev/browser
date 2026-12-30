@@ -1088,7 +1088,7 @@ impl Shared {
     }
 
     /// Has the host close `tab`, whose open was sent and lost its caller, so
-    /// that nobody knows its id. Whether the tab can go: only a host that runs
+    /// that nobody knows its id or whether it has its view back. Whether the tab can go: only a host that runs
     /// a tab's calls in their order, or ends the open for the close, is sure to
     /// keep no view, and a host that is gone took it along.
     fn close_unheard(self: &Arc<Self>, st: &mut State, tab: &TabId) -> bool {
@@ -1123,6 +1123,12 @@ impl Shared {
         tab: &TabId,
         mut op: wire::HostOp,
     ) -> Result<Queued> {
+        // The host could open it after the close.
+        let closing =
+            |p: &Pending| p.closes && p.tab == *tab && matches!(p.waiter, Waiter::Caller(_));
+        if matches!(op, wire::HostOp::OpenTab { .. }) && st.pending.values().any(closing) {
+            return Err(EngineError::Busy("the tab is closing".into()));
+        }
         let mutates = op.mutates();
         let state = st.tab(tab)?;
         let (host_revision, epoch) = (state.host_revision, state.ref_epoch);
@@ -1672,17 +1678,17 @@ impl Drop for Forget<'_> {
         }
         // A tab that the host was told to close goes with its answer.
         let closes = |p: &Pending| p.closes && p.claim.written();
-        if st.pending.get(&self.id).is_some_and(closes) {
+        if st.pending.get(&self.id).is_some_and(closes)
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            runtime.spawn(forget_late(self.shared.clone(), self.id));
             return;
         }
         let unanswered = st.pending.remove(&self.id);
         let Some(tab) = &self.opens else {
             // The tab has no view yet, and the next call opens another one.
-            if let Some(reopen) = unanswered.filter(|p| p.opens && p.claim.written())
-                && let Ok(close) =
-                    (self.shared).enqueue(&mut st, &reopen.tab, wire::HostOp::CloseTab)
-            {
-                st.send_at_once(close.id).waiter = Waiter::Cleanup;
+            if let Some(reopen) = unanswered.filter(|p| p.opens && p.claim.written()) {
+                self.shared.close_unheard(&mut st, &reopen.tab);
             }
             return;
         };
@@ -1693,6 +1699,12 @@ impl Drop for Forget<'_> {
             self.shared.remove_tab(&mut st, tab, CloseReason::Unknown);
         }
     }
+}
+
+/// Forgets call `id`, whose caller gave up, if the host never answers it.
+async fn forget_late(shared: Arc<Shared>, id: u64) {
+    tokio::time::sleep(shared.timing.deadline).await;
+    shared.lock().pending.remove(&id);
 }
 
 /// After a missed deadline: the host gets the grace period to say anything,
@@ -4002,7 +4014,7 @@ mod tests {
     /// #818: the host may get the view after the tab is gone.
     #[tokio::test]
     async fn a_tab_that_is_opening_again_is_closed_at_its_host() {
-        for (order, gives_up) in [("", false), ("", true), ("tab_order", false)] {
+        for order in ["", "tab_order", "close_ends_load"] {
             let ctx = Arc::new(HostedContext::new(Timing::default()));
             ctx.restore([("http://a/".to_owned(), "A".to_owned())]);
             let names = ["open", "navigate", order].map(String::from);
@@ -4018,10 +4030,6 @@ mod tests {
             let (navigate, _) = navigating(&ctx, &tab);
             let (open, op) = written(&mut host).await.unwrap();
             assert!(matches!(op, wire::HostOp::OpenTab { .. }), "{op:?}");
-            if gives_up {
-                navigate.abort();
-                assert!(navigate.await.unwrap_err().is_cancelled());
-            }
             let closing = tokio::spawn({
                 let (ctx, tab) = (ctx.clone(), tab.clone());
                 async move { ctx.close_tab(&tab).await }
@@ -4031,6 +4039,7 @@ mod tests {
             host.reply(close, 0, done());
             host.reply(open, 0, failed(wire::ErrorCode::UnknownTab));
             closing.await.unwrap().unwrap();
+            assert!(navigate.await.unwrap().is_err());
             assert!(ctx.list_tabs().await.unwrap().is_empty());
         }
     }
@@ -4055,7 +4064,7 @@ mod tests {
         let (first, _) = written(&mut host).await.unwrap();
         navigate.abort();
         assert!(navigate.await.unwrap_err().is_cancelled());
-        let _reading = snapshotting(&ctx, &tab);
+        let reading = snapshotting(&ctx, &tab);
         let (ends, op) = written(&mut host).await.unwrap();
         assert_eq!(op, wire::HostOp::CloseTab);
         let (second, op) = written(&mut host).await.unwrap();
@@ -4076,10 +4085,35 @@ mod tests {
         assert_eq!(op, wire::HostOp::CloseTab);
         closing.abort();
         assert!(closing.await.unwrap_err().is_cancelled());
+        // No view may come after the close.
+        reading.abort();
+        let _ = reading.await;
+        let refused = ctx.snapshot(&tab).await;
+        assert!(matches!(refused, Err(EngineError::Busy(_))), "{refused:?}");
         host.reply(close, 0, done());
         host.reply(second, 0, gone(wire::ErrorCode::UnknownTab));
         assert!(ctx.list_tabs().await.unwrap().is_empty());
+        // That of the second open, which nobody waits for either.
+        let (_, op) = written(&mut host).await.unwrap();
+        assert_eq!(op, wire::HostOp::CloseTab);
         assert!(ctx.shared.lock().pending.is_empty());
+    }
+
+    /// A close that the host never answers is forgotten in the end.
+    #[tokio::test]
+    async fn a_close_nobody_waits_for_is_kept_for_its_answer_only_so_long() {
+        let (ctx, mut host, tab) = with_tab(timing(300, 5_000)).await;
+        let closing = tokio::spawn({
+            let (ctx, tab) = (ctx.clone(), tab.clone());
+            async move { ctx.close_tab(&tab).await }
+        });
+        written(&mut host).await.unwrap();
+        closing.abort();
+        assert!(closing.await.unwrap_err().is_cancelled());
+        assert_eq!(ctx.shared.lock().pending.len(), 1);
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(ctx.shared.lock().pending.is_empty());
+        assert_eq!(ctx.list_tabs().await.unwrap().len(), 1);
     }
 
     #[tokio::test]

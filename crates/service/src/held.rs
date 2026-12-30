@@ -44,6 +44,8 @@ pub(crate) async fn page<C: Context>(
     Ok(())
 }
 
+pub(crate) const TAB_CLOSED: &str = "the tab closed during the call";
+
 /// The same for the error `e` of a call on a tab, which can name an address or
 /// an element of the page. When what to hide is not known, why is all the error
 /// says next to its code.
@@ -77,7 +79,7 @@ pub(crate) async fn error<C: Context>(
             secrets::hide_error(&passwords, known, &mut e);
             join(&read, by_app, [&mut e.message]);
         }
-        Err(EngineError::UnknownTab(_)) => e.message = "the tab closed during the call".into(),
+        Err(EngineError::UnknownTab(_)) => e.message = TAB_CLOSED.into(),
         Err(gone) => e.message = crate::error(gone).message,
     }
     e
