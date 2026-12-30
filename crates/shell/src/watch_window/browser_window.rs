@@ -686,6 +686,9 @@ impl BrowserWindow {
         {
             // What the person typed for the new tab meanwhile stays.
             let replaces = switched && arrival.is_none() && !drafted;
+            // Nor does the end of the service take it away.
+            let ended = !self.own.read(cx).is_started();
+            let replaces = replaces && !(ended && self.address.read(cx).is_edited(cx));
             if replaces || self.address_waits.is_none() {
                 self.address.update(cx, |view, cx| {
                     view.sync(url, replaces, true, window, cx);
@@ -3946,6 +3949,29 @@ mod tests {
         assert!(window.cx.debug_bounds("notice").is_some(), "it says why");
         window.cx.simulate_keystrokes("enter");
         assert!(started(window.cx), "and is the person's to send again");
+    }
+
+    #[gpui::test]
+    fn what_the_person_types_stays_when_the_service_stops(cx: &mut TestAppContext) {
+        let mut window = open(cx, &[ONE]);
+        let own = window.view.read_with(window.cx, |view, _| view.own.clone());
+        window.enter("two.test");
+        own.update(window.cx, |own, cx| own.stop(cx));
+        window.cx.run_until_parked();
+        assert_eq!(window.address(), "two.test");
+        window.cx.simulate_keystrokes("enter");
+        assert!(own.read_with(window.cx, |own, _| own.is_started()));
+        assert_eq!(window.address(), "two.test");
+    }
+
+    #[gpui::test]
+    fn the_address_of_a_page_goes_when_the_service_stops(cx: &mut TestAppContext) {
+        let mut window = open(cx, &[ONE]);
+        assert_eq!(window.address(), ONE);
+        let own = window.view.read_with(window.cx, |view, _| view.own.clone());
+        own.update(window.cx, |own, cx| own.stop(cx));
+        window.cx.run_until_parked();
+        assert_eq!(window.address(), "");
     }
 
     /// A press on `selector` that ends after `meanwhile`.
