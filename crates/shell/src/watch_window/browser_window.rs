@@ -3065,6 +3065,18 @@ mod tests {
             }
             assert_ne!(state(&mut window), Some("Loading"));
         }
+        // The browser refuses it, and no load starts.
+        let mut window = open(cx, &["about:blank"]);
+        window.enter("two.test/a");
+        window.cx.simulate_keystrokes("enter");
+        window.view.update(window.cx, |view, cx| {
+            let page = view.page.clone().unwrap();
+            page.update(cx, |page, _| {
+                page.loads.asked = None;
+                page.loads.failed(&(page.loads.count, "Refused.".into()));
+            });
+            assert_eq!(view.load_state(cx), Some("Failed"));
+        });
     }
 
     #[gpui::test]
@@ -4358,6 +4370,10 @@ mod tests {
             view.go(navigate(TWO), window, cx);
         });
         assert_eq!(sent_to(&mut sent), [navigate(TWO)], "it goes on");
+        click_undrawn(&mut window, "toolbar-Stop", |view, window, cx| {
+            view.go(navigate(ONE), window, cx);
+        });
+        assert_eq!(sent_to(&mut sent), [navigate(ONE)], "so does the next");
         ends(&mut window);
         let (send, mut sent) = mpsc::unbounded_channel();
         click_undrawn(&mut window, "toolbar-Reload", |view, window, cx| {

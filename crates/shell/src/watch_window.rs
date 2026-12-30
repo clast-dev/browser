@@ -1606,9 +1606,8 @@ impl WatchWindow {
             control.dialog.as_ref(),
             control.driving && self.ended.is_none(),
         );
-        if self.loads.asked == Some(control.answered_load) {
-            self.loads.asked = None;
-        }
+        // A Stop answers for what it stopped, too.
+        self.loads.asked = (self.loads.asked).filter(|id| *id > control.answered_load);
         if !control.driving || control.dialog.is_some() {
             self.loads.reset();
         } else if let Some(failure) = &control.load_failure
@@ -3223,6 +3222,14 @@ mod tests {
             });
         }
         assert_eq!(stops(cx), 0, "it came, or nothing did");
+        view.update_in(cx, |view, window, cx| {
+            let sent = go(view, cx);
+            view.send_load(DriveInput::Stop);
+            let mut control = view.control.clone();
+            control.answered_load = sent + 1;
+            view.update_control(control, window);
+            assert!(!view.is_loading(), "the answer to Stop alone was seen");
+        });
     }
 
     #[gpui::test]

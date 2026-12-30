@@ -100,23 +100,17 @@ impl BrowserWindow {
                 Travel::Stop => DriveInput::Stop,
             };
             let label = travel.label();
-            let id = self.id_here(label, cx);
+            let id = self.travel_id(travel, cx);
             let button = travel
                 .button(id.clone(), self.can_go(&input, cx))
                 .tooltip(label)
                 .on_click(cx.listener(move |view, click: &ClickEvent, window, cx| {
-                    let ends_a_new_load = match travel {
-                        // The person sent the page somewhere since the press.
-                        Travel::Reload => view.loads(cx),
-                        // The second press of a double click on Reload.
-                        Travel::Stop => click.click_count() > 1,
-                        Travel::Back | Travel::Forward => false,
-                    };
-                    if ends_a_new_load {
+                    // The second press of a double click on Reload.
+                    if input == DriveInput::Stop && click.click_count() > 1 {
                         return;
                     }
                     // Another tab can be on show since the last drawing.
-                    if view.id_here(label, cx) == id {
+                    if view.travel_id(travel, cx) == id {
                         view.travel(input.clone(), window, cx);
                     }
                 }));
@@ -125,6 +119,19 @@ impl BrowserWindow {
                 .debug_selector(move || format!("toolbar-{label}"))
                 .child(button)
         })
+    }
+
+    /// As [`Self::id_here`]. A press that began before the person sent the
+    /// page somewhere neither reloads nor stops that.
+    fn travel_id(&self, travel: Travel, cx: &gpui::App) -> SharedString {
+        let page = self.agent().or(self.page.as_ref());
+        let sent = page.map_or(0, |page| page.read(cx).loads.count);
+        match travel {
+            Travel::Back | Travel::Forward => self.id_here(travel.label(), cx),
+            Travel::Reload | Travel::Stop => {
+                self.id_here(&format!("{}-{sent}", travel.label()), cx)
+            }
+        }
     }
 
     /// The id of a button for the tab on show: a press that began on another
@@ -142,9 +149,12 @@ impl BrowserWindow {
         if let Some(page) = self.agent() {
             return page.read(cx).is_loading();
         }
-        let asked = (self.page.as_ref()).is_some_and(|page| page.read(cx).is_asked_to_load());
+        let page = self.page.as_ref().map(|page| page.read(cx));
+        let asked = page.is_some_and(WatchWindow::is_asked_to_load);
+        // A blank tab whose first load did not even start stays blank.
+        let refused = page.is_some_and(|page| page.loads.error().is_some());
         let row = self.own.read(cx).frame().active();
-        asked || self.leaving != Leaving::No || row.is_some_and(|row| row.loading)
+        asked || self.leaving != Leaving::No && !refused || row.is_some_and(|row| row.loading)
     }
 
     /// The word beside the address.
