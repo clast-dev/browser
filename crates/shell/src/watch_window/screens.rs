@@ -201,7 +201,7 @@ impl BrowserWindow {
         let tab = match arrival {
             // The one it was for, unless that did not open.
             Some(Some(tab)) if typed.expecting => Some(tab),
-            _ => typed.tab,
+            _ => typed.tab.map(|tab| self.own.read(cx).current(&tab)),
         };
         // Another tab has an address of its own.
         let comes = match &self.wanted {
@@ -248,7 +248,9 @@ impl BrowserWindow {
             prefix,
             text,
             // One on its way back is not on show yet.
-            tab: self.drafted.as_ref().or(self.shown.as_ref()).cloned(),
+            tab: (self.drafted.as_ref().or(self.shown.as_ref()))
+                .or(self.wanted.as_ref())
+                .cloned(),
             expecting: self.expecting,
         })
     }

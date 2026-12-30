@@ -174,8 +174,8 @@ pub(super) struct Saver {
     /// last of them, or without one when they go.
     ask: Option<(Instant, Option<Tab>)>,
     failed: bool,
-    /// Why the last write failed, unless the one before did too.
-    problem: Option<String>,
+    /// Why writes fail since the last one, or that they work again.
+    news: Option<Option<String>>,
 }
 
 impl Saver {
@@ -192,7 +192,7 @@ impl Saver {
             held_shown: None,
             ask: None,
             failed: false,
-            problem: None,
+            news: None,
         }
     }
 
@@ -219,9 +219,14 @@ impl Saver {
 
     /// The person closes `tab`: it does not come back, whatever happens next.
     pub fn close(&mut self, tab: &Tab, frame: &Frame, started: &HashMap<String, String>) {
-        self.closed.insert(tab.0.clone());
+        self.closes(tab);
         self.note(frame, started);
         self.write();
+    }
+
+    /// The same for one that the file does not have.
+    pub fn closes(&mut self, tab: &Tab) {
+        self.closed.insert(tab.0.clone());
     }
 
     /// `tab` stays open after all.
@@ -229,9 +234,13 @@ impl Saver {
         self.closed.remove(&tab.0);
     }
 
-    /// The person closes a tab of the list on disk before it is open.
+    /// The person closes a tab that is not open yet, or no longer: one of the
+    /// list on disk or of the service.
     pub fn forget(&mut self, tab: &Tab) {
-        self.next.remove(&tab.0);
+        match is_saved(tab) {
+            true => self.next.remove(&tab.0),
+            false => self.next.remove(&id_of(self.workspace, &tab.0)),
+        }
         self.write();
     }
 
@@ -290,22 +299,24 @@ impl Saver {
         match self.next.write(dir) {
             Ok(()) => {
                 self.written.clone_from(&self.next);
-                self.failed = false;
+                if std::mem::take(&mut self.failed) {
+                    self.news = Some(None);
+                }
             }
             Err(error) => {
                 let why = unsaved(&error);
                 eprintln!("{why}");
                 if !std::mem::replace(&mut self.failed, true) {
-                    self.problem = Some(why);
+                    self.news = Some(Some(why));
                 }
                 self.due = Some(Instant::now() + AGAIN);
             }
         }
     }
 
-    /// What the person has to hear about the list, once.
-    pub fn take_problem(&mut self) -> Option<String> {
-        self.problem.take()
+    /// Why the list cannot be saved, or that it can again, once.
+    pub fn take_news(&mut self) -> Option<Option<String>> {
+        self.news.take()
     }
 }
 
@@ -500,7 +511,7 @@ mod tests {
         saver.note(&open, &HashMap::new());
         for first in [true, false] {
             saver.write();
-            assert_eq!(saver.take_problem().is_some(), first);
+            assert_eq!(saver.take_news().is_some(), first);
             assert!(saver.due.is_some());
         }
         std::fs::create_dir(&state).unwrap();
@@ -508,5 +519,6 @@ mod tests {
         assert_eq!(saver.tick(), None);
         assert_eq!(SavedTabs::read(&state).tabs.len(), 1);
         assert!(saver.due.is_none());
+        assert_eq!(saver.take_news(), Some(None), "it works again");
     }
 }

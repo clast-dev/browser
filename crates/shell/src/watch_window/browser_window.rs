@@ -576,6 +576,9 @@ impl BrowserWindow {
             // meanwhile stays.
             let current = own.current(wanted);
             if current != *wanted {
+                if self.drafted.as_ref() == Some(wanted) {
+                    self.drafted = Some(current.clone());
+                }
                 let address = self.address.read(cx);
                 if address.is_edited(cx) && address.has_focus(window, cx) {
                     self.drafted = Some(current.clone());
@@ -2448,6 +2451,13 @@ mod tests {
         });
     }
 
+    fn reopen(own: &Entity<OwnTabs>, window: &mut Opened, tabs: &[(&str, &str)], shown: &str) {
+        for step in 0..4 {
+            own.update(window.cx, |own, cx| own.reopens(step, tabs, shown, cx));
+            window.cx.run_until_parked();
+        }
+    }
+
     fn row_urls(own: &Entity<OwnTabs>, window: &mut Opened) -> Vec<String> {
         own.read_with(window.cx, |own, _| {
             own.rows().iter().map(|row| row.url.clone()).collect()
@@ -2469,8 +2479,7 @@ mod tests {
         assert!(window.shows_home(), "until they are open");
 
         let tabs = [("t0", ONE), ("t1", TWO)];
-        own.update(window.cx, |own, cx| own.reopens(&tabs, "t1", cx));
-        window.cx.run_until_parked();
+        reopen(&own, &mut window, &tabs, "t1");
         assert!(!window.shows_home() && window.page_has_keys());
         assert_eq!((window.address(), window.loads()), (TWO.into(), 1));
         let sleeps = |window: &mut Opened, id: &str| {
@@ -2502,12 +2511,24 @@ mod tests {
         }
         // The worker had shown the first one already.
         let tabs = [("t0", ONE), ("t1", TWO)];
-        own.update(window.cx, |own, cx| own.reopens(&tabs, "t0", cx));
-        window.cx.run_until_parked();
+        reopen(&own, &mut window, &tabs, "t0");
         assert!(!window.has_page(), "the second one comes");
         window.change(|frame| assert!(frame.tabs.select(&Tab("t1".into()))));
         assert_eq!((window.address(), window.loads()), (TWO.into(), 1));
         assert!(own.read_with(window.cx, |own, _| own.sleeps(&Tab("t0".into()))));
+    }
+
+    #[gpui::test]
+    fn settings_keep_what_is_typed_while_the_tabs_open(cx: &mut TestAppContext) {
+        let (mut window, own) = stopped(cx, &[ONE, TWO]);
+        window.cx.simulate_keystrokes("ctrl-tab ctrl-l");
+        window.cx.simulate_input("three");
+        window.cx.simulate_keystrokes("ctrl-,");
+        assert_eq!(window.screen(), "settings");
+        reopen(&own, &mut window, &[("t0", ONE), ("t1", TWO)], "t0");
+        window.cx.simulate_keystrokes("ctrl-,");
+        assert_eq!((window.screen(), window.loads()), ("", 1));
+        assert_eq!(window.address(), "three");
     }
 
     #[gpui::test]
@@ -2516,8 +2537,7 @@ mod tests {
         window.cx.simulate_keystrokes("ctrl-tab ctrl-l");
         window.cx.simulate_input("thr");
         let tabs = [("t0", ONE), ("t1", TWO)];
-        own.update(window.cx, |own, cx| own.reopens(&tabs, "t0", cx));
-        window.cx.run_until_parked();
+        reopen(&own, &mut window, &tabs, "t0");
         assert_eq!(window.loads(), 1, "its page loads behind it");
         window.cx.simulate_input("ee.test");
         assert_eq!(window.address(), "three.test");
@@ -2544,8 +2564,7 @@ mod tests {
         window.cx.simulate_keystrokes("ctrl-t");
         assert!(own.read_with(window.cx, |own, _| own.is_started() && own.is_opening()));
         let tabs = [("t0", ONE), ("t1", TWO)];
-        own.update(window.cx, |own, cx| own.reopens(&tabs, "t1", cx));
-        window.cx.run_until_parked();
+        reopen(&own, &mut window, &tabs, "t1");
         assert!(window.shows_home() && !window.has_page(), "for the new one");
         window.open_arrives("t2");
         assert!(window.shows_home());

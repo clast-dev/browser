@@ -123,7 +123,8 @@ Ctrl+Tab goes to the one you saw last. A tab comes back with its address and
 title only. Its history, what you typed into a form and where you had scrolled do
 not come back. Neither does a blank tab, one whose address is longer than 8 KB,
 or a download that still ran. What changed in the last second before a crash can
-be missing.
+be missing, and a tab that its page closed by itself less than 10 seconds before
+the end can come back.
 
 What you signed in to stays: a site knows you again the next time you open it.
 As in other browsers, a site that asks to be remembered only until the browser

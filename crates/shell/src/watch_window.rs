@@ -104,8 +104,9 @@ const ENDS_SOON: &str = "This session is about to end. Undo in the sidebar keeps
 /// This many frames in a row that do not decode end the watch.
 const MAX_BAD_FRAMES: usize = 10;
 /// How long an exit waits for what gives the notes' grants back, which can be
-/// waiting for a pick itself.
-const EXIT_WAIT: Duration = PICK_WAIT.saturating_add(Duration::from_secs(1));
+/// waiting for a pick itself, and for a close of a tab from the last time,
+/// which can be waiting for its list.
+const EXIT_WAIT: Duration = PICK_WAIT.saturating_add(Duration::from_secs(3));
 
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
