@@ -8510,6 +8510,7 @@ impl Service {
                     open_tabs: tabs.open().to_vec(),
                     space: w.space.clone(),
                     private_test: w.private_test,
+                    person: w.person,
                 }
             })
             .collect();

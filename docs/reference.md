@@ -3844,6 +3844,10 @@ Windows does. It answers like `create_workspace`, with these differences:
   when its service was killed. The first call that needs a page waits up to 20 s
   for the last browser to go.
 - It needs no place under the [limits](#limits-on-sessions-and-memory).
+- `list_sessions` marks it `person` (#1137), because it is no agent's session.
+  The window on Linux and Windows leaves it out of **Agent sessions** on this
+  computer, whichever copy of the app made it. A service from before that does
+  not mark it.
 
 `start_load` with the host token (SDK `client.browser().start_load(..)`) sends a
 tab to an address, as [`drive`](#driving-a-watched-tab) with `navigate` does, but takes

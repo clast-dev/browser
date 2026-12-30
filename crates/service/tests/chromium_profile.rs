@@ -393,6 +393,14 @@ async fn no_agent_gets_into_the_persons_workspace() {
         assert_eq!(refused, Some(ErrorCode::Forbidden));
     }
 
+    // Whoever lists the sessions can tell it from an agent's.
+    let _agent = service.workspace().await;
+    let sessions = owner.browser().list_sessions().await.unwrap();
+    assert_eq!(sessions.len(), 2);
+    for open in sessions {
+        assert_eq!(open.person, open.id == grant.workspace, "{open:?}");
+    }
+
     // Another copy of the app neither takes the tabs nor ends them.
     let second = owner.browser().create_person_workspace().await;
     assert_eq!(second.err().and_then(code), Some(ErrorCode::Busy));

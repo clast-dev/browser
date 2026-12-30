@@ -29,7 +29,7 @@ use objc2_app_kit::{
     NSEventType, NSFloatingWindowLevel, NSImage, NSMenu, NSMenuItem, NSPasteboard,
     NSPasteboardItem, NSPasteboardTypeString, NSPasteboardWriting, NSScreen, NSView, NSWindow,
 };
-use objc2_foundation::{NSArray, NSError, NSPoint, NSRect, NSSize, NSString};
+use objc2_foundation::{NSArray, NSError, NSPoint, NSRange, NSRect, NSSize, NSString};
 use objc2_web_kit::{WKSnapshotConfiguration, WKWebView};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
@@ -1281,6 +1281,12 @@ async fn native_picker_queues_a_note_and_draws_its_marker(
         clipboard.write("Check the counter heading");
         key(&native, "v", 9, NSEventModifierFlags::Command);
     }
+    let field = field_editor(&native).unwrap();
+    field.setSelectedRange(NSRange::new(5, 0));
+    let picked = picking(cx);
+    watched_notes::click_beside_the_field(cx, window, &chrome).await;
+    assert_eq!(picking(cx), picked, "a click on the editor picks nothing");
+    watched_notes::refused_add_goes_on(cx, &native).await;
     let first = picking(cx).unwrap();
     let pick_shortcut = || {
         let event = key_event(
@@ -1380,7 +1386,7 @@ async fn native_picker_queues_a_note_and_draws_its_marker(
     })
     .await;
     wait_for_next_frame(cx, window).await;
-    key(&native, "\r", 36, NSEventModifierFlags::Command);
+    watched_notes::add_and_type_on(&native);
     wait_for(cx, "the note is queued in the panel", |cx| {
         cx.read_entity(shell, |shell, _| {
             let note = shell.frame().notes().items().first()?;

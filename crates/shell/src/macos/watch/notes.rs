@@ -399,7 +399,16 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> bool {
         if self.watched_notes().is_none() {
-            return self.send(Action::Notes(action), cx);
+            let adding = match &action {
+                NotesAction::Queue { tab, .. } => Some(tab.0.clone()),
+                _ => None,
+            };
+            let sent = self.send(Action::Notes(action), cx);
+            let editor = adding.and_then(|tab| self.note_editors.get_mut(&tab));
+            if let Some(editor) = editor.filter(|_| sent) {
+                editor.settle(true);
+            }
+            return sent;
         }
         let arming = action.picks();
         if !self.run_notes(arming, cx) {
@@ -420,7 +429,7 @@ impl Shell {
         let editor = notes.tab.as_ref();
         let editor = editor.and_then(|tab| notes.editors.get_mut(&tab.0));
         if let Some(editor) = editor.filter(|_| settles) {
-            editor.settled = true;
+            editor.settle(true);
             notes.adding = words;
         }
         self.error = None;
@@ -504,15 +513,18 @@ impl Shell {
         }
         let unanswered = done == Done::Ended;
         let adding = notes.adding.take_if(|_| unanswered || done == Done::Add);
-        if let Some(words) = adding.filter(|_| unanswered || error.is_some()) {
-            if gone {
+        if gone {
+            if let Some(words) = adding.filter(|_| unanswered || error.is_some()) {
                 self.unfinished.lose(Words {
                     unanswered,
                     ..words
                 });
-            } else if let Some(editor) = notes.editors.get_mut(id) {
-                editor.settled = false;
             }
+        } else if (done == Done::Add || error.is_some())
+            && notes.adding.is_none()
+            && let Some(editor) = notes.editors.get_mut(id)
+        {
+            editor.settle(false);
         }
         // Drafts of an earlier watch, in its first frame, are not new.
         let connected = notes.frame.active().is_some();
@@ -748,12 +760,16 @@ mod tests {
         )]
     }
 
-    fn drafted(tab: &str) -> Notes {
+    fn with_status(tab: &str, status: clast_browser_sdk::NoteStatus) -> Notes {
         let mut frame = noted(tab);
         let mut notes = frame.notes().items().to_vec();
-        notes[0].status = clast_browser_sdk::NoteStatus::Draft;
+        notes[0].status = status;
         frame.notes = NotesFrame::for_panel_test(notes, None);
         frame
+    }
+
+    fn drafted(tab: &str) -> Notes {
+        with_status(tab, clast_browser_sdk::NoteStatus::Draft)
     }
 
     fn unread(tab: &str) -> Notes {
@@ -833,6 +849,41 @@ mod tests {
                 let ended = update(Notes::default(), None, Done::Ended);
                 shell.watched_notes_update(&slot, ended, cx);
                 assert_eq!(lost(shell), unsaved());
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn a_reply_whose_notes_ended_leaves_its_words(cx: &mut TestAppContext) {
+        let (window, _ends) = shell(cx);
+        let slot = window
+            .update(cx, |shell, window, cx| {
+                shell.select_personal(Tab("t1".into()), window, cx);
+                shell.notes_visible = true;
+                let slot = shell.watching.as_ref().unwrap().slot.clone();
+                let tab = shell.notes_tab().unwrap();
+                let answered = with_status(&tab.0, clast_browser_sdk::NoteStatus::Answered);
+                shell.watched_notes_update(&slot, update(answered, None, Done::Other), cx);
+                slot
+            })
+            .unwrap();
+        let mut panel = VisualTestContext::from_window(window.into(), cx);
+        panel.run_until_parked();
+        let reply = panel.debug_bounds("note-reply-n1").expect("Reply");
+        panel.simulate_click(reply.center(), Modifiers::none());
+        panel.run_until_parked();
+        panel.simulate_input("Darker still");
+        panel.run_until_parked();
+        window
+            .update(cx, |shell, _, cx| {
+                let ended = update(Notes::default(), None, Done::Ended);
+                shell.watched_notes_update(&slot, ended, cx);
+                assert_eq!(
+                    lost(shell),
+                    [format!(
+                        "Your reply to a note on {PAGE} was not sent: Darker still"
+                    )]
+                );
             })
             .unwrap();
     }

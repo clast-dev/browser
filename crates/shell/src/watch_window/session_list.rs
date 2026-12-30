@@ -115,7 +115,7 @@ async fn serve_sessions(
         .await;
         wait = next_poll(wait, matches!(listed, Ok(Ok(_))));
         let listing = match listed {
-            Ok(Ok(sessions)) => Ok(own::agents_only(sessions).await),
+            Ok(Ok(sessions)) => Ok(own::agents_only(&endpoint, sessions).await),
             Ok(Err(error)) => {
                 client = None;
                 Err(failure(&error, &endpoint))

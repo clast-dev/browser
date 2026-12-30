@@ -121,7 +121,7 @@ async fn read_sessions(endpoint: Endpoint, events: mpsc::UnboundedSender<Event>)
             .ok()
             .and_then(Result::ok);
         let sessions = match sessions {
-            Some(sessions) => Some(super::own::agents_only(sessions).await),
+            Some(sessions) => Some(super::own::agents_only(&endpoint, sessions).await),
             None => None,
         };
         if events.send(Event::Sessions(sessions)).is_err() {

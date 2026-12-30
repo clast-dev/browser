@@ -66,18 +66,29 @@ static WORKERS: LazyLock<watch::Sender<()>> = LazyLock::new(watch::Sender::defau
 /// Held from before a workspace is made until [`WORKSPACES`] has it.
 static MAKING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// Whether `session` holds the person's own tabs. A restarted service gives
-/// the id to another session, made at another time.
+/// Whether this app made `session` for the person's own tabs. A restarted
+/// service gives the id to another session, made at another time.
 fn is_own(session: &SessionInfo) -> bool {
     let own = WORKSPACES.lock().unwrap_or_else(PoisonError::into_inner);
     own.iter().any(|own| is(session, own))
 }
 
-/// `listed` without the person's own workspaces, also one that was made just
-/// before the service listed them.
-pub(super) async fn agents_only(mut listed: Vec<SessionInfo>) -> Vec<SessionInfo> {
+/// `listed` without the person's own workspaces, also those of another copy
+/// of the app. A service from before `person` does not name them: then only
+/// this app's go, also one that was made just before the service listed them.
+///
+/// The other copy can crash while this one runs. Its tabs would go on where
+/// nobody sees them, so this ends them, as the next app does at its start.
+pub(super) async fn agents_only(
+    endpoint: &Endpoint,
+    mut listed: Vec<SessionInfo>,
+) -> Vec<SessionInfo> {
     drop(timeout(END_WITHIN, MAKING.lock()).await);
-    listed.retain(|session| !is_own(session));
+    if let Some((left, _kept)) = crashed(endpoint, &listed) {
+        // When this fails, the next list tries again.
+        timeout(END_WITHIN, end(endpoint, &left)).await.ok();
+    }
+    listed.retain(|session| !session.person && !is_own(session));
     listed
 }
 
@@ -156,14 +167,32 @@ impl Kept {
     }
 }
 
-/// Ends the tabs of an app that crashed: they would show as an agent's session.
+/// The file, when an app left it and none runs.
+fn left_behind(endpoint: &Endpoint) -> Option<Kept> {
+    let dir = endpoint.state_dir.as_ref()?;
+    if !dir.join(Kept::FILE).exists() {
+        return None;
+    }
+    Kept::take(dir).ok()?
+}
+
+/// Ends the tabs of an app that crashed: they would go on where nobody sees
+/// them, or show as an agent's session when the service is an older one.
 pub(super) async fn end_leftover(endpoint: Endpoint) {
-    if let Some(dir) = &endpoint.state_dir
-        && dir.join(Kept::FILE).exists()
-        && let Ok(Some(mut kept)) = Kept::take(dir)
-    {
+    if let Some(mut kept) = left_behind(&endpoint) {
         kept.end(&endpoint).await;
     }
+}
+
+/// The one of the `listed` workspaces that an app left when it crashed, and
+/// the file, so that no app starts meanwhile.
+fn crashed(endpoint: &Endpoint, listed: &[SessionInfo]) -> Option<(SessionKey, Kept)> {
+    let runs = |open: &&SessionInfo| open.person && open.state != SessionState::Ending;
+    listed.iter().find(runs)?;
+    let mut kept = left_behind(endpoint)?;
+    let left = kept.read()?;
+    let found = listed.iter().filter(runs).any(|open| is(open, &left));
+    found.then_some((left, kept))
 }
 
 /// Waits until no worker runs.
@@ -2051,6 +2080,51 @@ pub(super) mod tests {
         }
 
         #[tokio::test]
+        async fn a_second_window_lists_the_agents_session_alone() {
+            let (_daemon, endpoint) = daemon::start().await;
+            let own = Worker::start(&endpoint).await;
+            let id = own.workspace.id.clone();
+            let mut owner = endpoint.for_person().await.unwrap();
+            let options = WorkspaceOptions::new(WorkspaceEngine::Chromium);
+            let agents = owner.create_workspace_on(options).await.unwrap().workspace;
+            let lists = async || {
+                let listed = endpoint.list_sessions().await.unwrap();
+                let listed = agents_only(&endpoint, listed).await;
+                listed.into_iter().map(|open| open.id).collect::<Vec<_>>()
+            };
+            assert_eq!(lists().await, [agents.as_str()]);
+            // A window in another process, which did not make it.
+            forget(&endpoint, &id).await;
+            assert_eq!(lists().await, [agents.as_str()]);
+            assert!(!ends(&endpoint, &id).await, "its app still runs");
+
+            own.running.abort();
+            own.running.await.unwrap_err();
+            let dir = tempfile::tempdir().unwrap();
+            let fails = Endpoint {
+                socket: dir.path().join("browser.sock"),
+                ..endpoint.clone()
+            };
+            let server = clast_browser_os::local::listen(&fails.socket).unwrap();
+            let asked = tokio::spawn(async move { server.accept().await.map(drop) });
+            let listed = endpoint.list_sessions().await.unwrap();
+            lock_is_free(&endpoint).await;
+            agents_only(&fails, listed).await;
+            let asked = timeout(Duration::from_secs(5), asked).await;
+            asked.expect("it tried").unwrap().unwrap();
+            assert!(!ends(&endpoint, &id).await, "it did not get through");
+            let ended = async {
+                while !ends(&endpoint, &id).await {
+                    assert_eq!(lists().await, [agents.as_str()]);
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            };
+            let ended = timeout(Duration::from_secs(10), ended).await;
+            ended.expect("nobody else ends them");
+            assert!(!ends(&endpoint, &agents).await);
+        }
+
+        #[tokio::test]
         async fn a_page_follows_its_area_while_the_person_has_it_and_then_closes() {
             let (_daemon, endpoint) = daemon::start().await;
             let mut worker = Worker::start(&endpoint).await;
@@ -3027,7 +3101,8 @@ pub(super) mod tests {
             sessions.into_iter().find(|open| open.id == id)
         }
 
-        /// Whether the session list has it.
+        /// Whether the session list has it, from a service that does not say
+        /// which are the person's.
         async fn is_listed(endpoint: &Endpoint, id: &str) -> bool {
             let open = find(endpoint, id).await;
             open.is_some_and(|open| !is_own(&open))
