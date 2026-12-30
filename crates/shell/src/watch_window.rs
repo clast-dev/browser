@@ -13,8 +13,8 @@ use std::{
 };
 
 use clast_browser_sdk::{
-    AnyEndpoint, Client, DRIVE_KEYS, DialogKind, DriveInput, Endpoint, Error, FrameFormat,
-    LocalEndpoint, Press, RemoteEndpoint, Tab,
+    AnyEndpoint, Client, DRIVE_KEYS, DialogKind, DriveInput, Endpoint, Error, ErrorCode,
+    FrameFormat, LocalEndpoint, Press, RemoteEndpoint, Tab,
 };
 use gpui::{
     AnyView, App, Bounds, ClipboardItem, Context, CursorStyle, DispatchPhase, Edges,
@@ -1022,9 +1022,8 @@ impl WatchWindow {
         });
     }
 
-    /// Which browser it is. And a notification and the command line
-    /// know only the session's id, while the list marks the session by when it
-    /// was made, too.
+    /// Which browser it is. And the command line knows only the session's id,
+    /// while the list marks the session by when it was made, too.
     fn learn_session(&self, cx: &mut Context<Self>) {
         let Some(endpoint) = self.link.here().cloned() else {
             return;
@@ -1042,7 +1041,9 @@ impl WatchWindow {
                 let sessions = match listed.await {
                     Ok(Ok(Ok(sessions))) => sessions,
                     // The id of another one by now: the watch ends.
-                    Ok(Ok(Err(error))) if error.code().is_some() => return,
+                    Ok(Ok(Err(error))) if error.code() == Some(ErrorCode::UnknownSession) => {
+                        return;
+                    }
                     _ => {
                         cx.background_executor().timer(Duration::from_secs(2)).await;
                         continue;

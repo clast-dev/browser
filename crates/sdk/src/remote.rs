@@ -235,7 +235,8 @@ impl RemoteEndpoint {
     async fn with_session(&self, connected: MultiplexClient) -> Result<Client> {
         let mut client = Client::multiplexed(connected);
         if let Some((id, created_ms)) = &self.session {
-            find_session(&mut client, id, |made| made == *created_ms).await?;
+            let list = client.browser().list_sessions().await?;
+            find_session(&list, id, |made| made == *created_ms)?;
         }
         Ok(client)
     }

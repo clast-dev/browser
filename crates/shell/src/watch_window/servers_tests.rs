@@ -920,7 +920,7 @@ fn is_untouched(second: &mut Machine, service: &Restarts) {
     let asked = service.asked();
     // What the window lists, and what it asks of a service as such.
     let of_a_tab = |op: &&String| {
-        ["watch", "drive", "session_tabs"]
+        ["watch", "drive", "session_tabs", "grant"]
             .iter()
             .any(|of| op.contains(of))
     };
@@ -944,18 +944,26 @@ fn a_restart_after_the_first_look_leads_to_no_other_session(cx: &mut TestAppCont
 fn restarts_after_a_look(known: bool, cx: &mut TestAppContext) {
     let (first, mut second, service, mut person) = restarts(cx);
     let listed = (first.runtime).block_on(first.browser.endpoint.list_sessions());
+    let made = listed.unwrap()[0].created_ms;
     let link = Link::new(
         &service.endpoint,
         &first.browser.session,
-        known.then(|| listed.unwrap()[0].created_ms),
+        known.then_some(made),
         person.runtime.handle().clone(),
         person.cx.update(|_, cx| cx.svg_renderer()),
     );
+    let frame = person.frame();
+    person.until("the sidebar has its own connection", |person| {
+        let sidebar = frame.read_with(person.cx, |view, _| view.sidebar.clone());
+        !sidebar
+            .read_with(person.cx, |view, cx| view.stops(cx))
+            .is_empty()
+    });
     service.restart_after_a_look();
     let tab = first.browser.tab.clone();
     person.go_to(Target::Tab(link.clone().into(), tab.clone()));
     person.until("the service restarts", |_| service.has_restarted());
-    person.until("the session is known", |_| link.created_ms().is_some());
+    person.until("the session is known", |_| link.created_ms() == Some(made));
     // What connected before that is still with the first one. Now all of it
     // connects again.
     person.go_to(Target::Home);
@@ -1035,10 +1043,12 @@ fn after_a_restart_no_part_of_the_window_takes_another_session(cx: &mut TestAppC
     person.until("its tabs go from the list", |person| {
         watched.read_with(person.cx, |view, _| view.tabs.is_none())
     });
-    // As with a click just before that.
+    // As with a click just before that, with Notes open.
     let link = watched.read_with(person.cx, |view, _| view.link.clone());
     person.go_to(Target::Tab(link.into(), Tab("t9".into())));
-    watched.update(person.cx, |view, _| {
+    watched.update_in(person.cx, |view, window, cx| {
+        assert!(view.ended.is_none());
+        view.start_notes(window, cx);
         view.send.send(Command::TakeControl).unwrap();
         view.send.send(Command::Input(CLICK)).unwrap();
     });

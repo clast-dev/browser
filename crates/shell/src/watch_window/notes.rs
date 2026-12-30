@@ -5,7 +5,7 @@
 
 use std::{cell::RefCell, future::poll_fn, rc::Rc, sync::LazyLock};
 
-use clast_browser_sdk::{Bounds, DriveInput, LocalEndpoint};
+use clast_browser_sdk::{Bounds, DriveInput};
 use gpui::{
     AnyElement, App, ClipboardItem, Context, Entity, FocusHandle, Focusable as _, Pixels,
     ScrollHandle, SharedString, Size, Subscription, Task, Window, canvas, div, prelude::*, px,
@@ -368,7 +368,7 @@ impl WatchWindow {
 
     pub(super) fn start_notes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Notes stay on the computer that has the project.
-        let Some(endpoint) = self.link.here().map(LocalEndpoint::endpoint).cloned() else {
+        let Some(endpoint) = self.link.here().cloned() else {
             return;
         };
         let running = self.notes.commands.as_ref();
@@ -386,14 +386,14 @@ impl WatchWindow {
         }
         let (commands, received) = mpsc::unbounded_channel();
         let (updates, updated) = mpsc::channel(64);
-        let worker = watched_notes::run(
-            endpoint,
-            self.link.session.clone(),
-            self.tab.clone(),
-            received,
-            updates,
-            |update| update,
-        );
+        let (session, tab) = (self.link.session.clone(), self.tab.clone());
+        let worker = async move {
+            // It goes by the id alone (#1213).
+            if endpoint.driver().await.is_ok() {
+                let service = endpoint.endpoint().clone();
+                watched_notes::run(service, session, tab, received, updates, |update| update).await;
+            }
+        };
         let worker = counted(worker, WORKERS.subscribe());
         self.link.tasks.spawn(worker);
         let updated = Rc::new(RefCell::new(updated));

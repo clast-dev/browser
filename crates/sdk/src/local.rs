@@ -58,7 +58,8 @@ impl LocalEndpoint {
 
     /// As [`Endpoint::list_sessions`].
     pub async fn list_sessions(&self) -> Result<Vec<SessionInfo>> {
-        self.driver().await?.browser().list_sessions().await
+        let mut client = self.endpoint.driver().await?;
+        self.check(&mut client).await
     }
 
     /// As [`Endpoint::session_tabs`].
@@ -74,22 +75,28 @@ impl LocalEndpoint {
     /// As [`Endpoint::driver`].
     pub async fn driver(&self) -> Result<Client> {
         let mut client = self.endpoint.driver().await?;
-        if let Some((id, made)) = &self.session {
-            let is_it = |found: u64| *made.get_or_init(|| found) == found;
-            find_session(&mut client, id, is_it).await?;
+        if self.session.is_some() {
+            self.check(&mut client).await?;
         }
         Ok(client)
     }
+
+    /// The sessions, if the only one this is for is among them.
+    async fn check(&self, client: &mut Client) -> Result<Vec<SessionInfo>> {
+        let list = client.browser().list_sessions().await?;
+        if let Some((id, made)) = &self.session {
+            find_session(&list, id, |found| *made.get_or_init(|| found) == found)?;
+        }
+        Ok(list)
+    }
 }
 
-/// Fails unless the service of `client` has the session `id` and its time is
-/// the right one.
-pub(crate) async fn find_session(
-    client: &mut Client,
+/// Fails unless `list` has the session `id` and its time is the right one.
+pub(crate) fn find_session(
+    list: &[SessionInfo],
     id: &str,
     made: impl Fn(u64) -> bool,
 ) -> Result<()> {
-    let list = client.browser().list_sessions().await?;
     match list.iter().any(|s| s.id == id && made(s.created_ms)) {
         true => Ok(()),
         false => Err(Error::Service(ErrorBody {
