@@ -1099,7 +1099,7 @@ impl FirefoxContext {
     }
 
     /// Takes away the text shown by [`COMPOSE`], if any.
-    async fn composed(&self, context: &str) {
+    pub(crate) async fn composed(&self, context: &str) {
         if let Some(document) = self.composing(context) {
             // Gone with its document otherwise. A busy frame does it later and
             // holds up no input.

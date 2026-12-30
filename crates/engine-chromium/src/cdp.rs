@@ -661,13 +661,6 @@ impl Cdp {
         on_late: Option<Late>,
         timeout: Duration,
     ) -> Reply {
-        // Before it is sent, so that the reader finds it.
-        if let Some(session) = session
-            && method.starts_with("Input.")
-            && let Some(page) = page_of(&mut lock(&self.revisions), session)
-        {
-            page.gesture.sent(method, &params);
-        }
         let waiting = self.begin(session, method, params, on_late)?;
         waiting.reply(method, timeout).await
     }
@@ -680,6 +673,13 @@ impl Cdp {
         params: Value,
         on_late: Option<Late>,
     ) -> Result<Waiting<'_>, CdpError> {
+        // Before it is sent, so that the reader finds it.
+        if let Some(session) = session
+            && method.starts_with("Input.")
+            && let Some(page) = page_of(&mut lock(&self.revisions), session)
+        {
+            page.gesture.sent(method, &params);
+        }
         let id = self.commands.next_id.fetch_add(1, Ordering::Relaxed);
         let mut msg = json!({ "id": id, "method": method, "params": params });
         if let Some(s) = session {
