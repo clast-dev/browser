@@ -1314,7 +1314,7 @@ async fn run(args: &[&str], action: Option<&str>, file: Option<&Path>) -> Result
                     } else if cfg!(target_os = "macos") {
                         "set CLAST_BROWSER_TOKEN first (eval \"$(clast-browser workspace)\"), or open the Clast Browser window to join it"
                     } else {
-                        // The window takes no joins here before #542.
+                        // The window takes no joins here.
                         "set CLAST_BROWSER_TOKEN first, for a workspace of your own: eval \"$(clast-browser workspace)\""
                     }
                     .into(),
