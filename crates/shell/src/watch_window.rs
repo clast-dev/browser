@@ -2804,17 +2804,18 @@ mod tests {
 
     use super::*;
 
-    /// Waits until nothing listens at `socket` once its listener is dropped: a
-    /// process that another test starts has a copy of the listener until it
-    /// runs its own program.
+    /// Waits until nothing listens at `socket` once its listener is dropped: on
+    /// Linux, a process that another test starts has a copy of the listener
+    /// until it runs its own program.
     pub(super) async fn stops_listening(socket: &std::path::Path) {
-        let gone = async {
-            while clast_browser_os::local::answers(socket) {
-                tokio::time::sleep(Duration::from_millis(10)).await;
+        // Few enough to fit in the listener's queue: a full one blocks.
+        for _ in 0..80 {
+            if !clast_browser_os::local::answers(socket) {
+                return;
             }
-        };
-        let gone = tokio::time::timeout(Duration::from_secs(20), gone).await;
-        gone.expect("nothing listens any more");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("something still listens at {}", socket.display());
     }
 
     /// A watched tab in the smallest window at an interface size of 150%.
