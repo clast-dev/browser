@@ -784,7 +784,7 @@ impl BrowserWindow {
             home: workspace.endpoint.clone(),
             server: None,
             session: workspace.id.clone(),
-            created_ms: None,
+            created_ms: workspace.created_ms,
             own: None,
             tasks: self.tasks.clone(),
             svg: self.svg.clone(),
@@ -4307,6 +4307,37 @@ mod tests {
         assert_eq!(window.address(), "");
         commit(&mut window, "語");
         assert_eq!(window.address(), "語");
+    }
+
+    #[gpui::test]
+    fn what_was_composed_in_the_address_goes_to_no_other_tabs(cx: &mut TestAppContext) {
+        let mut window = open(cx, &[ONE, "about:blank"]);
+        window.activate();
+        for to in ["a blank tab", "the start page", "a new tab"] {
+            window.go_to(Target::OwnTabs);
+            window.change(|frame| assert!(frame.tabs.select(&Tab("t0".into()))));
+            assert_eq!(window.address(), ONE);
+            mark_in_address(&mut window);
+            match to {
+                "a blank tab" => {
+                    window.change(|frame| assert!(frame.tabs.select(&Tab("t1".into()))));
+                }
+                "the start page" => window.go_to(Target::Home),
+                _ => window.cx.simulate_keystrokes("ctrl-t"),
+            }
+            assert_eq!(window.address(), "", "{to}");
+            commit(&mut window, "日本");
+            assert_eq!(window.address(), "", "{to}");
+            // The next one is this tab's.
+            let input = (window.view)
+                .read_with(window.cx, |view, cx| view.address.read(cx).input().clone());
+            input.update_in(window.cx, |input, window, cx| {
+                input.replace_and_mark_text_in_range(None, "ご", None, window, cx);
+            });
+            window.cx.run_until_parked();
+            commit(&mut window, "語");
+            assert_eq!(window.address(), "語", "{to}");
+        }
     }
 
     /// The person drives their own tab on show.

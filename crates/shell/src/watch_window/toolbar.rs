@@ -168,7 +168,7 @@ impl BrowserWindow {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Div {
-        let guards = self.composes_for_page(window, cx);
+        let guards = self.composes_at_address(window, cx);
         let (url, watched) = match self.agent() {
             Some(page) => {
                 let page = page.read(cx);

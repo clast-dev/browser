@@ -63,6 +63,8 @@ mod endpoint;
 pub mod host;
 #[cfg(feature = "inspect")]
 mod inspect;
+#[cfg(feature = "browser")]
+mod local;
 #[cfg(feature = "unstable-notes")]
 mod notes;
 #[cfg(feature = "overlay")]
@@ -105,6 +107,8 @@ pub use endpoint::{
 };
 #[cfg(feature = "inspect")]
 pub use inspect::Inspector;
+#[cfg(feature = "browser")]
+pub use local::LocalEndpoint;
 #[cfg(feature = "unstable-notes")]
 pub use notes::Notes;
 #[cfg(feature = "overlay")]

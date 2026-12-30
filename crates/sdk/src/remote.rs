@@ -11,10 +11,11 @@ use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
 use tokio::time::timeout;
 
+use crate::local::{LocalEndpoint, find_session};
 use crate::v4::{Pulse, refuses_v4};
 use crate::{
-    Client, Endpoint, Error, ErrorBody, ErrorCode, MultiplexClient, RemoteFailure, Result,
-    SessionInfo, Tab, TabSummary, Watch,
+    Client, Endpoint, Error, MultiplexClient, RemoteFailure, Result, SessionInfo, Tab, TabSummary,
+    Watch,
 };
 
 /// The bridge ends a connection that says nothing for `limit`, and so does
@@ -164,7 +165,7 @@ impl RemoteEndpoint {
     /// and no other: each connection this hands out has it. A service that
     /// restarted, or another one that the destination leads to by now, can
     /// have given the id to a later session; every call then fails with
-    /// [`ErrorCode::UnknownSession`].
+    /// [`UnknownSession`](crate::ErrorCode::UnknownSession).
     pub fn for_session(mut self, id: &str, created_ms: u64) -> Self {
         self.session = Some((id.to_owned(), created_ms));
         self
@@ -234,14 +235,7 @@ impl RemoteEndpoint {
     async fn with_session(&self, connected: MultiplexClient) -> Result<Client> {
         let mut client = Client::multiplexed(connected);
         if let Some((id, created_ms)) = &self.session {
-            let list = client.browser().list_sessions().await?;
-            let same = |s: &SessionInfo| s.id == *id && s.created_ms == *created_ms;
-            if !list.iter().any(same) {
-                return Err(Error::Service(ErrorBody {
-                    code: ErrorCode::UnknownSession,
-                    message: format!("session {id} ended"),
-                }));
-            }
+            find_session(&mut client, id, |made| made == *created_ms).await?;
         }
         Ok(client)
     }
@@ -555,12 +549,18 @@ impl Said {
 /// the tabs of its agents.
 #[derive(Clone, Debug)]
 pub enum AnyEndpoint {
-    Local(Endpoint),
+    Local(LocalEndpoint),
     Remote(RemoteEndpoint),
 }
 
 impl From<Endpoint> for AnyEndpoint {
     fn from(endpoint: Endpoint) -> Self {
+        Self::Local(endpoint.into())
+    }
+}
+
+impl From<LocalEndpoint> for AnyEndpoint {
+    fn from(endpoint: LocalEndpoint) -> Self {
         Self::Local(endpoint)
     }
 }

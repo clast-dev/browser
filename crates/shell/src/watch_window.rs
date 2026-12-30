@@ -13,8 +13,8 @@ use std::{
 };
 
 use clast_browser_sdk::{
-    AnyEndpoint, Client, DRIVE_KEYS, DialogKind, DriveInput, Endpoint, Error, FrameFormat, Press,
-    RemoteEndpoint, SessionInfo, Tab,
+    AnyEndpoint, Client, DRIVE_KEYS, DialogKind, DriveInput, Endpoint, Error, FrameFormat,
+    LocalEndpoint, Press, RemoteEndpoint, Tab,
 };
 use gpui::{
     AnyView, App, Bounds, ClipboardItem, Context, CursorStyle, DispatchPhase, Edges,
@@ -31,7 +31,7 @@ use gpui_component::{
     window_paddings,
 };
 use gpui_kit_assets::IconName;
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{mpsc, watch};
 use tokio::time::timeout;
 
 mod agent_files;
@@ -81,8 +81,7 @@ use crate::watched_input::dialogs::{
     dialog_origin, prompt_for,
 };
 use crate::watched_input::{
-    Composer, Composition, Field, PageCursor, ended_message, page_point, page_point_clamped,
-    visible_char,
+    Composer, Composition, Field, PageCursor, page_point, page_point_clamped, visible_char,
 };
 use crate::watched_notes::PICK_WAIT;
 
@@ -94,9 +93,6 @@ const SHORTENED_ROOM: f32 = 24.;
 
 /// How long a window keeps its size before the page of an own tab follows.
 const RESIZED_AFTER: Duration = Duration::from_millis(150);
-
-/// The same words as [`ended_message`] has for it.
-const SESSION_ENDED: &str = "The watched session ended.";
 
 /// It goes by itself once the person takes that back.
 const ENDS_SOON: &str = "This session is about to end. Undo in the sidebar keeps it.";
@@ -388,12 +384,17 @@ impl Link {
         (self.server.as_ref()).is_some_and(|on| !on.servers.read(cx).has(on.id))
     }
 
-    /// The service that has the session.
+    /// The service that has the session, for that session alone.
     fn service(&self) -> AnyEndpoint {
         match &self.server {
             Some(on) => on.endpoint.clone().into(),
-            None => self.home.clone().into(),
+            None => self.session_here().into(),
         }
+    }
+
+    /// The same if it is this computer's, as [`Self::here`].
+    fn session_here(&self) -> LocalEndpoint {
+        LocalEndpoint::from(&self.home).for_session(&self.session, self.created_ms)
     }
 
     /// The same if it is this computer's. Notes, recordings, settings and
@@ -417,25 +418,6 @@ impl Link {
         })
     }
 
-    /// Whether the service still has that very session, or why the watch ends:
-    /// a restarted one gives the id to another. The endpoint of a server sees
-    /// to that by itself.
-    async fn check_session(&self) -> Result<(), String> {
-        let Some(created_ms) = self.created_ms else {
-            return Ok(());
-        };
-        let Some(endpoint) = self.here().filter(|_| self.own.is_none()) else {
-            return Ok(());
-        };
-        let listed = endpoint.list_sessions().await;
-        let listed = listed.map_err(|error| ended_message(&error))?;
-        let same = |s: &SessionInfo| s.id == self.session && s.created_ms == created_ms;
-        match listed.iter().any(same) {
-            true => Ok(()),
-            false => Err(SESSION_ENDED.into()),
-        }
-    }
-
     fn open(&self, tab: &Tab) -> Connection {
         let (frames, frame_updates) = watch::channel(Feed::Waiting);
         let (control, control_updates) = watch::channel(Control::default());
@@ -448,7 +430,6 @@ impl Link {
             copied,
         };
         // Dropped with its task, the driver's connection hands the tab back.
-        let (is_same, goes) = oneshot::channel();
         let drives = match self.own.clone() {
             Some(unsent) => self.tasks.spawn(drive(
                 OwnDriver::new(self.home.clone(), session, tab.clone(), unsent),
@@ -457,25 +438,12 @@ impl Link {
             )),
             None => {
                 let driver = DialogDriver::new(self.service(), session, tab.clone());
-                self.tasks.spawn(async move {
-                    if goes.await.is_ok() {
-                        drive(driver, receive, window).await;
-                    }
-                })
+                self.tasks.spawn(drive(driver, receive, window))
             }
         };
-        let (link, tab) = (self.clone(), tab.clone());
-        let driver = drives.abort_handle();
-        let watches = self.tasks.spawn(async move {
-            match link.check_session().await {
-                Ok(()) => {
-                    is_same.send(()).ok();
-                    let (service, session) = (link.service(), link.session.clone());
-                    read_frames(service, session, tab, link.svg, frames, driver).await;
-                }
-                Err(message) => drop(frames.send(Feed::Ended(message))),
-            }
-        });
+        let (service, session) = (self.service(), self.session.clone());
+        let (tab, svg, driver) = (tab.clone(), self.svg.clone(), drives.abort_handle());
+        let watches = (self.tasks).spawn(read_frames(service, session, tab, svg, frames, driver));
         let tasks = vec![watches, drives];
         Connection {
             send,
@@ -1357,18 +1325,16 @@ impl WatchWindow {
 
     /// Records the element the person picks next in the page.
     fn record(&mut self, cx: &mut Context<Self>) {
-        let Some(endpoint) = self.link.here().cloned() else {
-            return;
-        };
-        if !self.can_pick(cx) || self.annotating() {
+        if self.link.here().is_none() || !self.can_pick(cx) || self.annotating() {
             return;
         }
+        let endpoint = self.link.session_here();
         let (recorder, feed) = recording::channel();
         let tab = self.tab.clone();
         let source = Source::Watched(self.link.session.clone());
         self.link
             .tasks
-            .spawn(async move { recorder.run(&endpoint, &tab, source).await });
+            .spawn(async move { recorder.run(endpoint, &tab, source).await });
         self.recording_error = None;
         self.recording
             .update(cx, |recording, cx| recording.begin(true, feed, cx));

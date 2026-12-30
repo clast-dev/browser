@@ -1,6 +1,7 @@
 //! Keeps what an input method composes in the field it began in, across the
-//! address and the pages. The input method does not know when the person moves
-//! on, and may commit later. Inside a page its [`Composition`] sees to that.
+//! pages and the address, which is another field for each tab. The input method
+//! does not know when the person moves on, and may commit later. Inside a page
+//! its [`Composition`] sees to that.
 //!
 //! [`Composition`]: crate::watched_input::Composition
 
@@ -19,6 +20,8 @@ use super::browser_window::BrowserWindow;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Place {
     Address,
+    /// The address, with what it had before another took its place.
+    PastAddress,
     /// This page, or a prompt over it.
     Page(EntityId),
 }
@@ -26,7 +29,7 @@ pub(super) enum Place {
 impl Place {
     fn page(self) -> Option<EntityId> {
         match self {
-            Self::Address => None,
+            Self::Address | Self::PastAddress => None,
             Self::Page(page) => Some(page),
         }
     }
@@ -53,12 +56,18 @@ impl BrowserWindow {
             return;
         };
         let page = self.typed_page().cloned();
-        let in_address = (self.address).update(cx, |view, cx| view.composes(window, cx));
+        let (in_address, replaced) = (self.address).update(cx, |view, cx| {
+            (view.composes(window, cx), view.take_replaced())
+        });
         let in_page = page.as_ref().is_some_and(|page| page.read(cx).composes());
+        if replaced && self.composing == Some(Place::Address) {
+            self.composing = Some(Place::PastAddress);
+        }
         // A press ends one in the address, which tells nobody, and can move the
         // keys at once. A page that is gone says nothing any more.
         let ended = match self.composing {
             Some(Place::Address) => !in_address,
+            Some(Place::PastAddress) => false,
             Some(began) => !in_page && page.as_ref().map(Entity::entity_id) == began.page(),
             None => false,
         };
@@ -66,7 +75,7 @@ impl BrowserWindow {
             self.composing = None;
         }
         let composes = match place {
-            Place::Address => in_address,
+            Place::Address | Place::PastAddress => in_address,
             Place::Page(_) => in_page,
         };
         match (self.composing, place) {
@@ -86,7 +95,7 @@ impl BrowserWindow {
     pub(super) fn draw_composition(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let page = self.typed_page().map(|page| page.read(cx));
         let takes_text = match self.place(window, cx) {
-            Some(Place::Address) => true,
+            Some(Place::Address | Place::PastAddress) => true,
             Some(Place::Page(_)) => page.is_some_and(WatchWindow::takes_text),
             // Also a note or the form for a server: it goes on there.
             None => false,
@@ -97,20 +106,23 @@ impl BrowserWindow {
         }
     }
 
-    /// The address has the keys, and the input method composes for a page.
-    pub(super) fn composes_for_page(&self, window: &Window, cx: &App) -> bool {
-        matches!(self.composing, Some(Place::Page(_)))
-            && self.address.read(cx).has_focus(window, cx)
+    /// The address has the keys while the input method composes, for it or not.
+    pub(super) fn composes_at_address(&self, window: &Window, cx: &App) -> bool {
+        self.composing.is_some() && self.address.read(cx).has_focus(window, cx)
     }
 
-    /// Over the address, takes what is for the page until that ends.
+    /// Over the address, takes what is for a page or for an address before it
+    /// until that ends. It is there from the start of a composition: the
+    /// commit can come before the next drawing.
     pub(super) fn swallow_composition(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let view = cx.entity();
         let address = self.address.read(cx);
         let (input, focus) = (address.input().clone(), address.focus_handle(cx));
         let register = move |bounds, (), window: &mut Window, cx: &mut App| {
+            // The list of the input method opens at the text.
+            let bounds = input.read(cx).text_bounds().unwrap_or(bounds);
             let address = ElementInputHandler::new(bounds, input);
-            window.handle_input(&focus, ForPage { view, address }, cx);
+            window.handle_input(&focus, ForAddress { view, address }, cx);
         };
         canvas(|_, _, _| {}, register).absolute().inset_0()
     }
@@ -123,17 +135,19 @@ impl BrowserWindow {
     }
 }
 
-/// Stands in for the address while the input method composes for a page. From
-/// the end of that on, which is before the next drawing, all is the address's.
-struct ForPage {
+/// Stands in for the address while the input method composes. From the end of a
+/// composition for elsewhere on, which is before the next drawing, all is the
+/// address's.
+struct ForAddress {
     view: Entity<BrowserWindow>,
     address: ElementInputHandler<InputState>,
 }
 
-impl ForPage {
-    /// Whether the edit is for the page. `ends`: it is the last one.
+impl ForAddress {
+    /// Whether the edit is for elsewhere. `ends`: it is the last one.
     fn swallows(&self, ends: bool, cx: &mut App) -> bool {
-        let swallows = matches!(self.view.read(cx).composing, Some(Place::Page(_)));
+        let composing = self.view.read(cx).composing;
+        let swallows = composing.is_some_and(|began| began != Place::Address);
         if swallows && ends {
             self.view.update(cx, |view, cx| {
                 view.forget_composition(cx);
@@ -144,7 +158,7 @@ impl ForPage {
     }
 }
 
-impl InputHandler for ForPage {
+impl InputHandler for ForAddress {
     fn selected_text_range(
         &mut self,
         ignore_disabled_input: bool,
