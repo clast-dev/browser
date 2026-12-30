@@ -6625,10 +6625,16 @@ impl ChromiumContext {
             Some(r) => {
                 let element = self.input_element(tab, r).await?;
                 self.focus_for_input(tab, r, &element).await?;
+                // Only a frame of the page itself can have the focus now that
+                // its ref got it.
+                let foreign = element.frame.is_none() && self.text_focus_now(tab).await.foreign;
                 tab.mark_input();
                 let group = "clast-paste";
                 // On the element, so that only its document gets the payload.
                 let answer = async {
+                    if foreign {
+                        return Ok("insert".to_owned());
+                    }
                     let object = self.isolated_element(tab, r, &element, group).await?;
                     let send = format!("function (text) {{ return ({PASTE_EVENT})(text); }}");
                     self.on_isolated(tab, &object, &send, json!([{ "value": text }]))
@@ -6641,11 +6647,17 @@ impl ChromiumContext {
             // Any node of the page: the focus says where.
             None => {
                 self.hear_stops(tab, &tab.session).await?;
-                shown = self.text_focus_now(tab).await.map(|focus| focus.document);
+                let focus = self.text_focus_now(tab).await;
+                shown = focus.document.map(|focus| focus.document);
                 tab.mark_input();
-                let answer = self
-                    .in_world(tab, &format!("({PASTE_EVENT})({})", json!(text)))
-                    .await?;
+                // A script of the page can take the host of a closed shadow
+                // root for what has the focus.
+                let answer = if focus.foreign {
+                    json!("insert")
+                } else {
+                    self.in_world(tab, &format!("({PASTE_EVENT})({})", json!(text)))
+                        .await?
+                };
                 let answer = answer.as_str().unwrap_or_default().to_owned();
                 (Element::from(0), answer)
             }
@@ -6657,7 +6669,7 @@ impl ChromiumContext {
         // browser; neither does one with nothing in it, or without a field.
         let insert = answer == "insert" && !text.is_empty();
         let focus = match insert {
-            true => self.text_focus_now(tab).await,
+            true => self.text_focus_now(tab).await.document,
             false => None,
         };
         let takes = insert && focus.as_ref().is_none_or(|focus| focus.takes_text);

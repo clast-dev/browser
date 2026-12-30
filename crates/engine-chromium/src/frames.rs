@@ -112,6 +112,19 @@ const TAKES_TEXT: &str = "(at) => {
     return takes ? true : at;
 }";
 
+/// Run on a frame element: whether its document can read the one it shows. No
+/// for an `embed`, which does not say.
+const READABLE: &str = "function () { return Boolean(this.contentDocument); }";
+
+/// Where the focus is.
+pub(crate) struct Focus {
+    /// None if a document on the way there cannot be read.
+    pub(crate) document: Option<FocusedDocument>,
+    /// Whether a frame on the way there is of another origin than the document
+    /// around it, or the way ends in a frame without what has the focus.
+    pub(crate) foreign: bool,
+}
+
 /// The document that has the focus.
 pub(crate) struct FocusedDocument {
     /// Whether what has the focus in it takes text.
@@ -200,8 +213,8 @@ impl Element {
 enum TextFocus {
     /// An element, and whether text goes into it.
     Element(bool),
-    /// The frame with this id.
-    Frame(String),
+    /// The frame with this id, and whether it is of another origin.
+    Frame(String, bool),
 }
 
 /// An element as an object in the isolated world of its document.
@@ -548,16 +561,18 @@ impl Shared {
     /// inserted and composed text into the last text field, and the focus with
     /// it. True for a page that cannot be read: its text goes where it did.
     pub(crate) async fn focus_takes_text(&self, tab: &Tab) -> bool {
-        let focus = self.text_focus_now(tab).await;
+        let focus = self.text_focus_now(tab).await.document;
         focus.is_none_or(|focus| focus.takes_text)
     }
 
-    /// Where the focus is; none in a page that cannot be read.
-    pub(crate) async fn text_focus_now(&self, tab: &Tab) -> Option<FocusedDocument> {
-        self.find_text_focus(tab).await.ok()
+    pub(crate) async fn text_focus_now(&self, tab: &Tab) -> Focus {
+        let mut foreign = false;
+        let document = self.find_text_focus(tab, &mut foreign).await.ok();
+        Focus { document, foreign }
     }
 
-    async fn find_text_focus(&self, tab: &Tab) -> Result<FocusedDocument> {
+    /// Sets `foreign` for [`Focus::foreign`], also when it fails.
+    async fn find_text_focus(&self, tab: &Tab, foreign: &mut bool) -> Result<FocusedDocument> {
         let mut world = Arc::new(FrameWorld {
             cdp: self.cdp.clone(),
             session: tab.session.clone(),
@@ -569,17 +584,33 @@ impl Shared {
             self.forget_world(tab).await;
         }
         let mut depth = 0;
+        let mut crossed = false;
         loop {
             let frame = match focus? {
-                TextFocus::Element(takes) => return Ok(world.focused(takes)),
-                TextFocus::Frame(_) if depth == MAX_FRAME_DEPTH => return Ok(world.focused(true)),
-                TextFocus::Frame(frame) => frame,
+                TextFocus::Element(takes) => {
+                    *foreign = crossed;
+                    return Ok(world.focused(takes));
+                }
+                TextFocus::Frame(frame, of_another) => {
+                    crossed |= of_another;
+                    // Until what has the focus is found.
+                    *foreign = true;
+                    frame
+                }
             };
+            if depth == MAX_FRAME_DEPTH {
+                return Ok(world.focused(true));
+            }
             depth += 1;
             let inner = self.text_focus_in(tab, &world, frame);
-            (world, focus) = tokio::time::timeout(FRAME_WITHIN, inner)
-                .await
-                .map_err(|_| EngineError::Engine("a frame did not answer".into()))??;
+            (world, focus) = if crossed {
+                tokio::time::timeout(FRAME_WITHIN, inner)
+                    .await
+                    .map_err(|_| EngineError::Engine("a frame did not answer".into()))??
+            } else {
+                // As busy as the page itself, whose process it is in.
+                inner.await?
+            };
         }
     }
 
@@ -627,10 +658,20 @@ impl Shared {
                 let node = &node["node"];
                 if FRAME_OWNERS.contains(&node["localName"].as_str().unwrap_or_default()) {
                     // Without a frame it is a plugin, such as a PDF's form.
-                    return Ok(match node["frameId"].as_str() {
-                        Some(frame) => TextFocus::Frame(frame.to_owned()),
-                        None => TextFocus::Element(true),
+                    let Some(frame) = node["frameId"].as_str() else {
+                        return Ok(TextFocus::Element(true));
+                    };
+                    let readable = json!({
+                        "objectId": active,
+                        "functionDeclaration": READABLE,
+                        "returnByValue": true,
                     });
+                    // Without an answer the frame counts as foreign.
+                    let readable = self
+                        .frame_call(tab, session, "Runtime.callFunctionOn", readable)
+                        .await
+                        .is_ok_and(|told| told["result"]["value"] == true);
+                    return Ok(TextFocus::Frame(frame.to_owned(), !readable));
                 }
                 let Some(closed) = closed_root(node) else {
                     return Ok(TextFocus::Element(false));
