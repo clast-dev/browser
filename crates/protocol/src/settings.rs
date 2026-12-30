@@ -283,7 +283,9 @@ impl Key {
             Key::MaxMemory if text == "off" => Ok(Parsed::Memory(None)),
             Key::MaxMemory => parse_bytes(text)
                 .map(|bytes| Parsed::Memory(Some(bytes)))
-                .map_err(|e| format!("{e}, or use off")),
+                .map_err(|_| {
+                    format!("wants a size in bytes, KiB, MiB or GiB, or off; got {text:?}")
+                }),
             Key::WatchFps => parse_fps(text, WATCH_FPS_MAX),
             Key::DriveFps => parse_fps(text, DRIVE_FPS_MAX),
             Key::ScanPorts
@@ -829,7 +831,10 @@ mod tests {
         }
         let bad = File::parse("[sessions]\nmax_memory = 'much'\n").unwrap_err();
         assert_eq!(bad.key, "sessions.max_memory");
-        assert!(bad.reason.ends_with("or use off"), "{bad}");
+        assert_eq!(
+            bad.reason,
+            "wants a size in bytes, KiB, MiB or GiB, or off; got \"much\""
+        );
     }
 
     #[test]
