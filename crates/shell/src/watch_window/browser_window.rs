@@ -763,7 +763,7 @@ impl BrowserWindow {
         // A tab that a page opened takes the keys from no card.
         let own = self.own.read(cx);
         let on_show = |tab: &mut Tab| self.shown.as_ref() == Some(&own.current(tab));
-        let chosen = self.leaves_card_for.take_if(on_show).is_some();
+        let chosen = switched && self.leaves_card_for.take_if(on_show).is_some();
         let keeps = drafted || !chosen && self.card_has_keys(window, cx);
         if switched && arrival.is_none() && !self.expecting && !keeps {
             self.focus_page(window, cx);
@@ -3822,6 +3822,13 @@ mod tests {
         };
         press_keys(window.cx, "f6 ctrl-tab ctrl-tab");
         show(&mut window, "t2");
+        assert!(window.card_has_keys(&files));
+        show(&mut window, "t0");
+        assert!(window.page_has_keys());
+
+        // There and back before the first one came.
+        press_keys(window.cx, "f6 ctrl-tab ctrl-shift-tab");
+        show(&mut window, "t1");
         assert!(window.card_has_keys(&files));
         show(&mut window, "t0");
         assert!(window.page_has_keys());
