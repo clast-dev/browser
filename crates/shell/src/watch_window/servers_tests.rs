@@ -279,20 +279,32 @@ async fn accept(near: UnixListener, line: Arc<Mutex<Restart>>) {
     loop {
         let (stream, _) = near.accept().await.unwrap();
         let mut open = line.lock().unwrap();
-        let passes = pass(stream, first.clone(), open.now.clone(), line.clone());
+        // Now: it can restart before the task runs.
+        let at = At {
+            to: open.now.clone(),
+            is_second: open.next.is_none(),
+            looks: open.after_a_look,
+        };
+        let passes = pass(stream, first.clone(), at, line.clone());
         open.connections.spawn(passes);
     }
 }
 
-/// To the service of `to`, whose token takes the place of `first`.
-async fn pass(
-    near: UnixStream,
-    first: String,
-    (socket, token): (PathBuf, String),
-    line: Arc<Mutex<Restart>>,
-) {
-    let looks = line.lock().unwrap().after_a_look;
-    let is_second = line.lock().unwrap().next.is_none();
+/// Where a connection goes.
+struct At {
+    to: (PathBuf, String),
+    is_second: bool,
+    /// The service restarts once this one has had the list of sessions.
+    looks: bool,
+}
+
+/// To the service of `at`, whose token takes the place of `first`.
+async fn pass(near: UnixStream, first: String, at: At, line: Arc<Mutex<Restart>>) {
+    let At {
+        to: (socket, token),
+        is_second,
+        looks,
+    } = at;
     let (read, mut write) = near.into_split();
     let far = UnixStream::connect(socket).await.unwrap();
     let (answers, mut asks) = far.into_split();
