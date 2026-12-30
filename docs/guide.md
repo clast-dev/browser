@@ -117,12 +117,13 @@ a row of icons, and the robot opens the agents' sessions.
 
 Your tabs come back after you quit the app, and after the app, the service or
 Chromium crashed or stopped. The sidebar lists them in their order, dimmed and
-with a moon. Choose one to open them all: each loads its page when you first
-show it. Ctrl+Tab goes to the one you saw last, and nothing starts before you
-choose. A tab comes back with its address and title only. Its history, what you
-typed into a form and where you had scrolled do not come back, and neither does
-a blank tab or a download that still ran. What changed in the last second before
-a crash can be missing.
+with a moon. They open again once you choose one, press Ctrl+T or go to an
+address; before that nothing starts. Each loads its page when you first show it.
+Ctrl+Tab goes to the one you saw last. A tab comes back with its address and
+title only. Its history, what you typed into a form and where you had scrolled do
+not come back. Neither does a blank tab, one whose address is longer than 8 KB,
+or a download that still ran. What changed in the last second before a crash can
+be missing.
 
 What you signed in to stays: a site knows you again the next time you open it.
 As in other browsers, a site that asks to be remembered only until the browser

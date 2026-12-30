@@ -8,7 +8,7 @@ use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use clast_browser_os::files::Private as _;
+use clast_browser_os::files::{Private as _, check_private};
 use clast_browser_sdk::Tab;
 use serde_json::{Value, json};
 use tokio::time::Instant;
@@ -17,18 +17,26 @@ use super::browser_window::MAX_TITLE;
 use crate::Frame;
 
 const FILE: &str = "your-tabs.json";
-/// An address can be a whole page (`data:`).
-const MAX_URL: usize = 64 * 1024;
+/// The service cuts a longer address, and a part of one leads elsewhere.
+const MAX_URL: usize = 8 * 1024;
 const BLANK: &str = "about:blank";
+/// No tab of a service has such an id.
+const SAVED: &str = "saved-";
 
 /// How long a change waits for others before it is written.
 const SETTLED: Duration = Duration::from_secs(1);
-/// The same for a tab that closed without the person's word. A browser that is
-/// told to end closes its tabs first, and those are to come back.
+/// How long a tab that closed without the person's word stays in the file. A
+/// browser that is told to end closes its tabs first, and they are to come
+/// back.
 const GONE: Duration = Duration::from_secs(5);
+/// When a write that failed is tried again.
+const AGAIN: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct SavedTab {
+    /// One of its own for each tab of each workspace, so that a list read
+    /// earlier never means another tab.
+    pub id: String,
     pub url: String,
     pub title: String,
 }
@@ -40,6 +48,11 @@ pub(super) struct SavedTabs {
     pub shown: usize,
 }
 
+/// Whether `tab` is one of a list on disk.
+pub(super) fn is_saved(tab: &Tab) -> bool {
+    tab.0.starts_with(SAVED)
+}
+
 impl SavedTabs {
     /// None for a file that is missing or not readable as one.
     pub fn read(dir: &Path) -> Self {
@@ -49,6 +62,7 @@ impl SavedTabs {
             let text = |tab: &Value, name| Some(tab.get(name)?.as_str()?.to_owned());
             let tabs = saved.get("tabs")?.as_array()?.iter().filter_map(|tab| {
                 Some(SavedTab {
+                    id: text(tab, "id").filter(|id| id.starts_with(SAVED))?,
                     url: text(tab, "url")?,
                     title: text(tab, "title").unwrap_or_default(),
                 })
@@ -67,7 +81,7 @@ impl SavedTabs {
     /// Only this user can open the file.
     pub fn write(&self, dir: &Path) -> io::Result<()> {
         let tabs = self.tabs.iter();
-        let tabs = tabs.map(|tab| json!({ "url": tab.url, "title": tab.title }));
+        let tabs = tabs.map(|tab| json!({ "id": tab.id, "url": tab.url, "title": tab.title }));
         let text = json!({ "tabs": tabs.collect::<Vec<_>>(), "shown": self.shown });
         let path = dir.join(FILE);
         let temporary = path.with_extension("json.tmp");
@@ -75,14 +89,39 @@ impl SavedTabs {
         std::fs::remove_file(&temporary).ok();
         let mut options = OpenOptions::new();
         let mut file = (options.write(true).create_new(true).private()).open(&temporary)?;
-        file.write_all(text.to_string().as_bytes())?;
-        file.sync_all()?;
-        std::fs::rename(&temporary, &path)
+        let written = check_private(&file)
+            .and_then(|()| file.write_all(text.to_string().as_bytes()))
+            .and_then(|()| file.sync_all())
+            .and_then(|()| std::fs::rename(&temporary, &path));
+        if written.is_err() {
+            std::fs::remove_file(&temporary).ok();
+        }
+        written
+    }
+
+    pub fn remove(&mut self, id: &str) {
+        if let Some(at) = self.tabs.iter().position(|tab| tab.id == id) {
+            self.tabs.remove(at);
+            self.shown -= usize::from(self.shown > at);
+            self.shown = self.shown.min(self.tabs.len().saturating_sub(1));
+        }
+    }
+
+    /// Puts `tab` where it was. The one on show stays.
+    fn insert(&mut self, at: usize, tab: &SavedTab) {
+        let at = at.min(self.tabs.len());
+        self.shown += usize::from(!self.tabs.is_empty() && at <= self.shown);
+        self.tabs.insert(at, tab.clone());
     }
 
     /// The tabs in `frame` that have a page to come back to, without those in
     /// `closed`. `started` says where each tab last set out for.
-    fn of(frame: &Frame, started: &HashMap<String, String>, closed: &HashSet<String>) -> Self {
+    fn of(
+        workspace: u64,
+        frame: &Frame,
+        started: &HashMap<String, String>,
+        closed: &HashSet<String>,
+    ) -> Self {
         let shown = frame.active().map(|row| &row.tab);
         let mut saved = Self::default();
         for row in frame.tabs() {
@@ -93,12 +132,14 @@ impl SavedTabs {
             };
             let kept = !matches!(url, "" | BLANK) && url.len() <= MAX_URL;
             if kept && !closed.contains(&row.tab.0) {
-                let title = match row.navigation_error {
-                    Some(_) => String::new(),
-                    None => row.title.chars().take(MAX_TITLE).collect(),
-                };
-                let url = url.to_owned();
-                saved.tabs.push(SavedTab { url, title });
+                saved.tabs.push(SavedTab {
+                    id: id_of(workspace, &row.tab.0),
+                    url: url.to_owned(),
+                    title: match row.navigation_error {
+                        Some(_) => String::new(),
+                        None => row.title.chars().take(MAX_TITLE).collect(),
+                    },
+                });
             }
             // Without a page of its own, the one before it.
             if Some(&row.tab) == shown {
@@ -109,30 +150,46 @@ impl SavedTabs {
     }
 }
 
+fn id_of(workspace: u64, tab: &str) -> String {
+    format!("{SAVED}{workspace}-{tab}")
+}
+
 /// Writes the list as the tabs change.
 pub(super) struct Saver {
     /// `None` keeps nothing.
     dir: Option<PathBuf>,
+    /// When the workspace was made.
+    workspace: u64,
     written: SavedTabs,
     next: SavedTabs,
     due: Option<Instant>,
     /// Tabs the person closed, by id, which the list of the service has for a
     /// moment longer.
     closed: HashSet<String>,
-    /// A tab that closed on its own since the last write.
-    gone: Option<Tab>,
+    /// Tabs that closed on their own just now, with their place.
+    held: Vec<(usize, SavedTab)>,
+    /// When to ask whether the browser that closed them still runs, by the
+    /// last of them, or without one when they go.
+    ask: Option<(Instant, Option<Tab>)>,
+    failed: bool,
+    /// Why the last write failed, unless the one before did too.
+    problem: Option<String>,
 }
 
 impl Saver {
     /// `written` is what the file has.
-    pub fn new(dir: Option<&Path>, written: SavedTabs) -> Self {
+    pub fn new(dir: Option<&Path>, workspace: u64, written: SavedTabs) -> Self {
         Self {
             dir: dir.map(Path::to_owned),
+            workspace,
             next: written.clone(),
             written,
             due: None,
             closed: HashSet::new(),
-            gone: None,
+            held: Vec::new(),
+            ask: None,
+            failed: false,
+            problem: None,
         }
     }
 
@@ -141,27 +198,46 @@ impl Saver {
         if frame.browser_exit_message().is_some() {
             return;
         }
-        self.next = SavedTabs::of(frame, started, &self.closed);
+        self.next = SavedTabs::of(self.workspace, frame, started, &self.closed);
+        for (at, tab) in &self.held {
+            self.next.insert(*at, tab);
+        }
         if self.next == self.written {
-            (self.due, self.gone) = (None, None);
+            self.due = None;
         } else {
             self.due.get_or_insert_with(|| Instant::now() + SETTLED);
         }
     }
 
-    /// The person closed `tab`: it does not come back, whatever happens next.
-    pub fn close(&mut self, tab: &str, frame: &Frame, started: &HashMap<String, String>) {
-        self.closed.insert(tab.to_owned());
+    /// The person closes `tab`: it does not come back, whatever happens next.
+    pub fn close(&mut self, tab: &Tab, frame: &Frame, started: &HashMap<String, String>) {
+        self.closed.insert(tab.0.clone());
         self.note(frame, started);
+        self.write();
+    }
+
+    /// `tab` stays open after all.
+    pub fn stays(&mut self, tab: &Tab) {
+        self.closed.remove(&tab.0);
+    }
+
+    /// The person closes a tab of the list on disk before it is open.
+    pub fn forget(&mut self, tab: &Tab) {
+        self.next.remove(&tab.0);
         self.write();
     }
 
     /// `tab` left the list of the service. Comes before the [`Self::note`]
     /// without it.
     pub fn left(&mut self, tab: &str) {
-        if !self.closed.remove(tab) {
-            self.gone = Some(Tab(tab.to_owned()));
-            self.due = Some(Instant::now() + GONE);
+        if self.closed.remove(tab) {
+            return;
+        }
+        let id = id_of(self.workspace, tab);
+        if let Some(at) = self.next.tabs.iter().position(|saved| saved.id == id) {
+            self.held.push((at, self.next.tabs[at].clone()));
+            self.held.sort_by_key(|(at, _)| *at);
+            self.ask = Some((Instant::now() + GONE, Some(Tab(tab.to_owned()))));
         }
     }
 
@@ -170,40 +246,59 @@ impl Saver {
         !self.written.tabs.is_empty()
     }
 
-    /// Waits until there is something to write.
+    /// Waits until there is something to do for [`Self::tick`].
     pub async fn due(&self) {
-        match self.due {
+        let ask = self.ask.as_ref().map(|(at, _)| *at);
+        match self.due.into_iter().chain(ask).min() {
             Some(due) => tokio::time::sleep_until(due).await,
             None => std::future::pending().await,
         }
     }
 
-    /// The tab that closed on its own, once: whether the browser still runs is
-    /// to be known before the write, which waits a moment longer.
-    pub fn gone(&mut self) -> Option<Tab> {
-        let tab = self.gone.take()?;
-        self.due = Some(Instant::now() + SETTLED);
-        Some(tab)
+    /// Writes what is due. The tab it answers with closed on its own: whether
+    /// the browser still runs is to be found out within [`SETTLED`].
+    pub fn tick(&mut self) -> Option<Tab> {
+        let now = Instant::now();
+        if self.due.is_some_and(|due| due <= now) {
+            self.write();
+        }
+        let (_, tab) = self.ask.take_if(|(at, _)| *at <= now)?;
+        match tab {
+            Some(_) => self.ask = Some((now + SETTLED, None)),
+            None => self.held.clear(),
+        }
+        tab
     }
 
     pub fn write(&mut self) {
-        (self.due, self.gone) = (None, None);
+        self.due = None;
         let Some(dir) = self.dir.as_ref().filter(|_| self.next != self.written) else {
             return;
         };
         match self.next.write(dir) {
-            Ok(()) => self.written.clone_from(&self.next),
-            Err(error) => eprintln!("could not save the list of your tabs: {error}"),
+            Ok(()) => {
+                self.written.clone_from(&self.next);
+                self.failed = false;
+            }
+            Err(error) => {
+                let why = unsaved(&error);
+                eprintln!("{why}");
+                if !std::mem::replace(&mut self.failed, true) {
+                    self.problem = Some(why);
+                }
+                self.due = Some(Instant::now() + AGAIN);
+            }
         }
     }
 
-    /// The app quits. What closed on its own just now may have closed for the
-    /// same reason, as at the end of a desktop session.
-    pub fn finish(&mut self) {
-        if self.gone.is_none() {
-            self.write();
-        }
+    /// What the person has to hear about the list, once.
+    pub fn take_problem(&mut self) -> Option<String> {
+        self.problem.take()
     }
+}
+
+pub(super) fn unsaved(error: &io::Error) -> String {
+    format!("Could not save the list of your tabs: {error}")
 }
 
 #[cfg(test)]
@@ -232,6 +327,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(SavedTabs::read(dir.path()), SavedTabs::default());
         let tab = |url: &str| SavedTab {
+            id: format!("saved-1-{url}"),
             url: url.into(),
             title: "Ünï \"code\"".into(),
         };
@@ -253,12 +349,13 @@ mod tests {
             ("", 0, 0),
             ("[]", 0, 0),
             (
-                r#"{"tabs": [{"url": 1}, {"url": "https://a.test/"}]}"#,
-                1,
+                r#"{"tabs": [{"id": "saved-1", "url": 1}, {"url": "a"}]}"#,
+                0,
                 0,
             ),
+            (r#"{"tabs": [{"id": "t1", "url": "a"}], "shown": 7}"#, 0, 0),
             (
-                r#"{"tabs": [{"url": "https://a.test/"}], "shown": 7}"#,
+                r#"{"tabs": [{"id": "saved-1", "url": "a"}], "shown": 7}"#,
                 1,
                 0,
             ),
@@ -274,61 +371,112 @@ mod tests {
         let mut open = frame(&["https://a.test/", BLANK, "https://c.test/", BLANK]);
         let started = HashMap::from([("t3".to_owned(), "https://d.test/".to_owned())]);
         let none = HashSet::new();
-        let saved = SavedTabs::of(&open, &started, &none);
+        let saved = SavedTabs::of(1, &open, &started, &none);
         assert_eq!(urls(&saved), ["https://a.test/", "https://c.test/"]);
+        let long = format!("https://a.test/?{}", "q".repeat(MAX_URL));
+        let cut = SavedTabs::of(1, &frame(&[&long]), &started, &none);
+        assert_eq!(cut, SavedTabs::default(), "the service cuts it");
         // One on its way has where it goes.
         let (tab, url) = ("t3".to_owned(), "https://d.test/".to_owned());
         open.apply(&Event::NavigationStarted { tab, url });
-        let saved = SavedTabs::of(&open, &started, &none);
+        let saved = SavedTabs::of(1, &open, &started, &none);
         assert_eq!(urls(&saved)[2], "https://d.test/");
         for (shown, kept) in [("t0", 0), ("t1", 0), ("t2", 1), ("t3", 2)] {
             assert!(open.tabs.select(&Tab(shown.into())));
-            let saved = SavedTabs::of(&open, &started, &none);
+            let saved = SavedTabs::of(1, &open, &started, &none);
             assert_eq!(saved.shown, kept, "{shown}");
         }
     }
 
+    /// Three tabs that are on disk.
+    fn three(dir: &Path) -> (Saver, Frame) {
+        let open = frame(&["https://a.test/", "https://b.test/", "https://c.test/"]);
+        let mut saver = Saver::new(Some(dir), 1, SavedTabs::default());
+        saver.note(&open, &HashMap::new());
+        assert!(saver.due.is_some() && !saver.has_tabs());
+        saver.write();
+        assert_eq!(SavedTabs::read(dir).tabs.len(), 3);
+        (saver, open)
+    }
+
+    fn leaves(saver: &mut Saver, open: &mut Frame, tab: &str) {
+        saver.left(tab);
+        open.apply(&Event::TabClosed { tab: tab.into() });
+        saver.note(open, &HashMap::new());
+    }
+
     #[test]
-    fn tabs_that_a_browser_closed_as_it_ended_stay_and_one_the_person_closed_goes() {
+    fn a_tab_the_person_closed_goes_at_once() {
         let dir = tempfile::tempdir().unwrap();
-        let on_disk = || urls(&SavedTabs::read(dir.path())).len();
-        let mut open = frame(&["https://a.test/", "https://b.test/", "https://c.test/"]);
+        let on_disk = || SavedTabs::read(dir.path()).tabs.len();
+        let (mut saver, mut open) = three(dir.path());
         let started = HashMap::new();
-        let mut saver = Saver::new(Some(dir.path()), SavedTabs::default());
+        saver.close(&Tab("t0".into()), &open, &started);
+        assert_eq!(on_disk(), 2, "before the service's list follows");
+        // The service refused it.
+        saver.stays(&Tab("t0".into()));
         saver.note(&open, &started);
-        assert_eq!(on_disk(), 0);
-        assert!(saver.due.is_some());
         saver.write();
         assert_eq!(on_disk(), 3);
-
-        // At once, and before the service's list follows.
-        saver.close("t0", &open, &started);
+        saver.close(&Tab("t0".into()), &open, &started);
+        leaves(&mut saver, &mut open, "t0");
+        assert!(saver.due.is_none() && saver.ask.is_none());
         assert_eq!(on_disk(), 2);
-        let mut close = |saver: &mut Saver, tab: &str| {
-            saver.left(tab);
-            open.apply(&Event::TabClosed { tab: tab.into() });
-            saver.note(&open, &started);
-            open.clone()
-        };
-        close(&mut saver, "t0");
-        assert!(saver.due.is_none(), "it is written already");
+    }
 
-        // A page can close its own tab.
-        let asked = Instant::now();
-        close(&mut saver, "t1");
-        saver.finish();
-        assert_eq!(on_disk(), 2, "the app quits right after");
-        assert!(saver.due.unwrap() >= asked + GONE);
-        assert_eq!(saver.gone(), Some(Tab("t1".into())));
-        assert!(saver.due.is_some() && saver.gone().is_none());
+    #[test]
+    fn a_tab_that_closed_on_its_own_stays_until_the_browser_is_known_to_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let on_disk = || SavedTabs::read(dir.path());
+        let (mut saver, mut open) = three(dir.path());
+        assert!(open.tabs.select(&Tab("t2".into())));
+        for tab in ["t1", "t0"] {
+            leaves(&mut saver, &mut open, tab);
+        }
+        // What else changed does not wait for it.
+        let (tab, url) = ("t2".to_owned(), "https://d.test/".to_owned());
+        open.apply(&Event::UrlChanged { tab, url });
+        saver.note(&open, &HashMap::new());
         saver.write();
-        assert_eq!(on_disk(), 1);
+        let list = ["https://a.test/", "https://b.test/", "https://d.test/"];
+        assert_eq!((urls(&on_disk()), on_disk().shown), (list.to_vec(), 2));
 
-        let mut ended = close(&mut saver, "t2");
-        ended.apply(&Event::BrowserExited { crashed: true });
-        saver.note(&ended, &started);
+        let passes = |saver: &mut Saver| {
+            let (at, _) = saver.ask.as_mut().unwrap();
+            assert!(*at > Instant::now());
+            *at = Instant::now();
+            saver.tick()
+        };
+        assert_eq!(passes(&mut saver), Some(Tab("t0".into())));
+        assert_eq!(passes(&mut saver), None);
+        saver.note(&open, &HashMap::new());
+        saver.write();
+        assert_eq!((urls(&on_disk()), on_disk().shown), (vec![list[2]], 0));
+
+        leaves(&mut saver, &mut open, "t2");
+        open.apply(&Event::BrowserExited { crashed: true });
+        saver.note(&open, &HashMap::new());
+        saver.write();
         assert!(saver.has_tabs());
-        saver.finish();
-        assert_eq!(on_disk(), 1, "the browser ended within that time");
+        assert_eq!(on_disk().tabs.len(), 1, "the browser ended meanwhile");
+    }
+
+    #[test]
+    fn a_write_that_failed_is_said_once_and_tried_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let open = frame(&["https://a.test/"]);
+        let mut saver = Saver::new(Some(&state), 1, SavedTabs::default());
+        saver.note(&open, &HashMap::new());
+        for first in [true, false] {
+            saver.write();
+            assert_eq!(saver.take_problem().is_some(), first);
+            assert!(saver.due.is_some());
+        }
+        std::fs::create_dir(&state).unwrap();
+        saver.due = Some(Instant::now());
+        assert_eq!(saver.tick(), None);
+        assert_eq!(SavedTabs::read(&state).tabs.len(), 1);
+        assert!(saver.due.is_none());
     }
 }

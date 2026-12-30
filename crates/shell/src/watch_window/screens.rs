@@ -182,6 +182,11 @@ impl BrowserWindow {
         let on_show = |tab: &Tab| own.frame().active().is_some_and(|row| row.tab == *tab);
         let is_open = |tab: &Tab| own.frame().tabs().iter().any(|row| row.tab == *tab);
         let back = match back {
+            Target::OwnTab(tab) => Target::OwnTab(own.current(&tab)),
+            back => back,
+        };
+        let back = match back {
+            Target::OwnTab(tab) if own.is_reopening() && own.is_saved(&tab) => Target::OwnTab(tab),
             // The person's tabs may have ended since, and coming back makes no
             // new workspace.
             Target::OwnTabs | Target::OwnTab(_) if !own.has_tabs() => Target::Home,
