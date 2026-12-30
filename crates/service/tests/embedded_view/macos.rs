@@ -2071,14 +2071,22 @@ async fn hold_navigation(
     tokio::task::JoinHandle<clast_browser_sdk::Result<()>>,
 ) {
     let navigating_tab = tab.clone();
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}/slow", listener.local_addr().unwrap());
+    let (listener, url) = slow_page().await;
     let mut navigator = Client::connect(daemon.socket(), token).await.unwrap();
     let navigation = tokio::spawn(async move { navigator.navigate(&navigating_tab, &url).await });
-    let stream = tokio::time::timeout(Duration::from_secs(4), accept_held_request(&listener))
+    (held_request(&listener, "tab A").await, navigation)
+}
+
+async fn slow_page() -> (TcpListener, String) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/slow", listener.local_addr().unwrap());
+    (listener, url)
+}
+
+async fn held_request(listener: &TcpListener, of: &str) -> BufReader<tokio::net::TcpStream> {
+    tokio::time::timeout(Duration::from_secs(4), accept_held_request(listener))
         .await
-        .expect("tab A did not send its held HTTP request");
-    (stream, navigation)
+        .unwrap_or_else(|_| panic!("{of} did not send its held HTTP request"))
 }
 
 /// Closes a tab whose load `held` never answers. The page's connection ends
@@ -2089,7 +2097,8 @@ async fn close_during_a_load(
     mut held: BufReader<tokio::net::TcpStream>,
 ) {
     let limit = Duration::from_secs(4);
-    let closed = tokio::time::timeout(limit, clients.app.close_tab(tab)).await;
+    clients.agent.set_action(&new_action_id());
+    let closed = tokio::time::timeout(limit, clients.agent.close_tab(tab)).await;
     closed.expect("the close waited for the load").unwrap();
     let ended = tokio::time::timeout(limit, held.read_line(&mut String::new())).await;
     assert!(ended.is_ok(), "the page still loads");
@@ -2123,13 +2132,12 @@ async fn a_close_ends_a_load_that_hangs(
     closed_meanwhile(waiting);
 
     // The person's own load.
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}/slow", listener.local_addr().unwrap());
+    let (listener, url) = slow_page().await;
     let tab = clients.app.open_tab(Some(FIRST)).await.unwrap();
     let (loaded, ()) = tokio::join!(
         host.navigate_view(&tab, ViewNavigation::Address(url.clone())),
         async {
-            let held = accept_held_request(&listener).await;
+            let held = held_request(&listener, "the person's load").await;
             close_during_a_load(clients, &tab, held).await;
         }
     );
@@ -2137,8 +2145,9 @@ async fn a_close_ends_a_load_that_hangs(
 
     // A new tab, which another client finds in the list.
     let before = listed(clients).await;
+    let (listener, url) = slow_page().await;
     let (opened, ()) = tokio::join!(peer.open_tab(Some(&url)), async {
-        let held = accept_held_request(&listener).await;
+        let held = held_request(&listener, "the new tab").await;
         let mut tabs = listed(clients).await;
         tabs.retain(|tab| !before.contains(tab));
         close_during_a_load(clients, &tabs[0], held).await;
@@ -2148,15 +2157,16 @@ async fn a_close_ends_a_load_that_hangs(
     assert_eq!(error.code(), Some(ErrorCode::UnknownTab), "{error}");
 
     // The load that wakes a sleeping tab.
+    let (listener, url) = slow_page().await;
     let (tab, ()) = tokio::join!(clients.app.open_tab(Some(&url)), async {
-        let mut page = accept_held_request(&listener).await;
+        let mut page = held_request(&listener, "the tab that will sleep").await;
         let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nSlow";
         page.get_mut().write_all(answer).await.unwrap();
     });
     let tab = tab.unwrap();
     host.sleep(&tab).await.unwrap();
     let (woken, ()) = tokio::join!(peer.snapshot(&tab), async {
-        let held = accept_held_request(&listener).await;
+        let held = held_request(&listener, "the tab that wakes").await;
         close_during_a_load(clients, &tab, held).await;
     });
     closed_meanwhile(woken);
@@ -2170,9 +2180,8 @@ async fn an_open_cut_off_by_its_client_leaves_no_hosted_tab(
     clients: &mut Clients,
 ) {
     let before = listed(clients).await;
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}/slow", listener.local_addr().unwrap());
     for cancels in [true, false] {
+        let (listener, url) = slow_page().await;
         // Only protocol 4 can cancel a call. Protocol 3 hangs up.
         let agent = match cancels {
             true => Client::connect_negotiated(daemon.socket(), token).await,
@@ -2180,7 +2189,7 @@ async fn an_open_cut_off_by_its_client_leaves_no_hosted_tab(
         };
         let mut agent = agent.unwrap();
         let mut held = tokio::select! {
-            held = accept_held_request(&listener) => held,
+            held = held_request(&listener, "the open") => held,
             opened = agent.open_tab(Some(&url)) => panic!("loaded: {opened:?}"),
         };
         let _agent = cancels.then_some(agent);

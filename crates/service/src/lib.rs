@@ -4807,7 +4807,9 @@ impl Service {
                     )
                     .await;
                 }
-                if agent || action.is_some() {
+                // A close takes the traffic along, and must not wait for a tab
+                // that is still opening to say where it was.
+                if (agent || action.is_some()) && kind != "close" {
                     let point = context.traffic_point(&TabId(raw.clone())).await.ok();
                     if let (Some(action), Some(point)) = (action, point) {
                         ws.receipts.starts(action, tab.clone(), point);

@@ -84,7 +84,7 @@ struct TabQueue {
 impl TabQueue {
     fn push(&mut self, work: ViewWork) {
         let work = match work {
-            ViewWork::Call(call) if matches!(call.call, HostOp::CloseTab) => {
+            ViewWork::Call(call) if matches!(call.call, HostOp::CloseTab) && !call.expired() => {
                 if let Some(close) = self.close.take() {
                     match close.send(call) {
                         Ok(()) => return,
@@ -791,7 +791,7 @@ impl HostedViews {
                 None => run.await,
             };
             let result = match (result, close.unanswered()) {
-                (Ok(()), Some(call)) => views.answer_close(call, &sender).await,
+                (Ok(()), Some(call)) => beside(call).await,
                 (result, _) => result,
             };
             (tab, result)

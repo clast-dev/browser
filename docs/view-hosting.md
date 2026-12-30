@@ -386,10 +386,11 @@ A host that runs a tab's calls one at a time, in the order they come, declares
 service keeps a page load, `stop`, `close_tab` or `set_viewport` until the host
 has answered the tab's earlier calls, except screenshots of the viewport, and
 refuses it when a person takes the tab meanwhile. The tab's later calls wait
-behind it. One `close_tab` comes sooner: when the client of an `open_tab` is
-gone before the host answered it, the service closes the tab at once. The host
-should then stop the load, not finish it first, and run the close before the
-tab's calls that wait.
+behind it. A `close_tab` comes sooner while the host opens the tab: when the
+client of that `open_tab` is gone before the host answered it, and when a tab
+that had lost its view is closed while it opens again. The host should then stop
+the load, not finish it first, and run the close before the tab's calls that
+wait.
 
 A host whose `close_tab` ends a load or an open still under way in the tab, and
 goes before the calls that wait for it, declares `close_ends_load`, as the Mac

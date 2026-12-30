@@ -607,8 +607,7 @@ impl Tab {
 enum Waiter {
     Caller(oneshot::Sender<Answered>),
     /// An overlay clear, or the close of a tab whose open was cut off, that
-    /// is sent though no caller waits. Also the open of a lost view whose
-    /// caller gave up: the reply says whether the tab has one again.
+    /// is sent though no caller waits.
     Cleanup,
     /// A reattach's `open_tab`: nobody waits, the reply sets the tab up.
     Reopen,
@@ -745,6 +744,11 @@ impl Shared {
         st.tabs.retain(|(t, _)| t != tab);
         let removed = st.tabs.len() != before;
         if removed {
+            // A close whose caller gave up, and that the host did not answer.
+            st.pending.retain(|_, p| {
+                let unheard = matches!(&p.waiter, Waiter::Caller(tx) if tx.is_closed());
+                !(p.closes && unheard && p.tab == *tab)
+            });
             // An open still queued for it is taken back with it, so a host
             // is never told to open a tab that no longer exists.
             let opens = |_: &u64, p: &mut Pending| {
@@ -1666,15 +1670,22 @@ impl Drop for Forget<'_> {
         } else {
             self.claim.cancel();
         }
-        if self.opens.is_none()
-            && self.claim.written()
-            && let Some(reopen) = st.pending.get_mut(&self.id).filter(|p| p.opens)
-        {
-            reopen.waiter = Waiter::Cleanup;
+        // A tab that the host was told to close goes with its answer.
+        let closes = |p: &Pending| p.closes && p.claim.written();
+        if st.pending.get(&self.id).is_some_and(closes) {
             return;
         }
-        st.pending.remove(&self.id);
-        let Some(tab) = &self.opens else { return };
+        let unanswered = st.pending.remove(&self.id);
+        let Some(tab) = &self.opens else {
+            // The tab has no view yet, and the next call opens another one.
+            if let Some(reopen) = unanswered.filter(|p| p.opens && p.claim.written())
+                && let Ok(close) =
+                    (self.shared).enqueue(&mut st, &reopen.tab, wire::HostOp::CloseTab)
+            {
+                st.send_at_once(close.id).waiter = Waiter::Cleanup;
+            }
+            return;
+        };
         let keep = self
             .keep
             .unwrap_or_else(|| self.claim.written() && !self.shared.close_unheard(&mut st, tab));
@@ -4024,12 +4035,13 @@ mod tests {
         }
     }
 
-    /// An open that lost its caller still gives the tab its view.
+    /// The host ends the open that lost its caller, so the next call's is the
+    /// only view, and a close the host was told of closes the tab.
     #[tokio::test]
-    async fn a_tab_opened_again_for_a_caller_that_gave_up_has_its_view() {
+    async fn a_tab_that_is_opening_again_gets_one_view_when_callers_give_up() {
         let ctx = Arc::new(HostedContext::new(Timing::default()));
         ctx.restore([("http://a/".to_owned(), "A".to_owned())]);
-        let names = ["open", "navigate", "snapshot"].map(String::from);
+        let names = ["open", "navigate", "snapshot", "close_ends_load"].map(String::from);
         let mut host = ctx.attach("webkit", &names).unwrap();
         let (reopen, _) = written(&mut host).await.unwrap();
         let failed = wire::ErrorBody {
@@ -4040,14 +4052,34 @@ mod tests {
         let tab = TabId("t1".into());
 
         let (navigate, _) = navigating(&ctx, &tab);
-        let (open, _) = written(&mut host).await.unwrap();
+        let (first, _) = written(&mut host).await.unwrap();
         navigate.abort();
         assert!(navigate.await.unwrap_err().is_cancelled());
-        host.reply(open, 1, done());
-        let reading = snapshotting(&ctx, &tab);
-        let (_, op) = written(&mut host).await.unwrap();
-        assert!(matches!(op, wire::HostOp::Snapshot { .. }), "{op:?}");
-        reading.abort();
+        let _reading = snapshotting(&ctx, &tab);
+        let (ends, op) = written(&mut host).await.unwrap();
+        assert_eq!(op, wire::HostOp::CloseTab);
+        let (second, op) = written(&mut host).await.unwrap();
+        assert!(matches!(op, wire::HostOp::OpenTab { .. }), "{op:?}");
+        let gone = |code| {
+            let message = "t1".into();
+            wire::HostOutcome::Error(wire::ErrorBody { code, message })
+        };
+        host.reply(ends, 0, done());
+        host.reply(first, 0, gone(wire::ErrorCode::UnknownTab));
+        assert_eq!(ctx.list_tabs().await.unwrap().len(), 1);
+
+        let closing = tokio::spawn({
+            let (ctx, tab) = (ctx.clone(), tab.clone());
+            async move { ctx.close_tab(&tab).await }
+        });
+        let (close, op) = written(&mut host).await.unwrap();
+        assert_eq!(op, wire::HostOp::CloseTab);
+        closing.abort();
+        assert!(closing.await.unwrap_err().is_cancelled());
+        host.reply(close, 0, done());
+        host.reply(second, 0, gone(wire::ErrorCode::UnknownTab));
+        assert!(ctx.list_tabs().await.unwrap().is_empty());
+        assert!(ctx.shared.lock().pending.is_empty());
     }
 
     #[tokio::test]
