@@ -73,6 +73,16 @@ impl NotesView {
         cx.notify();
     }
 
+    /// The button that was used goes, so the panel gets the keys. A pick on
+    /// the page keeps them when no button of the panel had them.
+    fn focus_after_unlink(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let has_keys = |stop: &FocusHandle| stop.contains_focused(window, cx);
+        let in_panel = self.stops.borrow().values().any(has_keys);
+        if in_panel || !(self.pick_starts || self.picking()) {
+            self.focus_panel(cx);
+        }
+    }
+
     /// The button that was used goes, and the keys stay in the panel.
     fn focus_panel(&mut self, cx: &mut Context<Self>) {
         let focus = self.link_focus.get_or_insert_with(|| cx.focus_handle());
@@ -220,12 +230,12 @@ impl NotesView {
                     })
                     .label(label)
                     .disabled(blocked || (action == "link" && self.picking()))
-                    .on_click(cx.listener(move |view, _, _, cx| {
+                    .on_click(cx.listener(move |view, _, window, cx| {
                         cx.stop_propagation();
                         if action == "link" {
                             view.start_link(&id, cx);
                         } else {
-                            view.focus_panel(cx);
+                            view.focus_after_unlink(window, cx);
                             view.act(NotesAction::Unlink(id.clone()), cx);
                         }
                     }))

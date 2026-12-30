@@ -784,7 +784,11 @@ impl WatchWindow {
                 fills: true,
                 ..NotesFacts::default()
             };
-            self.notes.view.update(cx, |view, _| view.set_facts(facts));
+            let pick_starts = self.notes.arming;
+            self.notes.view.update(cx, |view, _| {
+                view.set_facts(facts);
+                view.pick_starts = pick_starts;
+            });
             div()
                 .debug_selector(|| "notes".into())
                 .track_focus(&self.notes.focus[0])
@@ -2068,6 +2072,52 @@ mod tests {
         cx.run_until_parked();
         assert!(cx.debug_bounds("notes-link-confirm").is_none());
         assert!(sent.page.try_recv().is_err(), "the page got a key");
+    }
+
+    #[gpui::test]
+    fn unlink_leaves_the_keys_with_the_editor_or_the_pick(cx: &mut TestAppContext) {
+        let (view, mut sent, cx) = noted(960., 650., 100, cx);
+        let mut frame = two_waiting();
+        let mut notes = frame.notes().items().to_vec();
+        for note in &mut notes {
+            note.group = Some("n1".into());
+        }
+        frame.notes = NotesFrame::for_panel_test(notes, None);
+        update(&view, &frame, None, Done::Other, cx);
+        click(cx, "toggle-notes");
+        click(cx, "annotate");
+        assert!(matches!(sent.act(), Some(NotesAction::Annotate(_))));
+        click(cx, "note-unlink-n1");
+        assert!(matches!(sent.act(), Some(NotesAction::Unlink(_))));
+        view.update_in(cx, |view, window, cx| {
+            assert!(
+                view.focus.is_focused(window),
+                "a starting pick lost the keys"
+            );
+            (view.notes.view).update(cx, |view, cx| view.finish_group(None, cx));
+        });
+
+        pick(&mut frame, 100.);
+        update(&view, &frame, None, Done::Annotate, cx);
+        cx.simulate_keystrokes("ctrl-alt-p");
+        // The group shows until the service has answered, as here.
+        click(cx, "note-unlink-n1");
+        assert!(matches!(sent.act(), Some(NotesAction::Unlink(note)) if note == "n1"));
+        view.update(cx, |view, cx| {
+            (view.notes.view).update(cx, |view, cx| view.finish_group(None, cx));
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("down");
+        assert!(matches!(
+            sent.notes.try_recv(),
+            Ok(Command::Input(DriveInput::Key { key })) if key == "ArrowDown"
+        ));
+
+        cx.simulate_keystrokes("ctrl-alt-p");
+        click(cx, "note-unlink-n1");
+        assert!(matches!(sent.act(), Some(NotesAction::Unlink(_))));
+        cx.simulate_input("Green");
+        assert_eq!(words(&view, cx), "Green");
     }
 
     fn two_waiting() -> Frame {
