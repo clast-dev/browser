@@ -2488,6 +2488,15 @@ mod tests {
 
         // A reload before there is a page goes to its address.
         let mut sent = window.page_commands();
+        let state = |window: &mut Opened| {
+            (window.view).read_with(window.cx, |view, cx| view.load_state(cx))
+        };
+        assert_eq!(state(&mut window), Some("Loading"));
+        window.change(|frame| frame.tabs.tab_mut("t1").unwrap().loading = true);
+        window.cx.simulate_keystrokes("escape");
+        window.change(|frame| frame.tabs.tab_mut("t1").unwrap().loading = false);
+        assert_eq!(sent_to(&mut sent), [DriveInput::Stop]);
+        assert_eq!(state(&mut window), None, "nothing is loaded");
         window.cx.simulate_keystrokes("f5");
         assert_eq!(sent_to(&mut sent), [navigate(TWO)]);
 
