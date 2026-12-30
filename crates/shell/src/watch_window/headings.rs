@@ -24,10 +24,18 @@ pub(super) struct Headings {
     started: HashMap<String, String>,
     /// Where the person sent each tab, until its page came or did not.
     entered: HashMap<String, Entered>,
-    /// Why a tab has no page of where it last set out for, for the person.
-    failed: HashMap<String, String>,
-    /// How many times each tab set out, by id.
-    loads: HashMap<String, u64>,
+    /// The tabs with an error page, by id.
+    failed: HashMap<String, Failure>,
+    /// How many error pages there were.
+    failures: u64,
+}
+
+struct Failure {
+    number: u64,
+    /// The address whose page did not load.
+    url: String,
+    /// Why, for the person, once that is known.
+    why: Option<String>,
 }
 
 struct Entered {
@@ -97,10 +105,11 @@ impl Headings {
                     entered.set_out(url);
                 }
                 self.started.insert(tab.clone(), url.clone());
-                self.failed.remove(tab);
-                *self.loads.entry(tab.clone()).or_default() += 1;
             }
             Event::NavigationCommitted { tab, .. } | Event::NavigationFailed { tab, .. } => {
+                if let Event::NavigationCommitted { url, .. } = event {
+                    self.commit(tab, url);
+                }
                 let ahead = |entered: &Entered| entered.way == Way::Ahead;
                 if !self.entered.get(tab).is_some_and(ahead) {
                     self.entered.remove(tab);
@@ -117,26 +126,42 @@ impl Headings {
                 self.started.remove(tab);
                 self.entered.remove(tab);
                 self.failed.remove(tab);
-                self.loads.remove(tab);
             }
             _ => {}
         }
     }
 
-    /// The load of `tab` that is on, for [`Self::fail`].
-    pub fn load(&self, tab: &Tab) -> Option<u64> {
-        self.loads.get(&tab.0).copied()
+    fn commit(&mut self, tab: &str, url: &str) {
+        if !is_error_page(url) {
+            self.failed.remove(tab);
+            return;
+        }
+        self.failures += 1;
+        let failure = Failure {
+            number: self.failures,
+            url: self.started.get(tab).cloned().unwrap_or_default(),
+            why: None,
+        };
+        self.failed.insert(tab.to_owned(), failure);
     }
 
-    /// `load` of `tab` ended without its page. The tab can have gone on since.
-    pub fn fail(&mut self, tab: &Tab, load: u64, why: String) {
-        if self.load(tab) == Some(load) {
-            self.failed.insert(tab.0.clone(), why);
+    /// The error page of `tab`: its number for [`Self::explain`], and the
+    /// address it stands for.
+    pub fn failure(&self, tab: &Tab) -> Option<(u64, &str)> {
+        let failure = self.failed.get(&tab.0)?;
+        Some((failure.number, &failure.url))
+    }
+
+    /// The tab can have another page by now.
+    pub fn explain(&mut self, tab: &Tab, number: u64, why: String) {
+        let failure = self.failed.get_mut(&tab.0);
+        if let Some(failure) = failure.filter(|failure| failure.number == number) {
+            failure.why = Some(why);
         }
     }
 
-    pub fn failed(&self, tab: &Tab) -> Option<&str> {
-        self.failed.get(&tab.0).map(String::as_str)
+    pub fn why_failed(&self, tab: &Tab) -> Option<&str> {
+        self.failed.get(&tab.0)?.why.as_deref()
     }
 
     /// When [`Self::give_up`] has something to do.
@@ -206,20 +231,34 @@ mod tests {
     const TWO: &str = "https://two.test/";
 
     #[test]
-    fn a_reason_counts_for_its_own_load_alone() {
+    fn a_reason_counts_for_its_own_error_page_alone() {
         let tab = Tab("t1".into());
         let mut headings = Headings::of(&[("t1", ONE)]);
-        let first = headings.load(&tab).unwrap();
+        let commit = |headings: &mut Headings, url: &str| {
+            let (id, url) = (tab.0.clone(), url.to_owned());
+            headings.follow(&Event::NavigationCommitted { tab: id, url });
+        };
+        let error = "chrome-error://chromewebdata/";
+        commit(&mut headings, error);
+        let (first, url) = headings.failure(&tab).unwrap();
+        assert_eq!(url, ONE);
         // The same address again.
-        let (id, url) = (tab.0.clone(), ONE.to_owned());
-        headings.follow(&Event::NavigationStarted { tab: id, url });
-        let second = headings.load(&tab).unwrap();
-        headings.fail(&tab, second, "refused".into());
-        headings.fail(&tab, first, "reset".into());
-        assert_eq!(headings.failed(&tab), Some("refused"));
-        let (id, url) = (tab.0.clone(), TWO.to_owned());
-        headings.follow(&Event::NavigationStarted { tab: id, url });
-        assert_eq!(headings.failed(&tab), None);
+        commit(&mut headings, error);
+        let (second, _) = headings.failure(&tab).unwrap();
+        headings.explain(&tab, second, "refused".into());
+        headings.explain(&tab, first, "reset".into());
+        assert_eq!(headings.why_failed(&tab), Some("refused"));
+        // An answer without a page leaves the error page there.
+        for url in [TWO, "https://two.test/next"] {
+            let (id, url) = (tab.0.clone(), url.to_owned());
+            let (tab, to) = (id.clone(), url.clone());
+            headings.follow(&Event::NavigationStarted { tab: id, url });
+            headings.follow(&Event::NavigationFailed { tab, url: to });
+        }
+        assert_eq!(headings.why_failed(&tab), Some("refused"));
+        assert_eq!(headings.failure(&tab), Some((second, ONE)));
+        commit(&mut headings, TWO);
+        assert_eq!(headings.failure(&tab), None);
     }
 
     #[test]

@@ -650,13 +650,11 @@ struct Loads {
     count: u64,
     /// Why the tab did not go there.
     error: Option<String>,
-    /// The same, once the person closed the notice.
-    closed: Option<String>,
 }
 
 impl Loads {
     fn next(&mut self) -> u64 {
-        (self.error, self.closed) = (None, None);
+        self.error = None;
         self.count += 1;
         self.count
     }
@@ -718,9 +716,12 @@ struct WatchWindow {
     /// The popup shown last, which never opens again.
     last_popup: Option<u64>,
     loads: Loads,
-    /// Why the person's tab has no page, whoever sent it there, and whether
-    /// they closed that.
-    no_page: Option<(String, bool)>,
+    /// Why the person's tab has no page, whoever sent it there.
+    no_page: Option<String>,
+    /// That was so before they last sent the tab somewhere.
+    no_page_before: bool,
+    /// They closed that, and the list of their tabs has yet to hear of it.
+    load_closed: bool,
     /// The document the last press or key was for, and a popup it opens.
     input_revision: Cell<u64>,
     page_bounds: Cell<Bounds<Pixels>>,
@@ -824,6 +825,8 @@ impl WatchWindow {
             last_popup: None,
             loads: Loads::default(),
             no_page: None,
+            no_page_before: false,
+            load_closed: false,
             input_revision: Cell::default(),
             page_bounds: Cell::default(),
             copies_pending: 0,
@@ -914,10 +917,9 @@ impl WatchWindow {
 
     /// The person's tab has no page because of `why`, or it has one.
     fn has_no_page(&mut self, why: Option<&str>, cx: &mut Context<Self>) {
-        if self.no_page.as_ref().map(|(why, _)| why.as_str()) != why {
-            // The driver can have said so first.
-            let closed = self.loads.closed.take();
-            self.no_page = why.map(|why| (why.to_owned(), closed.as_deref() == Some(why)));
+        if self.no_page.as_deref() != why {
+            self.no_page = why.map(str::to_owned);
+            self.no_page_before = false;
             cx.notify();
         }
     }
@@ -962,6 +964,7 @@ impl WatchWindow {
 
     fn send_load(&mut self, input: DriveInput) {
         let id = self.loads.next();
+        self.no_page_before = true;
         self.send.send(Command::Load { id, input }).ok();
     }
 
@@ -1251,14 +1254,19 @@ impl WatchWindow {
             };
         }
         let error = self.control.error.as_deref();
-        let no_page = self.no_page.as_ref().filter(|(_, closed)| !closed);
-        let no_page = no_page.map(|(why, _)| why.as_str());
+        let (no_page, driver) = (self.no_page.as_deref(), self.loads.error());
+        let load = match self.no_page_before {
+            // The tab did not even set out.
+            true => driver.or(no_page),
+            // It names the server that a redirect led to.
+            false => no_page.or(driver),
+        };
         let right_click = self.control.right_click_notice
             && !self.control.right_click
             && !self.right_click_closed;
         [
             (Notice::Control, error.filter(|_| !self.error_closed)),
-            (Notice::Load, self.loads.error().or(no_page)),
+            (Notice::Load, load),
             (Notice::Stay, self.stay_notice),
             (Notice::Recording, self.recording_error.as_deref()),
             (Notice::Notes, self.notes.error.as_deref()),
@@ -1285,10 +1293,9 @@ impl WatchWindow {
         match notice {
             Notice::Control => self.error_closed = true,
             Notice::Load => {
-                self.loads.closed = self.loads.error.take();
-                if let Some((_, closed)) = &mut self.no_page {
-                    *closed = true;
-                }
+                self.loads.reset();
+                self.no_page = None;
+                self.load_closed = true;
             }
             Notice::Stay => self.clear_stay_notice(),
             Notice::Recording => self.recording_error = None,
