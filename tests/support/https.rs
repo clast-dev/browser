@@ -51,10 +51,13 @@ pub async fn serve() -> u16 {
                         "200 OK".into(),
                         format!("<title>Frame</title><iframe src='{url}'></iframe>"),
                     ),
+                    // `<body>` comes first: on a busy machine the fetch can end
+                    // before the parser reaches the end of the page, which is
+                    // where it would make a body of its own.
                     "/fetch" => (
                         "200 OK".into(),
                         format!(
-                            "<title>waits</title><script>const say = (what) => {{ document.title = what; document.body.append('fetch ' + what); }}; fetch('{url}').then(() => say('allowed'), () => say('blocked'))</script>"
+                            "<title>waits</title><body><script>const say = (what) => {{ document.title = what; document.body.append('fetch ' + what); }}; fetch('{url}').then(() => say('allowed'), () => say('blocked'))</script>"
                         ),
                     ),
                     _ => (
