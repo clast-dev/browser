@@ -808,15 +808,19 @@ async fn serve_framed(page: &str, frame: &'static str) -> String {
     let page = page.replace("<iframe", &framed);
     tokio::spawn(async move {
         while let Ok((mut stream, _)) = listener.accept().await {
-            let mut request = [0; 4096];
-            let read = stream.read(&mut request).await.unwrap_or(0);
-            let framed = request[..read].starts_with(b"GET /frame");
-            let body = if framed { frame } else { &page };
-            let response = format!(
-                "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            let _ = stream.write_all(response.as_bytes()).await;
+            let page = page.clone();
+            // Firefox also opens connections it sends nothing on.
+            tokio::spawn(async move {
+                let mut request = [0; 4096];
+                let read = stream.read(&mut request).await.unwrap_or(0);
+                let framed = request[..read].starts_with(b"GET /frame");
+                let body = if framed { frame } else { &page };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+            });
         }
     });
     format!("http://127.0.0.1:{port}/")
@@ -1617,24 +1621,28 @@ async fn click_page() -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>)
     let asks = asked.clone();
     tokio::spawn(async move {
         while let Ok((mut stream, _)) = listener.accept().await {
-            let mut request = [0; 4096];
-            let read = stream.read(&mut request).await.unwrap_or(0);
-            let request = String::from_utf8_lossy(&request[..read]);
-            let path = request.split(' ').nth(1).unwrap_or_default();
-            if let Some((_, name)) = path.split_once('?') {
-                asks.lock().unwrap().push(name.to_owned());
-            }
-            let (kind, body) = match path {
-                "/drawing" => (
-                    "image/svg+xml",
-                    "<svg xmlns='http://www.w3.org/2000/svg'><a href='/?inside'>\
-                     <rect width='300' height='40'/></a></svg>",
-                ),
-                _ => ("text/html", include_str!("click-keys.html")),
-            };
-            let head = format!("HTTP/1.1 200 OK\r\ncontent-type: {kind}\r\nconnection: close");
-            let page = format!("{head}\r\ncontent-length: {}\r\n\r\n{body}", body.len());
-            let _ = stream.write_all(page.as_bytes()).await;
+            let asks = asks.clone();
+            // Firefox also opens connections it sends nothing on.
+            tokio::spawn(async move {
+                let mut request = [0; 4096];
+                let read = stream.read(&mut request).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&request[..read]);
+                let path = request.split(' ').nth(1).unwrap_or_default();
+                if let Some((_, name)) = path.split_once('?') {
+                    asks.lock().unwrap().push(name.to_owned());
+                }
+                let (kind, body) = match path {
+                    "/drawing" => (
+                        "image/svg+xml",
+                        "<svg xmlns='http://www.w3.org/2000/svg'><a href='/?inside'>\
+                         <rect width='300' height='40'/></a></svg>",
+                    ),
+                    _ => ("text/html", include_str!("click-keys.html")),
+                };
+                let head = format!("HTTP/1.1 200 OK\r\ncontent-type: {kind}\r\nconnection: close");
+                let page = format!("{head}\r\ncontent-length: {}\r\n\r\n{body}", body.len());
+                let _ = stream.write_all(page.as_bytes()).await;
+            });
         }
     });
     (url, asked)
@@ -2700,20 +2708,24 @@ async fn page_with_links(links: &[&str]) -> String {
     let origin = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move {
         while let Ok((mut stream, _)) = listener.accept().await {
-            let mut request = [0; 4096];
-            let read = stream.read(&mut request).await.unwrap_or(0);
-            let response = if request[..read].starts_with(b"GET /away ") {
-                "HTTP/1.1 302 Found\r\nlocation: myapp://done?code=1\r\n\
-                 content-length: 0\r\nconnection: close\r\n\r\n"
-                    .to_owned()
-            } else {
-                format!(
-                    "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\n\
-                     content-length: {}\r\nconnection: close\r\n\r\n{page}",
-                    page.len()
-                )
-            };
-            let _ = stream.write_all(response.as_bytes()).await;
+            let page = page.clone();
+            // #1200: Firefox also opens connections it sends nothing on.
+            tokio::spawn(async move {
+                let mut request = [0; 4096];
+                let read = stream.read(&mut request).await.unwrap_or(0);
+                let response = if request[..read].starts_with(b"GET /away ") {
+                    "HTTP/1.1 302 Found\r\nlocation: myapp://done?code=1\r\n\
+                     content-length: 0\r\nconnection: close\r\n\r\n"
+                        .to_owned()
+                } else {
+                    format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\n\
+                         content-length: {}\r\nconnection: close\r\n\r\n{page}",
+                        page.len()
+                    )
+                };
+                let _ = stream.write_all(response.as_bytes()).await;
+            });
         }
     });
     origin

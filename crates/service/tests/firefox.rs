@@ -1303,11 +1303,23 @@ async fn a_press_that_crashes_a_firefox_page_ends_at_once() {
         info.crashed && info.url == format!("{url}#held"),
         "{info:?}"
     );
-    let right = DriveInput::RightClick { x: 20.0, y: 20.0 };
-    for input in [DriveInput::Reload, right] {
-        let sent = person.browser().drive(&grant.workspace, &tab, input);
-        sent.await.unwrap();
+    let reload = DriveInput::Reload;
+    let sent = person.browser().drive(&grant.workspace, &tab, reload);
+    sent.await.unwrap();
+    // #1162: input to a page that is still being replaced is dropped.
+    let started = Instant::now();
+    loop {
+        let shown = person.browser().watched_dialog(&grant.workspace, &tab);
+        let state = shown.await.unwrap();
+        if !state.opening && !state.loading {
+            break;
+        }
+        assert!(started.elapsed() < Duration::from_secs(20), "{state:?}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
+    let right = DriveInput::RightClick { x: 20.0, y: 20.0 };
+    let sent = person.browser().drive(&grant.workspace, &tab, right);
+    sent.await.unwrap();
     person
         .browser()
         .drive_end(&grant.workspace, &tab)
