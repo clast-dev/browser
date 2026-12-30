@@ -44,9 +44,10 @@ pub struct State {
     /// The load that failed last, and why.
     pub load_failure: Option<(u64, String)>,
     pub error: Option<String>,
-    /// The error answers the person or says why control ended: a later
-    /// poll that succeeds does not clear it, unless it shows that a browser
-    /// that was away is back.
+    /// The error answers the person or says why control ended: only what the
+    /// person asks for next clears it, or a poll that shows that a browser
+    /// that was away is back. Input that was queued behind the one that failed
+    /// does not.
     keep_error: bool,
     /// Counts the steps the person asked for ([`Step::Asked`]).
     pub transition: u64,
@@ -86,7 +87,8 @@ impl State {
             self.loading = false;
         }
         let error = self.failed.take();
-        self.update_error(error, step == Step::Poll, self.was_driving);
+        let idle = step == Step::Other && !driving && error.is_none();
+        self.update_error(error, step == Step::Poll || idle, self.was_driving);
         if step == Step::Asked {
             self.transition += 1;
         }
