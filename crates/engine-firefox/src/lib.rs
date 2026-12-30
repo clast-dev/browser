@@ -2077,6 +2077,12 @@ impl Context for FirefoxContext {
     }
 
     async fn undo(&self, tab: &TabId, input: &DriveInput) -> Result<Driven> {
+        // An empty composition also brings the tab to the front, for a person
+        // who takes it. One that only cancels must not.
+        if matches!(input, DriveInput::Compose { text, .. } if text.is_empty()) {
+            self.composed(&self.in_use(tab)?).await;
+            return Ok(Driven::Done);
+        }
         self.drive_input(tab, input, Press::default(), false).await
     }
 
