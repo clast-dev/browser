@@ -626,22 +626,33 @@ impl BrowserWindow {
             first = self.own.update(cx, |own, _| own.first_address.take());
             first = first.filter(|_| tab.is_some() && *tab == self.shown);
         }
+        // It can have set out before the person left it, or since they are
+        // back, and one that did not open leaves the field empty.
+        let heading = self.own.read(cx).first_heading().map(str::to_owned);
+        let heading =
+            heading.filter(|_| !self.expecting && (failed || self.leaving == Leaving::No));
         first = first.or(back.and_then(|(url, going)| (!going).then_some(url)));
         self.sync_title(row.as_ref(), window);
         let url = row.as_ref().map_or("", |row| match row.url.as_str() {
-            "about:blank" => "",
+            "about:blank" => heading.as_deref().unwrap_or_default(),
             url => url,
         });
         if failed && self.shown.is_none() {
             // The address went nowhere, so it is the person's to send again.
             self.address.update(cx, |view, _| view.submitted(""));
             self.focus_address(false, window, cx);
-        } else if first.is_none() && self.leaving == Leaving::No && !self.expecting {
+        } else if first.is_none()
+            && !self.expecting
+            && (self.leaving == Leaving::No || heading.is_some())
+        {
             // What the person typed for the new tab meanwhile stays.
             let replaces = switched && arrival.is_none() && !drafted;
             self.address.update(cx, |view, cx| {
                 view.sync(url, replaces, true, window, cx);
             });
+        }
+        if heading.is_some() {
+            self.leaving = Leaving::Loading;
         }
         if let Some(url) = first {
             self.send_page(DriveInput::Navigate { url }, window, cx);
@@ -815,9 +826,10 @@ impl BrowserWindow {
         let url = match &self.showing {
             Showing::Home => String::new(),
             Showing::Own => {
-                let active = self.own.read(cx).frame().active();
-                let url = active.map(|row| row.url.clone());
-                url.filter(|url| url != "about:blank").unwrap_or_default()
+                let own = self.own.read(cx);
+                let url = own.frame().active().map(|row| row.url.as_str());
+                let url = url.filter(|url| *url != "about:blank");
+                url.or(own.first_heading()).unwrap_or_default().to_owned()
             }
             Showing::Agent(page) => editable(page.read(cx).address()),
         };
@@ -1230,6 +1242,29 @@ impl BrowserWindow {
         }
     }
 
+    fn key_in_page(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.page_has_keys(window, cx) {
+            self.escape_load(event, window, cx);
+        }
+    }
+
+    /// Escape stops the load of the person's tab. The page itself hears of that
+    /// only once the browser answered, up to a second later.
+    fn escape_load(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // A held one was for what it closed over the page.
+        if event.keystroke.key != "escape" || event.is_held {
+            return;
+        }
+        let covered = self.page.as_ref().is_none_or(|page| {
+            let page = page.read(cx);
+            page.popup.is_some() || !page.composer.marked().is_empty()
+        });
+        if !covered && self.loads(cx) && self.can_go(&DriveInput::Stop, cx) {
+            cx.stop_propagation();
+            self.go(DriveInput::Stop, window, cx);
+        }
+    }
+
     /// From a button of the window the agent's page hears of the keys, too: it
     /// takes Escape for what is open over it. So does a screen, which closes.
     fn key_for_page(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -1238,6 +1273,11 @@ impl BrowserWindow {
             && !page.read(cx).focus.contains_focused(window, cx)
         {
             page.update(cx, |page, cx| page.key_down(event, window, cx));
+        }
+        // One that ended an edit of the address gave the page the keys.
+        let elsewhere = !self.address.read(cx).has_focus(window, cx);
+        if self.agent().is_none() && elsewhere && !self.page_has_keys(window, cx) {
+            self.escape_load(event, window, cx);
         }
     }
 
@@ -1568,6 +1608,9 @@ impl Render for BrowserWindow {
                     .child(
                         div()
                             .debug_selector(|| "page-area".into())
+                            // Not around the address: a key that ends its edit
+                            // is not for the page.
+                            .capture_key_down(cx.listener(Self::key_in_page))
                             .relative()
                             .flex_1()
                             .min_h_0()
@@ -1903,6 +1946,221 @@ mod tests {
             window.change(|frame| assert!(frame.tabs.select(&Tab("t0".into()))));
             assert_eq!(window.shows_home(), !loading);
         }
+    }
+
+    #[gpui::test]
+    fn a_tab_that_still_loads_its_first_page_shows_where_it_goes(cx: &mut TestAppContext) {
+        let mut window = open(cx, &["about:blank", TWO]);
+        let own = window.view.read_with(window.cx, |view, _| view.own.clone());
+        let switch = |window: &mut Opened, id: &str, loading| {
+            window.change(|frame| {
+                assert!(frame.tabs.select(&Tab(id.into())));
+                frame.tabs.tab_mut("t0").unwrap().loading = loading;
+            });
+        };
+        switch(&mut window, "t1", true);
+        own.update(window.cx, |own, cx| own.starts("t0", ONE, cx));
+        switch(&mut window, "t0", true);
+        assert!(!window.shows_home() && window.page_has_keys());
+        assert_eq!((window.address(), window.loads()), (ONE.into(), 0));
+        let mut sent = window.page_commands();
+        let stop = window.cx.debug_bounds("toolbar-Stop").unwrap().center();
+        window.cx.simulate_click(stop, Modifiers::none());
+        assert_eq!(sent_to(&mut sent), [DriveInput::Stop]);
+        window.change(|_| {});
+        assert!(window.shows_home(), "also before the browser says so");
+        window.change(|frame| frame.tabs.tab_mut("t0").unwrap().loading = false);
+        assert_eq!(window.address(), "");
+
+        // The load of the tab's own blank page goes nowhere.
+        own.update(window.cx, |own, cx| own.starts("t0", ONE, cx));
+        own.update(window.cx, |own, cx| own.starts("t0", "about:blank", cx));
+        switch(&mut window, "t1", true);
+        switch(&mut window, "t0", true);
+        assert!(window.shows_home());
+
+        // The browser can say so once the person is back.
+        own.update(window.cx, |own, cx| own.starts("t0", ONE, cx));
+        assert!(!window.shows_home() && window.page_has_keys());
+        assert_eq!(window.address(), ONE);
+    }
+
+    #[gpui::test]
+    fn a_blank_tab_of_a_page_does_not_show_an_address_it_only_goes_to(cx: &mut TestAppContext) {
+        let mut window = open(cx, &[TWO]);
+        window.change(|frame| {
+            arrive(frame, "t1", "about:blank");
+            frame.tabs.select(&Tab("t1".into()));
+            frame.tabs.tab_mut("t1").unwrap().loading = true;
+        });
+        let own = window.view.read_with(window.cx, |view, _| view.own.clone());
+        own.update(window.cx, |own, cx| own.starts("t1", ONE, cx));
+        window.cx.run_until_parked();
+        assert_eq!(window.address(), "");
+    }
+
+    #[gpui::test]
+    fn a_page_that_did_not_load_is_not_called_loaded(cx: &mut TestAppContext) {
+        let mut window = open(cx, &[ONE, TWO]);
+        let state = |window: &mut Opened| {
+            (window.view).read_with(window.cx, |view, cx| view.load_state(cx))
+        };
+        assert_eq!(state(&mut window), Some("Loaded"));
+        let failed = |frame: &mut Frame| {
+            frame.tabs.tab_mut("t0").unwrap().navigation_error = Some("No.".into());
+        };
+        window.change(failed);
+        assert_eq!(state(&mut window), Some("Failed"));
+        window.change(|frame| frame.tabs.tab_mut("t0").unwrap().loading = true);
+        assert_eq!(state(&mut window), Some("Loading"));
+        window.change(|frame| assert!(frame.tabs.select(&Tab("t1".into()))));
+        assert_eq!(state(&mut window), Some("Loaded"), "another tab");
+        window.change(|frame| {
+            assert!(frame.tabs.select(&Tab("t0".into())));
+            arrive(frame, "t0", ONE);
+            frame.tabs.tab_mut("t0").unwrap().loading = false;
+        });
+        assert_eq!(state(&mut window), Some("Loaded"), "after a reload");
+    }
+
+    #[gpui::test]
+    fn a_first_loads_address_is_back_after_an_edit_or_a_tab_that_did_not_open(
+        cx: &mut TestAppContext,
+    ) {
+        let mut window = open(cx, &["about:blank", TWO]);
+        let own = window.view.read_with(window.cx, |view, _| view.own.clone());
+        window.change(|frame| frame.tabs.tab_mut("t0").unwrap().loading = true);
+        own.update(window.cx, |own, cx| own.starts("t0", ONE, cx));
+        window.cx.run_until_parked();
+        assert_eq!(window.address(), ONE);
+        window.enter("zzz");
+        window.cx.simulate_keystrokes("escape");
+        assert_eq!(window.address(), ONE);
+        assert!(window.page_has_keys());
+
+        window.cx.simulate_keystrokes("ctrl-t");
+        assert!(window.shows_home());
+        assert_eq!(window.address(), "");
+        window.answer(TabCommand::Open(None), Some("No room."));
+        assert!(!window.shows_home());
+        assert_eq!(window.address(), ONE);
+        window.cx.simulate_keystrokes("ctrl-t");
+        window.enter("zzz");
+        window.answer(TabCommand::Open(None), Some("No room."));
+        assert_eq!(window.address(), "zzz", "what the person typed meanwhile");
+    }
+
+    #[gpui::test]
+    fn an_address_still_to_be_sent_goes_before_an_older_one_on_its_way(cx: &mut TestAppContext) {
+        const THREE: &str = "https://three.test/";
+        let mut window = open(cx, &["about:blank", TWO]);
+        window.enter(ONE);
+        window.cx.simulate_keystrokes("enter");
+        window.enter(THREE);
+        window.cx.simulate_keystrokes("enter");
+        window.change(|frame| assert!(frame.tabs.select(&Tab("t1".into()))));
+        let own = window.view.read_with(window.cx, |view, _| view.own.clone());
+        own.update(window.cx, |own, cx| own.starts("t0", ONE, cx));
+        window.change(|frame| {
+            assert!(frame.tabs.select(&Tab("t0".into())));
+            frame.tabs.tab_mut("t0").unwrap().loading = true;
+        });
+        assert_eq!((window.address(), window.loads()), (THREE.into(), 1));
+    }
+
+    /// What a press of `keys` asks the page for, apart from its size.
+    fn asks(
+        window: &mut Opened,
+        sent: &mut mpsc::UnboundedReceiver<Command>,
+        keys: &str,
+    ) -> Vec<Command> {
+        window.cx.simulate_keystrokes(keys);
+        let sent = std::iter::from_fn(|| sent.try_recv().ok());
+        let asks = sent.filter(|sent| !matches!(sent, Command::View { .. } | Command::TakeControl));
+        asks.collect()
+    }
+
+    fn stops(sent: &[Command]) -> bool {
+        matches!(sent, [Command::Load { input, .. }] if *input == DriveInput::Stop)
+    }
+
+    #[gpui::test]
+    fn escape_stops_a_load_from_the_moment_stop_shows(cx: &mut TestAppContext) {
+        let mut window = open(cx, &[ONE, TWO]);
+        window.activate();
+        let page = own_page(&mut window);
+        let mut sent = window.page_commands();
+        assert_eq!(asks(&mut window, &mut sent, "escape"), [], "nothing loads");
+        window.enter("three.test");
+        window.cx.simulate_keystrokes("enter");
+        assert_eq!(sent_to(&mut sent), [navigate("https://three.test/")]);
+        // The page hears of a load up to a second after the list.
+        window.change(|frame| frame.tabs.tab_mut("t0").unwrap().loading = true);
+        assert!(stops(&asks(&mut window, &mut sent, "escape")));
+        for opening in [true, false] {
+            page.update(window.cx, |page, _| {
+                (page.control.opening, page.control.loading) = (opening, true);
+            });
+            assert!(stops(&asks(&mut window, &mut sent, "escape")));
+        }
+        // Also while the page is still being taken.
+        page.update(window.cx, |page, _| page.control = Control::default());
+        assert!(stops(&asks(&mut window, &mut sent, "escape")));
+
+        window.enter("two");
+        assert_eq!(asks(&mut window, &mut sent, "escape"), [], "the list goes");
+        assert_eq!(asks(&mut window, &mut sent, "escape"), [], "then the edit");
+        assert_eq!(window.address(), ONE);
+        assert!(stops(&asks(&mut window, &mut sent, "escape")));
+
+        // From a button of the window, too.
+        window.view.update_in(window.cx, |view, window, cx| {
+            view.focus_address(false, window, cx);
+            window.focus_prev(cx);
+            assert!(!view.address.read(cx).has_focus(window, cx));
+            assert!(!view.page_has_keys(window, cx));
+        });
+        assert!(stops(&asks(&mut window, &mut sent, "escape")));
+    }
+
+    #[gpui::test]
+    fn escape_for_what_lies_over_a_loading_page_leaves_the_load(cx: &mut TestAppContext) {
+        let mut window = open(cx, &[ONE]);
+        window.activate();
+        let page = own_page(&mut window);
+        let mut sent = window.page_commands();
+        window.change(|frame| frame.tabs.tab_mut("t0").unwrap().loading = true);
+        page.update_in(window.cx, |page, window, cx| {
+            page.pending = None;
+            page.update_control(asked(true), window);
+            cx.notify();
+        });
+        window.cx.run_until_parked();
+        let started = Instant::now();
+        while !page.read_with(window.cx, |page, _| page.can_answer()) {
+            assert!(started.elapsed() < Duration::from_secs(20));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(matches!(
+            asks(&mut window, &mut sent, "escape")[..],
+            [Command::Answer { accept: false, .. }]
+        ));
+        page.update(window.cx, |page, _| {
+            page.pending = None;
+            page.control.dialog = None;
+        });
+        // The repeats of the Escape that closed something.
+        window.cx.update(|window, cx| {
+            let held = KeyDownEvent {
+                keystroke: Keystroke::parse("escape").unwrap(),
+                is_held: true,
+                prefer_character_input: false,
+            };
+            window.dispatch_event(gpui::PlatformInput::KeyDown(held), cx);
+        });
+        window.cx.run_until_parked();
+        assert_eq!(asks(&mut window, &mut sent, ""), []);
+        assert!(stops(&asks(&mut window, &mut sent, "escape")));
     }
 
     #[gpui::test]
