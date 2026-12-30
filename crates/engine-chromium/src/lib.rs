@@ -2204,6 +2204,9 @@ impl Shared {
             self.register_setup(&fresh, &waiting.id, &waiting.item)
                 .await?;
         }
+        // Making the page took a moment. Refused here, the tab stays
+        // unloaded with its address.
+        clast_browser_engine::may_start()?;
         if let Some(wait) = wait {
             {
                 let mut registry = self.tabs.lock().await;
@@ -7745,8 +7748,8 @@ impl Context for ChromiumContext {
         clast_browser_engine::may_start()?;
         let (tab, restored) = self.loaded(tab, true).await?;
         let _busy = tab.turn_on_any_page().await?;
-        // Restoring already replaced the page: a refusal here would leave
-        // the tab blank.
+        // Restoring asked last before it replaced the page: a refusal here
+        // would leave the tab blank.
         if !restored {
             clast_browser_engine::may_start()?;
         }

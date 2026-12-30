@@ -282,6 +282,7 @@ impl Engine for LoginEngine {
             Capability::Snapshot,
             Capability::Events,
             Capability::FillLogin,
+            Capability::Takeover,
         ]
     }
 

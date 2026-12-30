@@ -815,6 +815,29 @@ async fn a_field_replaced_while_the_prompt_is_open_is_not_filled() {
     assert!(env.logins.filled().is_empty());
 }
 
+/// #831: the person had the tab while the fill waited, and may have left
+/// another page or field there.
+#[tokio::test]
+async fn a_tab_taken_and_handed_back_while_the_prompt_is_open_is_not_filled() {
+    let env = start().await;
+    let mut window = env.window().await;
+    let agent = window.agent(&env).await;
+
+    let filling = fill(agent.client, &agent.tab, &agent.field);
+    let ask = asked(&mut window.profile).await;
+    let host = &mut window.host;
+    host.browser().take_over(&agent.tab).await.unwrap();
+    host.browser().hand_back(&agent.tab).await.unwrap();
+    window
+        .profile
+        .allow_login_fill(ask.request, SigninScope::Site, None)
+        .await
+        .unwrap();
+    let (_, filled) = done(filling).await;
+    assert_eq!(code(filled), Some(ErrorCode::UnderHumanControl));
+    assert!(env.logins.filled().is_empty());
+}
+
 #[tokio::test]
 async fn a_revoked_grant_or_approval_while_the_prompt_is_open_fills_nothing() {
     let env = start().await;

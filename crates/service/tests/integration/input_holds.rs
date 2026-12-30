@@ -919,6 +919,7 @@ async fn a_press_queued_behind_a_takeover_presses_nothing() {
         tokio::spawn(async move { person.browser().take_over(&tab).await.map(|()| person) });
     tokio::time::sleep(Duration::from_millis(200)).await;
     let tab = env.tab.clone();
+    agent.set_action("press");
     let pressing = tokio::spawn(async move { agent.press(&tab, None, "a").await });
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(!taking.is_finished() && !pressing.is_finished());
@@ -933,6 +934,8 @@ async fn a_press_queued_behind_a_takeover_presses_nothing() {
         Some(ErrorCode::UnderHumanControl)
     );
     assert!(presses(&env).is_empty(), "{:?}", env.log());
+    let receipt = other.automation().receipt("press").await.unwrap();
+    assert!(receipt.before_dispatch, "{receipt:?}");
 }
 
 /// A pick start that waits on the tab's gate while a takeover runs finds the
@@ -951,6 +954,7 @@ async fn a_pick_start_queued_behind_a_takeover_starts_nothing() {
         tokio::spawn(async move { person.browser().take_over(&tab).await.map(|()| person) });
     tokio::time::sleep(Duration::from_millis(200)).await;
     let tab = env.pending.clone();
+    agent.set_action("pick");
     let picking = tokio::spawn(async move { agent.pick_start(&tab).await });
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(!taking.is_finished() && !picking.is_finished());
@@ -964,6 +968,9 @@ async fn a_pick_start_queued_behind_a_takeover_starts_nothing() {
         code(picking.await.unwrap()),
         Some(ErrorCode::UnderHumanControl)
     );
+    // It could have stopped a drag before it waited.
+    let receipt = other.automation().receipt("pick").await.unwrap();
+    assert!(!receipt.before_dispatch, "{receipt:?}");
     // No pick runs: the person can start their own.
     person.pick_start(&env.pending).await.unwrap();
 }
