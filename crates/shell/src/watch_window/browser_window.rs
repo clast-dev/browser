@@ -2322,6 +2322,22 @@ mod tests {
         });
         fails(&mut window, Some(why));
         assert_eq!(says(&mut window), None);
+        // Or it says so only after they closed the reason.
+        own.update(window.cx, |own, cx| own.starts("t0", ONE, cx));
+        window.change(|_| {});
+        assert_eq!(says(&mut window).as_deref(), Some(why));
+        let page = window
+            .view
+            .read_with(window.cx, |view, _| view.page.clone());
+        let load = page.unwrap().update(window.cx, |page, _| page.loads.next());
+        closes(&mut window, |_| {});
+        let page = window
+            .view
+            .read_with(window.cx, |view, _| view.page.clone());
+        page.unwrap().update(window.cx, |page, _| {
+            page.loads.failed(&(load, "The same.".into()));
+        });
+        assert_eq!(says(&mut window), None, "it stays closed");
     }
 
     #[gpui::test]
