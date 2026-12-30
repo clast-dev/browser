@@ -724,7 +724,8 @@ struct WatchWindow {
     /// The last key only started or went on with a sequence, such as that of
     /// the Compose key, which types something at its end.
     in_sequence: bool,
-    /// Windows typed the last key itself. It can have been a dead key.
+    /// Windows typed the last key with a character itself. It can have been a
+    /// dead key, whose accent waits for the next one.
     maybe_dead: bool,
     prompt: Option<Prompt>,
     dialog_input: DialogInput,
@@ -2388,7 +2389,8 @@ impl WatchWindow {
             self.maybe_dead = true;
             return;
         }
-        let maybe_dead = std::mem::take(&mut self.maybe_dead);
+        let maybe_dead = self.maybe_dead;
+        self.maybe_dead &= event.keystroke.key_char.is_none();
         let after_sequence =
             std::mem::replace(&mut self.in_sequence, in_sequence(&event.keystroke));
         // The input method's while it composes, or ends what it composed for
@@ -3507,6 +3509,10 @@ mod tests {
                 prefer_character_input: true,
             });
             cx.update(|window, cx| window.dispatch_event(pressed, cx));
+            assert!(view.update(cx, |view, _| view.maybe_dead), "{dead}");
+            // The accent waits on: Windows never sees a key the page took.
+            let arrow = Keystroke::parse("left").unwrap();
+            cx.update(|window, cx| window.dispatch_keystroke(arrow, cx));
             assert!(view.update(cx, |view, _| view.maybe_dead), "{dead}");
             cx.update(|window, cx| window.dispatch_keystroke(stroke("a", "a"), cx));
             assert!(!view.update(cx, |view, _| view.maybe_dead), "{dead}");
