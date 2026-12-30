@@ -851,6 +851,11 @@ impl BrowserWindow {
             });
             if let Some(tab) = tab {
                 view.own.update(cx, |own, _| own.dismiss(&tab));
+                if view.leaving == Leaving::Asked {
+                    // That load did not even start.
+                    view.leaving = Leaving::No;
+                    view.sync(window, cx);
+                }
             }
             view.follow_composition(window, cx);
             cx.notify();
@@ -3092,7 +3097,12 @@ mod tests {
                 page.loads.failed(&(page.loads.count, "Refused.".into()));
             });
             assert_eq!(view.load_state(cx), Some("Failed"));
+            page.update(cx, |page, cx| {
+                page.close_notice(crate::watch_window::Notice::Load, cx)
+            });
         });
+        window.cx.run_until_parked();
+        assert!(window.shows_home(), "it stayed blank");
     }
 
     #[gpui::test]
