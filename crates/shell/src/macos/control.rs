@@ -279,7 +279,7 @@ mod tests {
     use gpui::Focusable as _;
     use tokio::sync::mpsc;
 
-    use super::super::Command;
+    use super::super::{Command, Update};
     use super::*;
     use crate::sessions::SessionKey;
 
@@ -618,8 +618,15 @@ mod tests {
             cx.notify();
         });
         cx.run_until_parked();
-        for (cross, picked) in [("close-t1", "t1"), ("close-t2", "t2")] {
+        for (cross, picked, home) in [
+            ("close-t1", "t1", false),
+            ("close-t2", "t2", false),
+            ("close-t2", "t2", true),
+        ] {
             shell.update_in(cx, |shell, window, cx| {
+                if home {
+                    shell.show_home(window, cx);
+                }
                 shell.toggle_history(window, cx);
                 let view = shell.history_view().unwrap();
                 view.focus_handle(cx).focus(window, cx);
@@ -635,6 +642,16 @@ mod tests {
                 Ok(Command::Browser(Action::Tab(TabCommand::Select(tab)))) if tab.0 == picked
             ));
             assert!(!shell.read_with(cx, |shell, _| shell.history_open()));
+            shell.update_in(cx, |shell, window, cx| {
+                let mut frame = shell.frame.clone();
+                assert!(frame.tabs.select(&Tab(picked.into())));
+                shell.update(Update::Selected(frame), window, cx);
+            });
+            cx.run_until_parked();
+            shell.read_with(cx, |shell, _| {
+                assert_eq!(shell.on_screen(), Some((Kind::Window, Tab(picked.into()))));
+                assert!(!shell.home_visible() && !shell.history_open());
+            });
             // The window has its shortcuts.
             for open in [true, false] {
                 cx.simulate_keystrokes("cmd-y");
