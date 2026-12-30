@@ -108,7 +108,7 @@ impl Fixture {
     }
 
     /// Waits for the page of a tab that the link opened. The tab is known
-    /// before: a snapshot that meets the page's arrival is refused.
+    /// before: a snapshot is refused when the page commits meanwhile.
     async fn loaded(&self, tab: &Tab) {
         self.titled(tab, "other").await;
     }

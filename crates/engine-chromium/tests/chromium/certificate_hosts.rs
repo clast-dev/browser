@@ -134,6 +134,8 @@ async fn a_frame_of_another_site_follows_the_accepted_hosts() {
             "https://127.0.0.1:{port}/frame?https://localhost:{port}/fetch?https://{asked}:{port}/"
         );
         let want = format!("fetch {said}");
+        let fetched = format!("https://{asked}:{port}/");
+        let mut last = String::new();
         let shown = async {
             // Chromium drops a certificate check when a page or a frame
             // finishes loading meanwhile. The log then says to load again.
@@ -141,10 +143,17 @@ async fn a_frame_of_another_site_follows_the_accepted_hosts() {
                 let since = context.network(&tab).await.unwrap().entries.len();
                 context.navigate(&tab, &url).await.unwrap();
                 loop {
-                    if context.snapshot(&tab).await.unwrap().text.contains(&want) {
+                    last = context.snapshot(&tab).await.unwrap().text;
+                    let listed = context.network(&tab).await.unwrap().entries;
+                    // The page can know that its fetch failed before the
+                    // browser reports why.
+                    let refused = |r: &NetworkRequest| {
+                        r.url == fetched && r.failure.as_deref() == Some(REFUSED)
+                    };
+                    let ended = said == "allowed" || listed.iter().skip(since).any(refused);
+                    if ended && last.contains(&want) {
                         return;
                     }
-                    let listed = context.network(&tab).await.unwrap().entries;
                     let dropped = |r: &NetworkRequest| {
                         (r.failure.as_ref()).is_some_and(|f| f.contains("load it again"))
                     };
@@ -159,11 +168,8 @@ async fn a_frame_of_another_site_follows_the_accepted_hosts() {
             .await
             .is_err()
         {
-            // The log alone does not say whether the frame never wrote its text
-            // or the snapshot missed it.
             let listed = context.network(&tab).await.unwrap().entries;
-            let snapshot = context.snapshot(&tab).await.map(|s| s.text);
-            panic!("{asked}: never {want:?} in {snapshot:#?}: {listed:#?}");
+            panic!("{asked}: never {want:?} in {last}: {listed:#?}");
         }
     }
 }
