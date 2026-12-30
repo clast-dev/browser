@@ -1283,7 +1283,9 @@ async fn native_picker_queues_a_note_and_draws_its_marker(
     }
     let field = field_editor(&native).unwrap();
     field.setSelectedRange(NSRange::new(5, 0));
+    let picked = picking(cx);
     watched_notes::click_beside_the_field(cx, window, &chrome).await;
+    assert_eq!(picking(cx), picked, "a click on the editor picks nothing");
     watched_notes::refused_add_goes_on(cx, &native).await;
     let first = picking(cx).unwrap();
     let pick_shortcut = || {

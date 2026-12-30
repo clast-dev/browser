@@ -66,9 +66,11 @@ pub(super) async fn refused_add_goes_on(cx: &mut AsyncApp, native: &NSWindow) {
     let before = field_editor(native).unwrap().string().to_string();
     // More than a note can hold.
     let long = "z".repeat(5000);
-    field_editor(native)
-        .unwrap()
-        .setString(&NSString::from_str(&long));
+    let field = field_editor(native).unwrap();
+    field.setString(&NSString::from_str(&long));
+    field.scrollRangeToVisible(field.selectedRange());
+    let seen = field.visibleRect();
+    assert!(seen.origin.x > 0., "the end of the text is in view");
     add_and_type_on(native);
     wait_for(cx, "the field takes words again", |_| {
         field_editor(native)?.isEditable().then_some(())
@@ -76,6 +78,7 @@ pub(super) async fn refused_add_goes_on(cx: &mut AsyncApp, native: &NSWindow) {
     .await;
     let field = field_editor(native).unwrap();
     assert_eq!(field.string().length(), long.len());
+    assert_eq!(field.visibleRect(), seen, "the text scrolled away");
     field.setSelectedRange(NSRange::new(0, long.len()));
     key(native, "z", 6, NSEventModifierFlags::empty());
     assert_eq!(field.string().to_string(), "z", "typed after the refusal");

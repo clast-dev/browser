@@ -80,11 +80,19 @@ impl Editor {
         }
     }
 
+    fn is_editable(&self) -> bool {
+        match self.field.currentEditor() {
+            Some(editor) => editor.isEditable(),
+            None => self.field.isEditable(),
+        }
+    }
+
+    /// While someone writes, only the field editor's flag counts. Setting the
+    /// field's own then would scroll a long text back to its start.
     fn set_editable(&self, editable: bool) {
-        self.field.setEditable(editable);
-        // The field editor of a field being written in keeps its own flag.
-        if let Some(editor) = self.field.currentEditor() {
-            editor.setEditable(editable);
+        match self.field.currentEditor() {
+            Some(editor) => editor.setEditable(editable),
+            None => self.field.setEditable(editable),
         }
     }
 
@@ -448,7 +456,7 @@ impl Shell {
             editor.target.clone_from(&target);
         }
         let editable = !partly_added && !editor.settled;
-        if controls.field.isEditable() != editable {
+        if controls.is_editable() != editable {
             controls.set_editable(editable);
         }
         editor
