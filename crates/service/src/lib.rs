@@ -249,7 +249,7 @@ pub struct Service {
     /// Set when each session has its own browser.
     session_browsers: std::sync::OnceLock<SessionBrowsers>,
     /// Set by [`Service::close_browsers`]: no browser starts after it.
-    browsers_closed: AtomicBool,
+    browsers_closed: tokio::sync::watch::Sender<bool>,
     /// Held while a workspace for the person's tabs takes the place of the
     /// last one: there is one at a time.
     replacing_person: tokio::sync::Mutex<()>,
@@ -1445,7 +1445,7 @@ impl Service {
             )])),
             next_generation: (generation + 1).into(),
             session_browsers: std::sync::OnceLock::new(),
-            browsers_closed: AtomicBool::new(false),
+            browsers_closed: tokio::sync::watch::Sender::new(false),
             replacing_person: tokio::sync::Mutex::default(),
             firefox_hosts_run: Arc::default(),
             relaunch: config.relaunch,
@@ -1529,7 +1529,7 @@ impl Service {
         if ws.session.is_closed() {
             return Err(err(ErrorCode::Unauthorized, "invalid token"));
         }
-        if self.browsers_closed.load(Ordering::SeqCst) {
+        if *self.browsers_closed.borrow() {
             return Err(err(ErrorCode::Engine, "the service is stopping"));
         }
         let slot = browsers
@@ -1557,14 +1557,14 @@ impl Service {
         if let Some(r) = &slot.running {
             return Ok(r.clone());
         }
-        let engine = match (self.session_browsers.get(), &self.relaunch) {
+        let launch = match (self.session_browsers.get(), &self.relaunch) {
             (Some(own), _) => {
                 // Checked again under the slot's lock, which its end and
                 // `close_browsers` take.
                 if ws.session.is_closed() {
                     return Err(err(ErrorCode::Unauthorized, "invalid token"));
                 }
-                if self.browsers_closed.load(Ordering::SeqCst) {
+                if *self.browsers_closed.borrow() {
                     return Err(err(ErrorCode::Engine, "the service is stopping"));
                 }
                 if ws.person {
@@ -1573,7 +1573,7 @@ impl Service {
                         tokio::time::sleep(HELPERS_GONE_WITHIN).await;
                         slot.crashed = false;
                     }
-                    (own.launch)(Profile::Person).await
+                    (own.launch)(Profile::Person)
                 } else {
                     if slot.crashed {
                         (own.remove)(&ws.id)
@@ -1581,10 +1581,10 @@ impl Service {
                             .map_err(|e| err(ErrorCode::Engine, &e))?;
                         slot.crashed = false;
                     }
-                    (own.launch)(Profile::Session(&ws.id)).await
+                    (own.launch)(Profile::Session(&ws.id))
                 }
             }
-            (None, Some(relaunch)) => relaunch().await,
+            (None, Some(relaunch)) => relaunch(),
             (None, None) => {
                 return Err(ErrorBody {
                     code: ErrorCode::Engine,
@@ -1592,7 +1592,15 @@ impl Service {
                 });
             }
         };
-        let engine = engine.map_err(error)?;
+        // `close_browsers` waits for the slot's lock: a browser that does not
+        // answer while it starts must not hold up the end of the service.
+        let mut closed = self.browsers_closed.subscribe();
+        let engine = tokio::select! {
+            engine = launch => engine.map_err(error)?,
+            _ = closed.wait_for(|closed| *closed) => {
+                return Err(err(ErrorCode::Engine, "the service is stopping"));
+            }
+        };
         let _ = self.forget_cookies.set(engine.forget_cookies_fn());
         let running = Arc::new(Running {
             engine,
@@ -1633,17 +1641,19 @@ impl Service {
         self.admission.close();
         let slots = {
             let browsers = lock(&self.browsers);
-            self.browsers_closed.store(true, Ordering::SeqCst);
+            self.browsers_closed.send_replace(true);
             browsers.values().cloned().collect::<Vec<_>>()
         };
         for ws in workspaces(&*self.grants.read().await) {
             self.end_host(&ws, None);
         }
-        for slot in slots {
+        // At once: each may take all the time it has to quit.
+        futures_util::future::join_all(slots.iter().map(async |slot| {
             if let Some(r) = slot.lock().await.running.take() {
                 r.engine.close().await;
             }
-        }
+        }))
+        .await;
         drop(self.firefox_hosts_run.write().await);
     }
 
@@ -8264,7 +8274,7 @@ impl Service {
         };
         let stopping = || err(ErrorCode::Engine, "the service is stopping");
         let runs = self.firefox_hosts_run.clone().read_owned().await;
-        if self.browsers_closed.load(Ordering::SeqCst) {
+        if *self.browsers_closed.borrow() {
             return Err(stopping());
         }
         let exited = Arc::new(AtomicBool::new(false));
@@ -8288,7 +8298,7 @@ impl Service {
         {
             let mut slot = lock(&ws.host_process);
             // Set before `close_browsers` looks into this slot.
-            if self.browsers_closed.load(Ordering::SeqCst) {
+            if *self.browsers_closed.borrow() {
                 return Err(stopping());
             }
             // Closing the session takes the process from this same slot. If
