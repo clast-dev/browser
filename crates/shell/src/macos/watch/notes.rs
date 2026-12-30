@@ -756,6 +756,12 @@ mod tests {
         frame
     }
 
+    fn unread(tab: &str) -> Notes {
+        let mut frame = noted(tab);
+        frame.notes = NotesFrame::unread_for_test();
+        frame
+    }
+
     /// #742: the code still works after Send, but the notes are not private.
     #[gpui::test]
     fn send_leaves_only_the_code_in_the_notice(cx: &mut TestAppContext) {
@@ -784,6 +790,7 @@ mod tests {
                 for (shown, frame, notice) in [
                     ("t1", noted as fn(&str) -> Notes, private.as_deref()),
                     ("t2", |_| Notes::default(), private.as_deref()),
+                    ("t2", unread, private.as_deref()),
                     ("t2", drafted, private.as_deref()),
                     // They were sent while another tab was on show.
                     ("t2", noted, Some(PERSONAL_COPIED)),

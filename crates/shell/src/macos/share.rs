@@ -374,19 +374,17 @@ impl Shell {
     /// notice no longer says that its notes are private. The code still works.
     pub(super) fn sync_share_notice(&mut self) {
         let shown = self.personal.share_notice.as_ref() == self.personal_tab();
-        let drafts = if let Some(tab) = &self.share_notice_tab {
-            self.frame.notes().drafts_on(tab)
-        } else if let Some(notes) = self.watched_notes().filter(|_| shown)
-            // Until its notes are read, nothing is known of the drafts.
-            && let Some(open) = notes.frame.active()
-        {
-            notes.frame.notes().drafts_on(&open.tab)
+        let sent = if let Some(tab) = &self.share_notice_tab {
+            self.frame.notes().no_drafts_on(tab)
         } else {
-            return;
+            // Without a tab yet, the watch has not read its notes.
+            let notes = self.watched_notes().filter(|_| shown);
+            notes.is_some_and(|notes| {
+                let open = notes.frame.active();
+                open.is_some_and(|open| notes.frame.notes().no_drafts_on(&open.tab))
+            })
         };
-        if drafts == 0
-            && let Some(copied) = self.notice.as_deref().and_then(share_notice_without_notes)
-        {
+        if sent && let Some(copied) = self.notice.as_deref().and_then(share_notice_without_notes) {
             self.notice = Some(copied.into());
         }
     }
