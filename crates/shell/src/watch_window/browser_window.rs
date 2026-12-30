@@ -3,6 +3,7 @@
 
 use std::cell::Cell;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use clast_browser_sdk::{DriveInput, Endpoint, Tab};
 use gpui::{
@@ -61,6 +62,32 @@ pub(super) enum Leaving {
     Loading,
 }
 
+/// How long the field keeps an address that no load starts for. The page on
+/// show could pass for that of the address.
+const SETS_OUT_WITHIN: Duration = Duration::from_secs(5);
+
+/// A load of the shown tab that the list knows nothing of yet.
+struct SettingOut {
+    url: String,
+    /// The address of the page it leaves.
+    from: String,
+    since: Instant,
+}
+
+impl SettingOut {
+    fn new(url: &str, from: &str) -> Self {
+        Self {
+            url: url.to_owned(),
+            from: from.to_owned(),
+            since: Instant::now(),
+        }
+    }
+
+    fn is_ahead(&self, row: &TabRow) -> bool {
+        !row.loading && row.url == self.from && self.since.elapsed() < SETS_OUT_WITHIN
+    }
+}
+
 /// What the page area is for.
 pub(super) enum Showing {
     /// The start page, apart from any tab.
@@ -97,6 +124,8 @@ pub(super) struct BrowserWindow {
     /// already.
     pub(super) expecting: bool,
     pub(super) leaving: Leaving,
+    /// Where the shown tab was just sent, until the list says that it loads.
+    setting_out: Option<SettingOut>,
     /// Whether the start page was on show at the last change.
     at_home: bool,
     /// The address of the agent's tab that the field has, and whether the
@@ -272,6 +301,7 @@ impl BrowserWindow {
             wanted: None,
             expecting: false,
             leaving: Leaving::No,
+            setting_out: None,
             at_home: true,
             agent_address: None,
             address_waits: None,
@@ -667,9 +697,14 @@ impl BrowserWindow {
         let heading = self.own.read(cx).first_heading().map(str::to_owned);
         let heading =
             heading.filter(|_| !self.expecting && (failed || self.leaving == Leaving::No));
-        // The list does not say yet that the tab set out for it.
-        let going = back.as_ref().filter(|(_, going)| *going);
-        let going = going.map(|(url, _)| url.clone());
+        if switched {
+            let from = row.as_ref().map_or("", |row| &row.url);
+            let to = back.as_ref().map(|(url, _)| url);
+            self.setting_out = to.map(|to| SettingOut::new(to, from));
+        }
+        let still = |to: &SettingOut| row.as_ref().is_some_and(|row| to.is_ahead(row));
+        self.setting_out = self.setting_out.take().filter(still);
+        let going = self.setting_out.as_ref().map(|to| to.url.clone());
         first = first.or(back.and_then(|(url, going)| (!going).then_some(url)));
         self.sync_title(row.as_ref(), window);
         let url = row.as_ref().map_or("", |row| match row.url.as_str() {
@@ -840,6 +875,11 @@ impl BrowserWindow {
         self.leaving = match &input {
             DriveInput::Navigate { url } if url != "about:blank" => Leaving::Asked,
             _ => Leaving::No,
+        };
+        let row = self.own.read(cx).frame().active();
+        self.setting_out = match (&input, row) {
+            (DriveInput::Navigate { url }, Some(row)) => Some(SettingOut::new(url, &row.url)),
+            _ => None,
         };
         let running = self
             .page
@@ -2078,6 +2118,31 @@ mod tests {
         let departing = own.read_with(window.cx, |own, _| own.departing());
         assert_eq!((departing, window.loads()), (vec!["t0".into()], 0));
         assert_eq!(window.address(), TWO, "before the browser says so");
+        // The worker tells of the switch twice.
+        window.answer(TabCommand::Select(Tab("t0".into())), None);
+        assert_eq!(window.address(), TWO, "still");
+        window.change(|frame| frame.tabs.tab_mut("t0").unwrap().loading = true);
+        window.change(|frame| frame.tabs.tab_mut("t0").unwrap().loading = false);
+        assert_eq!(window.address(), ONE, "it was stopped");
+    }
+
+    #[gpui::test]
+    fn an_entered_address_stays_until_its_load_is_known(cx: &mut TestAppContext) {
+        let mut window = open(cx, &[ONE]);
+        let title = |window: &mut Opened, title: &str| {
+            window.change(|frame| frame.tabs.tab_mut("t0").unwrap().title = title.into());
+        };
+        window.enter(TWO);
+        window.cx.simulate_keystrokes("enter");
+        title(&mut window, "Busy");
+        assert_eq!(window.address(), TWO, "the old page goes on");
+        // A page that nothing loads after does not keep it.
+        window.view.update(window.cx, |view, _| {
+            let to = view.setting_out.as_mut().unwrap();
+            to.since -= SETS_OUT_WITHIN;
+        });
+        title(&mut window, "Still here");
+        assert_eq!(window.address(), ONE);
     }
 
     #[gpui::test]
