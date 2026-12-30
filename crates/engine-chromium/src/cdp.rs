@@ -101,14 +101,18 @@ enum Waiter {
     Answered(Box<dyn FnOnce() + Send>),
 }
 
-const SIZES: &str = "Emulation.setDeviceMetricsOverride";
+/// Set the page's size, or end that.
+const SIZES: [&str; 2] = [
+    "Emulation.setDeviceMetricsOverride",
+    "Emulation.clearDeviceMetricsOverride",
+];
 
 /// A call waiting for its reply, with the session it was sent on.
 struct Entry {
     session: Option<String>,
     /// Only the page's renderer can answer it ([`needs_renderer`]).
     in_renderer: bool,
-    /// Sets the page's size. Chromium answers that at once without a renderer,
+    /// One of [`SIZES`]. Chromium answers those at once without a renderer,
     /// but not at all if the renderer dies before it has the size.
     sizes: bool,
     waiter: Waiter,
@@ -583,6 +587,8 @@ pub struct Cdp {
     /// Longest wait for one reply. A page stuck in script never answers
     /// session calls; without a deadline its client would wait forever.
     timeout: Duration,
+    /// [`LaunchOptions::scale`](crate::LaunchOptions::scale).
+    scale: f64,
     pending: Pending,
     /// Only the reader holds the strong sender, so the channel closes when
     /// the browser's pipe does and every event waiter sees it.
@@ -595,6 +601,11 @@ impl Cdp {
     /// Longest [`Cdp::call`] waits for a reply.
     pub fn timeout(&self) -> Duration {
         self.timeout
+    }
+
+    /// The density of a page without an override.
+    pub fn scale(&self) -> f64 {
+        self.scale
     }
 
     pub async fn call(&self, session: Option<&str>, method: &str, params: Value) -> Reply {
@@ -689,7 +700,7 @@ impl Cdp {
                 let entry = Entry {
                     session: session.map(str::to_owned),
                     in_renderer,
-                    sizes: method == SIZES,
+                    sizes: SIZES.contains(&method),
                     waiter: Waiter::Caller(tx),
                 };
                 calls.waiting.insert(id, entry);
@@ -842,7 +853,8 @@ impl Cdp {
         }
     }
 
-    fn ask(&self, session: &str, (method, params): (&'static str, Value)) -> Asked<'_> {
+    /// Sends a command to `session` at once, for [`answer`] to wait on.
+    pub fn ask(&self, session: &str, (method, params): (&'static str, Value)) -> Asked<'_> {
         (method, self.begin(Some(session), method, params, None))
     }
 
@@ -1646,6 +1658,7 @@ impl Browser {
                 commands,
                 launch_failure: failure,
                 timeout: opts.call_timeout,
+                scale: opts.scale.unwrap_or(1.0),
                 pending,
                 events: weak_events,
                 routes,
@@ -2245,7 +2258,7 @@ fn send_from_reader(
         let entry = Entry {
             session: Some(session.to_owned()),
             in_renderer: needs_renderer(method),
-            sizes: method == SIZES,
+            sizes: SIZES.contains(&method),
             waiter,
         };
         calls.waiting.insert(id, entry);
@@ -2900,6 +2913,7 @@ pub(crate) mod tests {
             }),
             launch_failure: Arc::default(),
             timeout,
+            scale: 1.0,
             pending: Arc::new(Mutex::new(Some(Calls::default()))),
             events: events.downgrade(),
             routes: Arc::default(),

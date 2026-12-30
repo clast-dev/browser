@@ -1152,6 +1152,11 @@ of range is refused before anything is resized (`bad_request` in MCP and
 the service, exit 1 in the CLI). Touch input and the user agent do not
 change; [`emulate_device`](#touch-and-a-mobile-user-agent) sets those.
 
+On Chromium, a page that crashes before or during the call leaves the tab at
+the size it had. If a call opened a [dialog](#dialogs), the page has the new
+size once the dialog is answered. A call refused because one is open changes
+nothing.
+
 Check `workspace_capabilities` for `set_viewport`. A hosted workspace supports
 it only when the app declares it. The Mac app uses WebKit's private device
 scale override and omits the capability if that API is unavailable. WebKit
