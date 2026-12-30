@@ -978,17 +978,20 @@ impl WatchWindow {
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Option<(String, Option<tokio::task::JoinHandle<()>>)> {
+    ) -> Option<(String, Option<own::Departure>)> {
         let unsent = self.link.own.as_ref().and_then(own::Unsent::leave);
         let unsent = unsent.filter(|_| self.ended.is_none());
         // The driver is the last of the tasks. It ends with that load, since
         // nobody hears of it any more.
         let driver = match &unsent {
-            Some((_, true)) => self.tasks.pop(),
+            Some((_, true, _)) => self.tasks.pop(),
             _ => None,
         };
         self.detach(window, cx);
-        unsent.map(|(url, _)| (url, driver))
+        unsent.map(|(url, _, before)| {
+            let driven = driver.map(|driver| own::Departure::driven(url.clone(), driver));
+            (url, driven.or(before))
+        })
     }
 
     /// Whether an own tab's page was given `size` and no picture shows another

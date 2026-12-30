@@ -2239,6 +2239,15 @@ pub enum Op {
         tab: String,
         url: String,
     },
+    /// Host only: sends `tab` to `url`, an address as for
+    /// [`DriveInput::Navigate`], as its person would, and like that does not
+    /// wait for the page. Nobody has to drive the tab, and whoever drives
+    /// another keeps it. [`ErrorCode::UnderHumanControl`] means that the
+    /// browser was not told to go there; no later takeover ends the load.
+    StartLoad {
+        tab: String,
+        url: String,
+    },
     /// Set an explicit viewport, or pass null to return to automatic sizing.
     SetViewport {
         tab: String,
@@ -7400,6 +7409,13 @@ mod tests {
                 r#"{"op":"reload","tab":"t1"}"#,
             ),
             (Op::Stop { tab: "t1".into() }, r#"{"op":"stop","tab":"t1"}"#),
+            (
+                Op::StartLoad {
+                    tab: "t1".into(),
+                    url: "http://a/".into(),
+                },
+                r#"{"op":"start_load","tab":"t1","url":"http://a/"}"#,
+            ),
         ] {
             assert_eq!(serde_json::to_string(&op).unwrap(), json);
             assert_eq!(serde_json::from_str::<Op>(json).unwrap(), op);

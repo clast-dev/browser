@@ -3843,7 +3843,14 @@ Windows does. It answers like `create_workspace`, with these differences:
   for the last browser to go.
 - It needs no place under the [limits](#limits-on-sessions-and-memory).
 
-It is Chromium only. A service from before it refuses it
+`start_load` with the host token (SDK `client.browser().start_load(..)`) sends a
+tab to an address, as [`drive`](#driving-a-watched-tab) with `navigate` does, but takes
+no tab: the app can send one on while the person drives another. It answers
+within a few seconds, without waiting for the page, and the load goes on when
+the connection closes. `under_human_control` means that the browser was not told
+to go there. It works in every workspace whose engine takes drive input.
+
+The workspace is Chromium only. A service from before it refuses it
 (`unsupported` in the SDK). The owner token can make one, so keep that token
 from agents you do not trust with these sign-ins.
 
