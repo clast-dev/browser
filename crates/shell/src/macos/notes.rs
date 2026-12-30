@@ -8,7 +8,7 @@ use gpui_component::{
 };
 use gpui_kit_assets::IconName;
 
-use super::popup::Corner;
+use super::popup::{Corner, MENU_INSET};
 use super::share::ShareCommand;
 use super::sidebar_hint::{self, Place, hinted};
 use super::{Shell, focus_chrome, theme, toolbar};
@@ -150,7 +150,8 @@ impl Shell {
                 let target = target.clone();
                 self.show_menu(
                     items.to_vec(),
-                    *at,
+                    // Below the button, not over it.
+                    *at + gpui::point(gpui::px(0.), gpui::px(MENU_INSET)),
                     Corner::TopRight,
                     window,
                     cx,

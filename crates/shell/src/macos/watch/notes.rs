@@ -555,6 +555,7 @@ impl Shell {
         if done == Done::Ended {
             panel.view.update(cx, |view, cx| view.end_group_request(cx));
         }
+        self.sync_share_notice();
         cx.notify();
     }
 
@@ -745,6 +746,63 @@ mod tests {
         [format!(
             "Your edit of a note on {PAGE} was not saved: Darker, please"
         )]
+    }
+
+    fn drafted(tab: &str) -> Notes {
+        let mut frame = noted(tab);
+        let mut notes = frame.notes().items().to_vec();
+        notes[0].status = clast_browser_sdk::NoteStatus::Draft;
+        frame.notes = NotesFrame::for_panel_test(notes, None);
+        frame
+    }
+
+    fn unread(tab: &str) -> Notes {
+        let mut frame = noted(tab);
+        frame.notes = NotesFrame::unread_for_test();
+        frame
+    }
+
+    /// #742: the code still works after Send, but the notes are not private.
+    #[gpui::test]
+    fn send_leaves_only_the_code_in_the_notice(cx: &mut TestAppContext) {
+        use crate::{PERSONAL_COPIED, SHARE_COPIED, share_notice};
+
+        let (window, _ends) = shell(cx);
+        window
+            .update(cx, |shell, window, cx| {
+                let own = Tab("t1".into());
+                let changed = crate::macos::Update::Changed;
+                shell.update(changed(drafted("t1")), window, cx);
+                shell.notice = Some(share_notice(SHARE_COPIED, 1));
+                shell.share_notice_tab = Some(own.clone());
+                shell.update(changed(drafted("t1")), window, cx);
+                assert_eq!(shell.notice, Some(share_notice(SHARE_COPIED, 1)));
+                shell.update(changed(noted("t1")), window, cx);
+                assert_eq!(shell.notice.as_deref(), Some(SHARE_COPIED));
+                assert_eq!(shell.share_notice_tab, Some(own));
+
+                let page = Tab("t2".into());
+                let private = Some(share_notice(PERSONAL_COPIED, 1));
+                shell.notice = private.clone();
+                shell.share_notice_tab = None;
+                shell.personal.share_notice = Some(page.clone());
+                // Another tab's notes say nothing of this one's.
+                for (shown, frame, notice) in [
+                    ("t1", noted as fn(&str) -> Notes, private.as_deref()),
+                    ("t2", |_| Notes::default(), private.as_deref()),
+                    ("t2", unread, private.as_deref()),
+                    ("t2", drafted, private.as_deref()),
+                    // They were sent while another tab was on show.
+                    ("t2", noted, Some(PERSONAL_COPIED)),
+                ] {
+                    shell.select_personal(Tab(shown.into()), window, cx);
+                    let slot = shell.watching.as_ref().unwrap().slot.clone();
+                    let frame = frame(&shell.notes_tab().unwrap().0);
+                    shell.watched_notes_update(&slot, update(frame, None, Done::Other), cx);
+                    assert_eq!(shell.notice.as_deref(), notice, "{shown}");
+                }
+            })
+            .unwrap();
     }
 
     #[gpui::test]

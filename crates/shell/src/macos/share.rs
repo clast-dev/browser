@@ -15,7 +15,7 @@ use tokio::sync::{mpsc, watch};
 use super::{Shell, Update, copy_token};
 use crate::{
     SHARE_CLAIMED, SHARE_COPIED, SHARE_WARNING, reads_notes, save_share_warned, share_notice,
-    share_text, share_warned, shares_tab,
+    share_notice_without_notes, share_text, share_warned, shares_tab,
 };
 
 pub(super) enum ShareCommand {
@@ -305,6 +305,8 @@ impl Shell {
             } => {
                 self.copy_share(&code, notes);
                 self.share_notice_tab = Some(tab);
+                // The notes can be sent before the code is here.
+                self.sync_share_notice();
                 if let Some(sharing) = &mut self.sharing {
                     sharing.unclaimed = Some(expires_at);
                 }
@@ -365,6 +367,25 @@ impl Shell {
         if named {
             self.share_notice_tab = None;
             self.personal.share_notice = None;
+        }
+    }
+
+    /// Once the copied code's tab has no draft left, as after Send, the
+    /// notice no longer says that its notes are private. The code still works.
+    pub(super) fn sync_share_notice(&mut self) {
+        let shown = self.personal.share_notice.as_ref() == self.personal_tab();
+        let sent = if let Some(tab) = &self.share_notice_tab {
+            self.frame.notes().no_drafts_on(tab)
+        } else {
+            // Without a tab yet, the watch has not read its notes.
+            let notes = self.watched_notes().filter(|_| shown);
+            notes.is_some_and(|notes| {
+                let open = notes.frame.active();
+                open.is_some_and(|open| notes.frame.notes().no_drafts_on(&open.tab))
+            })
+        };
+        if sent && let Some(copied) = self.notice.as_deref().and_then(share_notice_without_notes) {
+            self.notice = Some(copied.into());
         }
     }
 
