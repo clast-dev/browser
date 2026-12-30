@@ -70,14 +70,15 @@ pub struct AppKitHost {
 }
 
 /// What the views send themselves rather than through the engine: pointer
-/// input and holds, showing a tab, what the tab's password fields held, and
-/// whose pointer they show.
+/// input and holds, showing a tab, what the tab's password fields held, whose
+/// pointer they show, and a close that ends the tab's load.
 const HOST_PROVIDED: &[&str] = &[
     "pointer",
     "pointer_hold",
     "select_tab",
     "hide_held",
     GRANT_ENDED,
+    "close_ends_load",
 ];
 
 /// The hello's capabilities: every operation the WebKit engine implements,
@@ -788,10 +789,8 @@ mod tests {
             .map(|n| declared_capability(n).unwrap())
             .collect();
         assert_eq!(from_engine, WebKitEngine::available_capabilities());
-        for name in HOST_PROVIDED
-            .iter()
-            .filter(|n| !["pointer_hold", "hide_held", GRANT_ENDED].contains(n))
-        {
+        let no_capability = ["pointer_hold", "hide_held", GRANT_ENDED, "close_ends_load"];
+        for name in HOST_PROVIDED.iter().filter(|n| !no_capability.contains(n)) {
             assert!(declared_capability(name).is_some(), "{name}");
         }
         // Without it the service shows what the page copied of a password.

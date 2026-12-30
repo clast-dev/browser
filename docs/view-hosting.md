@@ -389,8 +389,14 @@ refuses it when a person takes the tab meanwhile. The tab's later calls wait
 behind it. One `close_tab` comes sooner: when the client of an `open_tab` is
 gone before the host answered it, the service closes the tab at once. The host
 should then stop the load, not finish it first, and run the close before the
-tab's calls that wait. A host without `tab_order` gets no such call, because it
-could run the close before the open.
+tab's calls that wait.
+
+A host whose `close_tab` ends a load or an open still under way in the tab, and
+goes before the calls that wait for it, declares `close_ends_load`, as the Mac
+app's WebKit host does. The ended call answers `unknown_tab`, after the close.
+Such a host gets every `close_tab` at once, also the one for an `open_tab` whose
+client is gone. A host that declares neither name does not get that one, because
+it could run the close before the open.
 
 A host that puts the pages of idle tabs to rest by itself, and wakes one before
 a call that needs it, declares `freeze`, as Firefox's does. It also gets `wake`
