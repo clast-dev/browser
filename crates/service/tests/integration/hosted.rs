@@ -4686,7 +4686,14 @@ async fn a_watched_tab_waits_for_its_app_to_come_back() {
     let waits = tokio::time::timeout(Duration::from_secs(1), waits).await;
     waits.expect_err("the watch goes on");
 
+    // One that begins meanwhile waits for the app too.
+    let watcher = env.client(&env.owner).await;
+    let (other, watched) = (grant.workspace.clone(), tab.clone());
+    let begins = tokio::spawn(async move { Watch::open(watcher, &other, &watched).await });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
     let _second = watchable_app(&env, &grant.host_token, true).await;
+    within("the second watch", begins).await.unwrap().unwrap();
     let back = owner.browser().watched_dialog(session, &tab).await.unwrap();
     assert!(!back.driving, "the key that failed took no control");
     agent.navigate(&tab, "http://fixture.test/b").await.unwrap();

@@ -11,9 +11,12 @@ pub const SERVICE_STOPPED: &str = "The browser service stopped.";
 /// An open connection to it ended.
 pub const CONNECTION_LOST: &str = "The connection to the browser service was lost.";
 
-/// The app that shows a session's tabs is not running, or hangs.
+/// The app that shows a session's tabs is not running.
 pub const BROWSER_AWAY: &str =
     "This session's browser does not answer. The tab works again once it does.";
+
+/// What the person did got no answer in time, or the browser is away.
+pub const BROWSER_SILENT: &str = "This session's browser did not answer. Try again.";
 
 /// A session's browser ended, and the session ends with it.
 pub const BROWSER_ENDED: &str =

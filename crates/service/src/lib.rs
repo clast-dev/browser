@@ -2103,8 +2103,8 @@ impl Service {
     ) -> Result<Watching<Ctx<DynContext>>, ErrorBody> {
         let entry = self.find_session(session).await?;
         entry.has_browser()?;
-        let drives = |caps: Cow<'_, [Capability]>| caps.contains(&Capability::Drive);
-        if entry.hosted.is_some() && !self.declared_capabilities(&entry).is_some_and(drives) {
+        // Without a host now, the first frame waits for one below.
+        if entry.hosted.is_some() && !self.caps(&entry).contains(&Capability::Drive) {
             return Err(err(
                 ErrorCode::Unsupported,
                 "a hosted session's tabs are already visible in its app",
@@ -6815,10 +6815,6 @@ impl Service {
         // check that this connection drives it and the dispatch.
         let state = self.driven_tab(entry, &client);
         let _input = state.input.lock().await;
-        // A tab without a browser takes no other tab from the person, and no
-        // input holds it until the browser is back.
-        entry.has_browser()?;
-        self.declares(entry)?;
         self.check_other_driver(conn, access).await?;
         let held = entry.leases.holder(&client) == Some(conn);
         let driving = held && self.drives(&driven);
@@ -6875,6 +6871,10 @@ impl Service {
                 let _replacing = self.replacing.lock().await;
                 // Another connection may have taken a tab since.
                 self.check_other_driver(conn, access).await?;
+                // A tab without a browser takes no other tab from the person,
+                // and no input holds it until the browser is back.
+                entry.has_browser()?;
+                self.declares(entry)?;
                 {
                     // A person who went on to another tab while this waited
                     // does not expect this input any more.

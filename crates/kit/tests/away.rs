@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use clast_browser_kit::tab_control::sdk::DialogDriver;
 use clast_browser_kit::tab_control::{Drive, DriveError};
-use clast_browser_kit::watched_input::BROWSER_AWAY;
+use clast_browser_kit::watched_input::{BROWSER_AWAY, BROWSER_SILENT};
 use clast_browser_sdk::{Endpoint, Tab};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -62,6 +62,13 @@ async fn a_browser_that_comes_back_shows_its_dialogs_again() {
         "{lost:?}"
     );
     assert!(driver.polls(), "it is asked again");
+    driver.hang_up();
+    // Said about what the person did, it stays when the browser is back.
+    let refused = driver.take().await;
+    assert!(
+        matches!(&refused, Err(DriveError::Failed(message)) if message == BROWSER_SILENT),
+        "{refused:?}"
+    );
     driver.hang_up();
 
     away.store(false, Ordering::SeqCst);
