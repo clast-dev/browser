@@ -386,6 +386,8 @@ pub(super) struct Files {
     /// The focus of the card's buttons, from the first one on. Another item
     /// gets others: a key for one never presses a button of the next.
     stops: [FocusHandle; 3],
+    /// The item whose buttons have the keys. No other one takes its place.
+    held: Option<u64>,
     came_from: Option<CameFrom>,
 }
 
@@ -418,6 +420,7 @@ impl Files {
             front_since: None,
             pressed: None,
             stops: new_stops(cx),
+            held: None,
             came_from: None,
         }
     }
@@ -663,11 +666,13 @@ impl Files {
     }
 
     /// The item the card is about. A question goes first, and one of the tab
-    /// on show before the others.
+    /// on show before the others. The one the person is at with the keys stays.
     fn front(&self) -> Option<&Item> {
         let mut questions = self.items.iter().filter(|item| item.is_question());
         let here = |item: &&Item| Some(&item.tab) == self.shown.as_ref();
-        (questions.clone().find(here))
+        let held = |item: &&Item| Some(item.id) == self.held && item.tells();
+        (self.items.iter().find(held))
+            .or_else(|| questions.clone().find(here))
             .or_else(|| questions.next())
             .or_else(|| self.items.iter().rev().find(|item| item.tells()))
     }
@@ -803,6 +808,7 @@ impl Files {
 
     /// Carries out a click on a button of question `id`, unless its press came
     /// too soon to be meant for that, or is the second one of a double-click.
+    /// A key is always meant for the button that has the keys.
     fn choose(
         &mut self,
         id: u64,
@@ -810,13 +816,15 @@ impl Files {
         act: fn(&mut Self, u64, &mut Context<Self>),
         cx: &mut Context<Self>,
     ) {
-        let now = cx.background_executor().now();
+        let by_key = matches!(click, ClickEvent::Keyboard(_));
         let pressed = match click {
-            ClickEvent::Mouse(_) => self.pressed.unwrap_or(now),
-            _ => now,
+            ClickEvent::Mouse(_) => self.pressed,
+            _ => None,
         };
+        let pressed = pressed.unwrap_or_else(|| cx.background_executor().now());
         let meant = |(front, since): (u64, Instant)| {
-            front == id && pressed.saturating_duration_since(since) >= SETTLED_AFTER
+            let settled = pressed.saturating_duration_since(since) >= SETTLED_AFTER;
+            front == id && (by_key || settled)
         };
         if click.click_count() < 2 && self.front_since.is_some_and(meant) {
             act(self, id, cx);
@@ -1066,16 +1074,17 @@ impl Render for Files {
             |_, (), _, _| {},
         );
         let place = place.child(measured.absolute().inset_0());
+        if !self.has_keys(window) {
+            (self.came_from, self.held) = (None, None);
+        }
         let front = self.front().map(|item| item.id);
         if front != self.front_since.map(|(id, _)| id) {
             let now = cx.background_executor().now();
             self.front_since = front.map(|id| (id, now));
             self.stops = new_stops(cx);
         }
-        if !self.has_keys(window) {
-            self.came_from = None;
-        }
         let has_keys = self.stops.iter().any(|stop| stop.is_focused(window));
+        self.held = front.filter(|_| has_keys);
         let Some(item) = self.front() else {
             return place;
         };
@@ -1183,9 +1192,11 @@ impl Render for Files {
                     .track_focus(&self.stops[1])
                     .small()
                     .label("Show in Folder")
-                    .on_click(cx.listener(move |_, _, _, cx| {
+                    .on_click(cx.listener(move |_, click, _, cx| {
                         cx.reveal_path(&path);
-                        cx.emit(Answered);
+                        if matches!(click, ClickEvent::Keyboard(_)) {
+                            cx.emit(Answered);
+                        }
                     }));
                 // Not where Save was: a second click would press it.
                 card.child(div().flex_none().flex().child(show))

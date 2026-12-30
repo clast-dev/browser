@@ -694,8 +694,8 @@ impl BrowserWindow {
         }
         if let Some(url) = first {
             self.send_page(DriveInput::Navigate { url }, window, cx);
-            // The person may be at the next address already.
-            if !self.address.read(cx).is_edited(cx) {
+            // The person may be at the next address already, or at a card.
+            if !self.address.read(cx).is_edited(cx) && !self.card_has_keys(window, cx) {
                 self.focus_page(window, cx);
             }
         } else if !self.shows_home(cx) && (self.page.is_none() || self.at_home) {
@@ -705,7 +705,7 @@ impl BrowserWindow {
             // The page came after the start page or a blank one, while nobody typed.
             let address = self.address.read(cx);
             let waits = failed || !switched && address.has_focus(window, cx);
-            if waits && !address.is_edited(cx) {
+            if waits && !address.is_edited(cx) && !self.card_has_keys(window, cx) {
                 self.focus_page(window, cx);
             }
         }
@@ -3102,7 +3102,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn a_key_for_one_question_does_not_answer_the_next(cx: &mut TestAppContext) {
+    fn a_question_the_person_is_at_stays_until_it_is_over(cx: &mut TestAppContext) {
         let mut window = open(cx, &[ONE, TWO]);
         window.activate();
         own_page(&mut window);
@@ -3114,11 +3114,56 @@ mod tests {
         window.hear(&files, asks_to_save(1, "t1"));
         press_keys(window.cx, "f6");
         assert!(window.card_has_keys(&files));
-        // It goes first, being of the tab on show.
+        // It would go first, being of the tab on show.
         window.hear(&files, asks_to_save(2, "t0"));
         press_keys(window.cx, "enter");
-        assert!(answered.try_recv().is_err());
-        assert!(!window.card_has_keys(&files));
+        assert_eq!(answered.try_recv(), Ok((1, AppAnswer::Refuse)));
+        assert!(window.page_has_keys());
+        let line = files.read_with(window.cx, |files, _| files.line());
+        assert_eq!(line, "Save “a.pdf” from one.test?");
+
+        press_keys(window.cx, "f6");
+        window.hear(&files, asks_to_save(3, "t1"));
+        let end = AppRequestEnd::Cancelled;
+        window.hear(&files, News::Ended { request: 2, end });
+        press_keys(window.cx, "enter");
+        assert!(answered.try_recv().is_err(), "it was not for this one");
+    }
+
+    #[gpui::test]
+    fn a_key_answers_a_question_that_has_just_come(cx: &mut TestAppContext) {
+        let mut window = open(cx, &[ONE]);
+        window.activate();
+        own_page(&mut window);
+        let files = window
+            .view
+            .read_with(window.cx, |view, _| view.files.clone());
+        let (answers, mut answered) = mpsc::unbounded_channel();
+        files.update(window.cx, |files, cx| {
+            files.answer_to(answers);
+            files.hear(asks_to_save(1, "t0"), cx);
+        });
+        window.cx.run_until_parked();
+        press_keys(window.cx, "f6 enter");
+        assert_eq!(answered.try_recv(), Ok((1, AppAnswer::Refuse)));
+    }
+
+    #[gpui::test]
+    fn a_tab_that_opens_late_leaves_the_keys_to_a_card(cx: &mut TestAppContext) {
+        let mut window = open(cx, &[ONE]);
+        window.activate();
+        let files = window
+            .view
+            .read_with(window.cx, |view, _| view.files.clone());
+        window.hear(&files, asks_to_save(1, "t0"));
+        press_keys(window.cx, "ctrl-t");
+        window.enter(TWO);
+        press_keys(window.cx, "enter f6");
+        assert!(window.card_has_keys(&files));
+        window.change(|frame| arrive(frame, "t1", "about:blank"));
+        window.answer(TabCommand::Open(None), None);
+        assert!(window.has_page(), "it is on its way");
+        assert!(window.card_has_keys(&files));
     }
 
     #[gpui::test]
