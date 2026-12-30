@@ -2551,8 +2551,9 @@ the rest passed. A `failed` receipt says `before_dispatch` when the service
 refused it before handing it on: a person's lease, held keys or an armed
 picker found at the door, an open dialog, a closed tab. Checks made once
 the call is under way (a workflow's step decoding, a key's name, the same
-lease and hold checks repeated at the tab's input gate) leave it unset, and
-so does any error the engine answers, whatever its code: one engine call
+lease and hold checks repeated at the tab's input gate) leave it unset,
+except for a change that a takeover refused before it started. So does any
+error the engine answers, whatever its code: one engine call
 can be several (a pointer's events, a fill and its check), and a
 `stale_ref`, `geometry_changed` or `host_unavailable` after the first does
 not say whether the rest ran. A hosted pointer gesture whose host goes away
@@ -3306,11 +3307,14 @@ connection that took it. While it lasts:
   the same error, also when the takeover already ended. One that waited behind
   another call during the takeover stops at step 1. A call already
   running when the tab is taken finishes, and the hand-back waits for it;
-  only a drag stops early ([Pointer](#pointer), `interrupted`). A page load,
-  `stop` or `close_tab` that still waits, as behind another call in the tab,
-  has not started and gets `under_human_control`, also when the person handed
-  the tab back before it could start. One that the service already sent to the
-  Mac app for a WebKit tab still runs.
+  only a drag ([Pointer](#pointer), `interrupted`) and a page script
+  (`under_human_control`) stop early. A page load,
+  `stop`, `close_tab` or input that still waits, as behind another call in the
+  tab or for the person's answer to a login fill, has not started and gets
+  `under_human_control`, also when the person handed the tab back before it
+  could start. One that the service already sent to the Mac app for a WebKit
+  tab still runs. The message of such a refusal says whether to wait for
+  `handed_back` or that the person has already handed the tab back.
   A leased tab whose browser exited answers `unknown_tab` like any other.
 - Reads (snapshot, screenshot, tab info, console, network) still work.
 - The event stream says `taken_over`, then `handed_back` when the holder hands

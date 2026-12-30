@@ -5594,7 +5594,8 @@ pub struct Receipt {
     /// first does not say whether the others ran. Unset is no claim that
     /// the call ran: checks the service repeats once the call is under way
     /// (a workflow's steps, a key name, the tab's input gate) leave it
-    /// unset too.
+    /// unset too, except for a change that a takeover refused before it
+    /// started.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub before_dispatch: bool,
     /// A done call opened a modal dialog ([`Reply::DialogOpen`]). What
