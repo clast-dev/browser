@@ -39,6 +39,8 @@ pub struct State {
     /// The tab loads: as `opening`, or the page it shows has not finished.
     /// Stop shows meanwhile.
     pub loading: bool,
+    /// The last load the browser answered.
+    pub answered_load: u64,
     /// The load that failed last, and why.
     pub load_failure: Option<(u64, String)>,
     pub error: Option<String>,

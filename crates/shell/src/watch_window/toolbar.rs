@@ -7,7 +7,8 @@ use std::rc::Rc;
 
 use clast_browser_sdk::DriveInput;
 use gpui::{
-    AnyElement, Context, Div, Entity, EntityId, Pixels, SharedString, Window, deferred, div,
+    AnyElement, ClickEvent, Context, Div, Entity, EntityId, Pixels, SharedString, Window, deferred,
+    div,
 };
 use gpui::{prelude::*, relative};
 use gpui_component::{
@@ -99,13 +100,17 @@ impl BrowserWindow {
                 Travel::Stop => DriveInput::Stop,
             };
             let label = travel.label();
-            let id = self.id_here(label, cx);
+            let id = self.travel_id(travel, cx);
             let button = travel
                 .button(id.clone(), self.can_go(&input, cx))
                 .tooltip(label)
-                .on_click(cx.listener(move |view, _, window, cx| {
+                .on_click(cx.listener(move |view, click: &ClickEvent, window, cx| {
+                    // The second press of a double click on Reload.
+                    if input == DriveInput::Stop && click.click_count() > 1 {
+                        return;
+                    }
                     // Another tab can be on show since the last drawing.
-                    if view.id_here(label, cx) == id {
+                    if view.travel_id(travel, cx) == id {
                         view.travel(input.clone(), window, cx);
                     }
                 }));
@@ -114,6 +119,19 @@ impl BrowserWindow {
                 .debug_selector(move || format!("toolbar-{label}"))
                 .child(button)
         })
+    }
+
+    /// As [`Self::id_here`]. A press that began before the person sent the
+    /// page somewhere neither reloads nor stops that.
+    fn travel_id(&self, travel: Travel, cx: &gpui::App) -> SharedString {
+        let page = self.agent().or(self.page.as_ref());
+        let sent = page.map_or(0, |page| page.read(cx).loads.count);
+        match travel {
+            Travel::Back | Travel::Forward => self.id_here(travel.label(), cx),
+            Travel::Reload | Travel::Stop => {
+                self.id_here(&format!("{}-{sent}", travel.label()), cx)
+            }
+        }
     }
 
     /// The id of a button for the tab on show: a press that began on another
@@ -126,12 +144,17 @@ impl BrowserWindow {
         }
     }
 
-    /// Whether the page on show loads.
+    /// Whether the page on show loads, or was just sent somewhere.
     pub(super) fn loads(&self, cx: &gpui::App) -> bool {
-        match self.agent() {
-            Some(page) => page.read(cx).control.loading,
-            None => (self.own.read(cx).frame().active()).is_some_and(|row| row.loading),
+        if let Some(page) = self.agent() {
+            return page.read(cx).is_loading();
         }
+        let page = self.page.as_ref().map(|page| page.read(cx));
+        let asked = page.is_some_and(WatchWindow::is_asked_to_load);
+        // A blank tab whose first load did not even start stays blank.
+        let refused = page.is_some_and(|page| page.loads.error().is_some());
+        let row = self.own.read(cx).frame().active();
+        asked || self.leaving != Leaving::No && !refused || row.is_some_and(|row| row.loading)
     }
 
     /// The word beside the address.
@@ -145,7 +168,7 @@ impl BrowserWindow {
         let own = self.own.read(cx).frame().active();
         let own_failed = own.is_some_and(|row| row.navigation_error.is_some());
         let failed = failed || self.agent().is_none() && own_failed;
-        let loading = self.loads(cx) || self.leaving != Leaving::No;
+        let loading = self.loads(cx);
         // A stop can come before a tab from the last time has its page.
         let own = self.shown.as_ref().filter(|_| self.agent().is_none());
         let unloaded = own.is_some_and(|tab| self.own.read(cx).unloaded(tab).is_some());
