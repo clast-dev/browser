@@ -47,6 +47,8 @@ const MAX_NAME: usize = 48;
 const MAX_SITE: usize = 40;
 /// Below this height the card has no line of its own for its key.
 const LOW_BELOW: f32 = 100.;
+/// What it says there of its key.
+const KEY: &str = "F6";
 
 /// Whether the system's dialog closes once nobody waits for its answer.
 const DIALOG_CLOSES: bool = cfg!(windows);
@@ -890,7 +892,8 @@ impl Files {
             .children(buttons.into_iter().rev())
             .children(keys.map(|keys| {
                 div()
-                    .debug_selector(|| "file-keys".into())
+                    // By what it says, which the tests look for.
+                    .debug_selector(move || keys.into())
                     .flex_1()
                     .whitespace_nowrap()
                     .text_color(theme::FG_2)
@@ -1105,10 +1108,10 @@ impl Render for Files {
         };
         let icon = match question && low {
             true => div()
-                .debug_selector(|| "file-keys".into())
+                .debug_selector(|| KEY.into())
                 .flex_none()
                 .text_color(theme::FG_2)
-                .child("F6")
+                .child(KEY)
                 .into_any_element(),
             false => Icon::new(icon)
                 .size(theme::ui(16.))

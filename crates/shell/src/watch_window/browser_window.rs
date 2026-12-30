@@ -2957,7 +2957,7 @@ mod tests {
                 window.cx.run_until_parked();
                 let area = window.cx.debug_bounds("page-area").unwrap();
                 let card = window.cx.debug_bounds("file-card").unwrap();
-                for part in ["file-save", "file-keys"] {
+                for part in ["file-save", "F6 to answer"] {
                     let part = window.cx.debug_bounds(part).unwrap();
                     assert!(card.contains(&part.origin), "{percent}: {part:?}");
                     assert!(card.contains(&part.bottom_right()), "{percent}: {part:?}");
@@ -3064,8 +3064,10 @@ mod tests {
         press_keys(window.cx, "tab enter");
         assert_eq!(keys(&mut sent), ["Tab", "Enter"], "they are the page's");
 
+        assert!(window.cx.debug_bounds("F6 to answer").is_some());
         press_keys(window.cx, "f6");
         assert!(window.card_has_keys(&files));
+        assert!(window.cx.debug_bounds("F6 to go back").is_some());
         press_keys(window.cx, "f6");
         assert!(window.page_has_keys(), "it goes back, too");
 

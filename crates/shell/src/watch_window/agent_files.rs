@@ -551,20 +551,17 @@ mod window_tests {
                     cx.run_until_parked();
                     let card = cx.debug_bounds("file-card").expect("the question");
                     let at = format!("{percent}% {width} notes {notes}: {card:?}");
-                    for part in ["file-save", "file-keys"] {
+                    // The lowest page has no line for the key alone.
+                    let low = percent == 150 && width == 420. && !notes;
+                    let key = if low { "F6" } else { "F6 to answer" };
+                    for part in ["file-save", key] {
                         let part = cx.debug_bounds(part).unwrap();
                         assert!(card.contains(&part.origin), "{at} {part:?}");
                         assert!(card.contains(&part.bottom_right()), "{at} {part:?}");
                     }
-                    // The lowest page has no line for the key alone.
                     let says = cx.debug_bounds("file-text").unwrap();
-                    let keys = cx.debug_bounds("file-keys").unwrap();
-                    let beside = keys.top() <= says.top();
-                    assert_eq!(
-                        beside,
-                        percent == 150 && width == 420. && !notes,
-                        "{at} {keys:?}"
-                    );
+                    let key = cx.debug_bounds(key).unwrap();
+                    assert_eq!(key.top() <= says.top(), low, "{at} {key:?}");
                     assert!(
                         card.right() <= px(width) && card.bottom() <= px(height),
                         "{at}"
