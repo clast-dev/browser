@@ -146,8 +146,12 @@ impl BrowserWindow {
         let own_failed = own.is_some_and(|row| row.navigation_error.is_some());
         let failed = failed || self.agent().is_none() && own_failed;
         let loading = self.loads(cx) || self.leaving != Leaving::No;
-        let blank =
-            self.shows_home(cx) || (self.agent()).is_some_and(|page| page.read(cx).frame.is_none());
+        // A stop can come before a tab from the last time has its page.
+        let own = self.shown.as_ref().filter(|_| self.agent().is_none());
+        let unloaded = own.is_some_and(|tab| self.own.read(cx).unloaded(tab).is_some());
+        let blank = self.shows_home(cx)
+            || unloaded && !loading && !failed
+            || (self.agent()).is_some_and(|page| page.read(cx).frame.is_none());
         match blank {
             true => None,
             false if loading => Some("Loading"),
