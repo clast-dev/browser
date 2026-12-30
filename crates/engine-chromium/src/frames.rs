@@ -119,7 +119,7 @@ const EDITABLE: &str = "function () {
 /// for an `embed`, which does not say.
 const READABLE: &str = "function () { return Boolean(this.contentDocument); }";
 
-/// Run on the closed shadow root that has the focus, or for the document
+/// Run on the closed shadow root that has the focus, or on the document
 /// without one, with the payload and what had the focus: sends the `paste`
 /// event there, or to a [`FIELD`] that has the focus now. `elsewhere`, and
 /// nobody hears of it, for anything else: it can hide a frame. The same with
@@ -129,9 +129,11 @@ fn paste_script() -> String {
     format!(
         "function (text, had, own) {{
     const active = {ACTIVE};
+    const root = this instanceof ShadowRoot;
     const at = active.call(this)
-        ?? (this instanceof ShadowRoot ? active.call(this.host.getRootNode()) : null);
-    const target = at ?? document.documentElement;
+        ?? (root ? active.call(this.host.getRootNode()) : null);
+    // Without a body nothing has the focus. In a root that means it left.
+    const target = at ?? (root ? null : document.documentElement);
     let here = target && (at === had || ({FIELD})(at))
         && Document.prototype.hasFocus.call(document);
     for (let view = window; own && view !== view.parent; view = view.parent) {{
@@ -667,12 +669,16 @@ impl Shared {
         element: &Element,
     ) -> Result<FocusedDocument> {
         let stale = || EngineError::StaleRef(r.to_owned());
-        let world = self.element_world(tab, element).await;
-        // It can be the world of the frame's next document.
+        let found = async {
+            let world = self.element_world(tab, element).await?;
+            self.text_focus(tab, &world).await
+        }
+        .await;
+        // It can be the focus of the frame's next document.
         if self.moved(tab, tab.revision.get(), element).await? {
             return Err(stale());
         }
-        match self.text_focus(tab, &world?).await? {
+        match found? {
             TextFocus::Element(focused) => Ok(focused),
             TextFocus::Frame(..) => Err(stale()),
         }
@@ -680,13 +686,15 @@ impl Shared {
 
     /// Sends the `paste` event to what has the focus in `focus`: `insert`,
     /// `cancelled` by the page, or `elsewhere` if the focus is not there any
-    /// more. Then nobody hears of it. `own` if only a document of the page's
-    /// own origin may.
+    /// more, or the page is past `revision`. Then nobody hears of it. For an
+    /// `element` in a frame its document may hear, else only one of the page's
+    /// own origin.
     pub(crate) async fn send_paste(
         &self,
         tab: &Tab,
+        revision: u64,
+        element: &Element,
         focus: &FocusedDocument,
-        own: bool,
         text: &str,
     ) -> Result<String> {
         const GROUP: &str = "clast-paste";
@@ -695,7 +703,7 @@ impl Shared {
         let sent = async {
             let mut call = json!({
                 "functionDeclaration": paste_script(),
-                "arguments": [{ "value": text }, { "value": null }, { "value": own }],
+                "arguments": [{ "value": text }, { "value": null }, { "value": element.frame.is_none() }],
                 "returnByValue": true,
             });
             let object = async |node: i64| {
@@ -712,9 +720,22 @@ impl Shared {
             if let Some(element) = focus.element {
                 call["arguments"][1] = json!({ "objectId": object(element).await? });
             }
-            match focus.root {
-                Some(root) => call["objectId"] = object(root).await?,
-                None => call["executionContextId"] = json!(context),
+            call["objectId"] = match focus.root {
+                Some(root) => object(root).await?,
+                None => {
+                    let document = json!({
+                        "expression": "document",
+                        "contextId": context,
+                        "objectGroup": GROUP,
+                    });
+                    let document = self.frame_call(tab, session, "Runtime.evaluate", document);
+                    document.await?["result"]["objectId"].clone()
+                }
+            };
+            // Another renderer can give a context the same number. The object
+            // ends with its document.
+            if self.moved(tab, revision, element).await? {
+                return Err(EngineError::Engine("another document came".into()));
             }
             self.frame_call(tab, session, "Runtime.callFunctionOn", call)
                 .await

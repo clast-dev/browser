@@ -540,13 +540,17 @@ async fn a_moving_focus_shows_the_page_no_paste_into_a_foreign_frame() {
          frame.src = at('other').src;
          document.body.appendChild(document.createElement('div'))
              .attachShadow({ mode: 'closed' }).append(frame);
+         const inner = document.body.appendChild(document.createElement('div'))
+             .attachShadow({ mode: 'closed' }).appendChild(document.createElement('div'))
+             .attachShadow({ mode: 'closed' }).appendChild(document.createElement('input'));
          globalThis.heard = { own: 0, foreign: 0 };
          let foreign = false;
+         let turn = 0;
          addEventListener('paste', () => heard[foreign ? 'foreign' : 'own']++);
          const { port1, port2 } = new MessageChannel();
          port1.onmessage = () => {
              foreign = !foreign;
-             (foreign ? frame : at('button')).focus();
+             (foreign ? frame : ++turn % 2 ? inner : at('button')).focus();
              port2.postMessage(0);
          };
          frame.onload = () => { port2.postMessage(0); loaded(true); };

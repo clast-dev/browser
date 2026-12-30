@@ -6638,20 +6638,20 @@ impl ChromiumContext {
             // Any node of the page: the focus says where.
             None => {
                 self.hear_stops(tab, &tab.session).await?;
-                let focus = self.text_focus_now(tab).await;
-                shown = focus.document.as_ref().ok().map(|f| f.document.clone());
-                (Element::from(0), focus)
+                (Element::from(0), self.text_focus_now(tab).await)
             }
         };
         tab.mark_input();
-        let own = element.frame.is_none();
-        let answer = if focus.foreign {
-            "insert".to_owned()
-        } else if tab.revision.get() != revision {
-            // Another page than the one the caller saw.
-            "elsewhere".to_owned()
-        } else {
-            self.send_paste(tab, &focus.document?, own, text).await?
+        if element.frame.is_none() {
+            shown = focus.document.as_ref().ok().map(|f| f.document.clone());
+        }
+        let answer = match focus.foreign {
+            true => "insert".to_owned(),
+            false => {
+                let focus = focus.document?;
+                self.send_paste(tab, revision, &element, &focus, text)
+                    .await?
+            }
         };
         if answer.is_empty() {
             return Err(EngineError::Engine("could not send the paste event".into()));
