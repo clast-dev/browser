@@ -2,6 +2,7 @@ mod certificate_hosts;
 mod drag_navigation;
 mod drive_pointer;
 mod drive_popups;
+mod drive_text;
 #[path = "../../../../tests/support/element_page.rs"]
 mod element_page;
 mod element_shots;
