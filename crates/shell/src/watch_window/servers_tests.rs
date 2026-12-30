@@ -325,14 +325,14 @@ async fn pass(
             .await
             .is_ok_and(|n| n > 0)
         {
+            if write.write_all(&answer).await.is_err() {
+                return;
+            }
             if looks && looked.load(Ordering::Relaxed) {
                 let mut line = line.lock().unwrap();
                 if let Some(next) = line.next.take() {
                     line.now = next;
                 }
-            }
-            if write.write_all(&answer).await.is_err() {
-                return;
             }
             answer.clear();
         }
@@ -694,14 +694,15 @@ fn each_alert_opens_the_tab_on_its_own_server(cx: &mut TestAppContext) {
     assert_eq!(told.update_servers(&heard), []);
 
     let sessions = here.runtime.block_on(here.browser.endpoint.list_sessions());
-    let requests = alerts::open_requests(&sessions.unwrap());
+    let sessions = sessions.unwrap();
+    let requests = alerts::open_requests(&sessions);
     let on_here = requests[0].id();
     let mut background = Background {
         endpoint: here.browser.endpoint.clone(),
         tasks: person.runtime.handle().clone(),
         svg: person.cx.update(|_, cx| cx.svg_renderer()),
         window: person.cx.windows()[0],
-        requests,
+        requests: vec![(requests[0].clone(), sessions[0].created_ms)],
         servers: person.servers.clone(),
         waiting: None,
     };
@@ -741,6 +742,7 @@ fn each_alert_opens_the_tab_on_its_own_server(cx: &mut TestAppContext) {
         let shown = window.update(person.cx, |root, _, cx| {
             let view = shown(root, cx).expect("the frame");
             let view = view.read(cx).agent().expect("a watched tab").read(cx);
+            assert!(view.link.created_ms().is_some(), "the alert knows which");
             let server = view.link.server.as_ref().map(|on| on.name.clone());
             (server, view.tab.clone())
         });
@@ -950,19 +952,39 @@ fn restarts_after_a_look(known: bool, cx: &mut TestAppContext) {
         person.cx.update(|_, cx| cx.svg_renderer()),
     );
     service.restart_after_a_look();
-    person.go_to(Target::Tab(link.into(), first.browser.tab.clone()));
+    let tab = first.browser.tab.clone();
+    person.go_to(Target::Tab(link.clone().into(), tab.clone()));
+    person.until("the service restarts", |_| service.has_restarted());
+    person.until("the session is known", |_| link.created_ms().is_some());
+    // What connected before that is still with the first one. Now all of it
+    // connects again.
+    person.go_to(Target::Home);
+    person.go_to(Target::Tab(link.into(), tab));
     let watched = person.watched();
     watched.update_in(person.cx, |view, window, cx| {
         view.change_control(window, cx)
     });
-    person.until("the service restarts", |_| service.has_restarted());
-    // What connected before that is still with the first one. The rest hears
-    // that the session is gone.
-    let until = Instant::now() + Duration::from_secs(3);
-    person.until("the other connections had the time", |_| {
-        Instant::now() > until
+    person.until("the watch ends", |person| {
+        person.notice() == Some((Notice::Ended, SESSION_ENDED.to_owned()))
     });
+    assert!(service.asked().contains("list_sessions"));
     is_untouched(&mut second, &service);
+}
+
+/// The person chooses in the list, which knows the session, what the window
+/// shows by its id alone and has not reached yet.
+#[gpui::test]
+fn a_session_the_window_does_not_know_yet_is_not_the_one_of_the_list(cx: &mut TestAppContext) {
+    let (_first, _second, service, person) = restarts(cx);
+    let tasks = person.runtime.handle().clone();
+    let svg = person.cx.update(|_, cx| cx.svg_renderer());
+    let link = |made| Link::new(&service.endpoint, "w1", made, tasks.clone(), svg.clone());
+    let (unknown, known, later) = (link(None), link(Some(1)), link(Some(2)));
+    assert!(!unknown.same_session(&known));
+    assert!(unknown.same_session(&link(None)));
+    assert!(known.same_session(&unknown), "an alert opens in its watch");
+    assert!(known.same_session(&known.clone()));
+    assert!(!known.same_session(&later));
 }
 
 /// The window takes a tab of the person's own by itself.

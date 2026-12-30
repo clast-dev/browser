@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
 use clast_browser_sdk::{
-    AppAnswer, AppHost, AppRequestEnd, AppWant, Endpoint, Error, Event, SecretValue, Tab,
+    AppAnswer, AppHost, AppRequestEnd, AppWant, Error, Event, LocalEndpoint, SecretValue, Tab,
 };
 use gpui::{
     App, ClickEvent, Context, EventEmitter, FocusHandle, Global, PathPromptOptions, Pixels, Role,
@@ -29,7 +29,7 @@ use crate::ui::theme;
 /// up on an app that falls behind.
 pub(super) const ATTACH_AGAIN: Duration = Duration::from_secs(1);
 /// How long the service may take to accept this app.
-pub(super) const ATTACHED_WITHIN: Duration = Duration::from_secs(3);
+const ATTACHED_WITHIN: Duration = Duration::from_secs(3);
 /// How long a window that nobody watches with waits for the end of a download
 /// that can have ended while the connection was lost.
 const UNSURE_FOR: Duration = Duration::from_secs(10 * 60);
@@ -84,15 +84,15 @@ pub(super) enum News {
 pub(super) type Answer = (u64, AppAnswer);
 
 /// Makes this app the one that answers for the pages of `session`.
-pub(super) async fn attach(endpoint: &Endpoint, session: &str) -> Result<AppHost, Error> {
-    let attached = async { AppHost::attach(endpoint.for_person().await?, Some(session)).await };
+pub(super) async fn attach(endpoint: &LocalEndpoint, session: &str) -> Result<AppHost, Error> {
+    let attached = async { AppHost::attach(endpoint.driver().await?, Some(session)).await };
     let attached = timeout(ATTACHED_WITHIN, attached).await;
     attached.unwrap_or_else(|_| Err(Error::Protocol("the service does not answer".into())))
 }
 
 /// Passes on what the service asks and what the person answers.
 pub(super) async fn relay(
-    endpoint: &Endpoint,
+    endpoint: &LocalEndpoint,
     session: &str,
     mut attached: Result<AppHost, Error>,
     mut answers: mpsc::UnboundedReceiver<Answer>,

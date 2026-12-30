@@ -136,8 +136,9 @@ pub(super) struct Background {
     pub tasks: tokio::runtime::Handle,
     pub svg: SvgRenderer,
     pub window: AnyWindowHandle,
-    /// The open requests on this computer, as last listed.
-    pub requests: Vec<Alert>,
+    /// The open requests on this computer, as last listed, and when the
+    /// session of each was made.
+    pub requests: Vec<(Alert, u64)>,
     pub servers: Entity<Servers>,
     /// The [`Alert::id`] the person opened, until its server says where that
     /// is, and the server that the list opened on meanwhile.
@@ -213,7 +214,11 @@ impl Background {
                         // A service that did not answer ends nothing.
                         if let Some(sessions) = &sessions {
                             tell(alerts.update(sessions), cx);
-                            self.requests = open_requests(sessions);
+                            let of = |open| {
+                                let asked = open_requests(std::slice::from_ref(open));
+                                asked.into_iter().map(|alert| (alert, open.created_ms))
+                            };
+                            self.requests = sessions.iter().flat_map(of).collect();
                         }
                         here = sessions;
                         // Also when it says the same: Windows then looks
@@ -288,12 +293,15 @@ impl Background {
     /// What the alert with this [`Alert::id`] opens, if that is still there.
     fn target(&mut self, id: &str, cx: &mut App) -> Option<Target> {
         if server_of(id).is_none() {
-            let alert = self.requests.iter().find(|alert| alert.id() == id)?;
+            let mut requests = self.requests.iter();
+            let (alert, made) = requests.find(|(alert, _)| alert.id() == id)?;
             let About::Request { tab, .. } = &alert.about else {
                 return None;
             };
             let tab = Tab(canonical(tab));
-            return Some(Target::Tab(self.link(alert.session.clone()).into(), tab));
+            let (tasks, svg) = (self.tasks.clone(), self.svg.clone());
+            let link = Link::new(&self.endpoint, &alert.session, Some(*made), tasks, svg);
+            return Some(Target::Tab(link.into(), tab));
         }
         let asked = self.servers.read(cx).asked(id)?;
         if let AskedOn::Unknown(server) = &asked {
@@ -311,11 +319,6 @@ impl Background {
                 Target::Server(chosen)
             }
         })
-    }
-
-    fn link(&self, session: String) -> Link {
-        let (tasks, svg) = (self.tasks.clone(), self.svg.clone());
-        Link::new(&self.endpoint, &session, None, tasks, svg)
     }
 }
 

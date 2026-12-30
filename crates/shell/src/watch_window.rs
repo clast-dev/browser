@@ -333,8 +333,8 @@ struct Connection {
 }
 
 impl Link {
-    /// To `session` on this computer. A notification and the command line do
-    /// not know when it was made.
+    /// To `session` on this computer. The command line does not know when it
+    /// was made.
     fn new(
         home: &Endpoint,
         session: &str,
@@ -379,13 +379,15 @@ impl Link {
         self.home.created_ms()
     }
 
+    /// Not if only the other knows when its session was made: this one can
+    /// still find a later session with the id.
     fn same_session(&self, other: &Self) -> bool {
         let server = |link: &Self| link.server.as_ref().map(|on| on.id);
-        // On this computer the time may not be known yet.
-        let known = self.created_ms().zip(other.created_ms());
-        server(self) == server(other)
-            && self.session == other.session
-            && known.is_none_or(|(one, other)| one == other)
+        let same_time = match (self.created_ms(), other.created_ms()) {
+            (None, made) => made.is_none(),
+            (Some(made), other) => other.is_none_or(|other| made == other),
+        };
+        server(self) == server(other) && self.session == other.session && same_time
     }
 
     /// Whether the person took its server off the list.

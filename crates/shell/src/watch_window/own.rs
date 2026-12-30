@@ -951,8 +951,10 @@ async fn serve(
     }
     hide(&own);
     drop(making);
+    let created_ms = Some(own.created_ms).filter(|made| *made != 0);
+    let bound = LocalEndpoint::from(&person).for_session(&own.id, created_ms);
     // Before the first tab: a page asks nobody while no app is there.
-    let Some(app) = unless_quit(tell, files::attach(&person, &own.id)).await else {
+    let Some(app) = unless_quit(tell, files::attach(&bound, &own.id)).await else {
         if let Some(kept) = &mut kept {
             kept.end(&endpoint).await;
         }
@@ -962,7 +964,7 @@ async fn serve(
     let hear = |news| drop(hear.send(news));
     let workspace = Workspace {
         id: own.id.clone(),
-        created_ms: Some(own.created_ms).filter(|made| *made != 0),
+        created_ms,
         endpoint: person.clone(),
     };
     tell.send(Told::Ready(workspace)).ok();
@@ -972,7 +974,7 @@ async fn serve(
         biased;
         ran = run(&person, last, &mut saver, &mut *asked, news, tell) => ran,
         () = tell.closed() => Ok(()),
-        never = files::relay(&person, &own.id, app, answered, hear) => match never {},
+        never = files::relay(&bound, &own.id, app, answered, hear) => match never {},
     };
     for tab in closes(asked) {
         saver.forget(&tab);

@@ -5,13 +5,13 @@
 
 use std::collections::HashSet;
 
-use clast_browser_sdk::{AppHost, Error, LocalEndpoint, Tab};
+use clast_browser_sdk::{LocalEndpoint, Tab};
 use gpui::{App, Context, Entity, Global, Window, div, prelude::*};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 
 use super::WatchWindow;
-use super::files::{ATTACH_AGAIN, ATTACHED_WITHIN, Answer, Answered, Files, News, follow};
+use super::files::{ATTACH_AGAIN, Answer, Answered, Files, News, attach, follow};
 
 /// Answers for the pages of `session` for as long as `answers` is open. Then
 /// it follows the downloads that still run to their end.
@@ -41,12 +41,6 @@ async fn watch(
             return;
         }
     }
-}
-
-async fn attach(endpoint: &LocalEndpoint, session: &str) -> Result<AppHost, Error> {
-    let attached = async { AppHost::attach(endpoint.driver().await?, Some(session)).await };
-    let attached = timeout(ATTACHED_WITHIN, attached).await;
-    attached.unwrap_or_else(|_| Err(Error::Protocol("the service does not answer".into())))
 }
 
 /// What sessions the person stopped watching still have to tell.
