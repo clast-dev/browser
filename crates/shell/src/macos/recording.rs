@@ -114,7 +114,7 @@ impl Shell {
                 } else {
                     button
                         .ghost()
-                        .size(theme::ui(sidebar::TOOLBAR_BUTTON))
+                        .size(theme::ui(toolbar::BUTTON))
                         .icon(IconName::Video)
                         .accessibility_label("Record element")
                 }
@@ -161,7 +161,7 @@ impl Shell {
         };
         let button = Button::new("pick-clip")
             .ghost()
-            .size(theme::ui(sidebar::TOOLBAR_BUTTON))
+            .size(theme::ui(toolbar::BUTTON))
             .icon(IconName::Video)
             .accessibility_label("Pick element to record")
             .disabled(watch.driving || self.annotating_watched() || self.recording.is_open(cx))

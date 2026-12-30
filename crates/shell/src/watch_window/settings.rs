@@ -26,7 +26,7 @@ use crate::sessions::POLL_EVERY;
 use crate::settings::Section;
 use crate::settings_search::{Entry, Target};
 use crate::ui::settings::{Offer, Own, SettingsEvent, SettingsView};
-use crate::ui::theme;
+use crate::ui::{theme, toolbar};
 
 /// How long the service may take to say what it runs with.
 const ANSWER_WITHIN: Duration = Duration::from_secs(5);
@@ -305,15 +305,8 @@ impl Render for SettingsScreen {
             .flex_col()
             .track_focus(&self.focus)
             .child(
-                div()
-                    .flex_none()
-                    .min_h(theme::ui(44.))
-                    .px(theme::ui(12.))
-                    .flex()
-                    .items_center()
+                toolbar::strip(div())
                     .gap(theme::ui(8.))
-                    .border_b_1()
-                    .border_color(theme::LINE)
                     .when(!narrow || section.is_none(), |header| {
                         header.child(title("Settings"))
                     })
