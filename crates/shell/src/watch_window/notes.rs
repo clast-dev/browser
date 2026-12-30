@@ -384,15 +384,23 @@ impl WatchWindow {
             }
             self.notes_ended(None, window, cx);
         }
-        let (commands, received) = mpsc::unbounded_channel();
+        let (commands, mut received) = mpsc::unbounded_channel();
         let (updates, updated) = mpsc::channel(64);
         let (session, tab) = (self.link.session.clone(), self.tab.clone());
         let worker = async move {
             // It goes by the id alone (#1213).
-            if endpoint.driver().await.is_ok() {
-                let service = endpoint.endpoint().clone();
-                watched_notes::run(service, session, tab, received, updates, |update| update).await;
+            if let Err(error) = endpoint.driver().await {
+                received.close();
+                let ended = watched_notes::Update {
+                    frame: Frame::default(),
+                    error: Some(error.to_string()),
+                    done: Done::Ended,
+                };
+                updates.send(ended).await.ok();
+                return;
             }
+            let service = endpoint.endpoint().clone();
+            watched_notes::run(service, session, tab, received, updates, |update| update).await;
         };
         let worker = counted(worker, WORKERS.subscribe());
         self.link.tasks.spawn(worker);
@@ -450,7 +458,12 @@ impl WatchWindow {
         true
     }
 
-    fn start_pick(&mut self, action: NotesAction, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn start_pick(
+        &mut self,
+        action: NotesAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let for_reply = matches!(action, NotesAction::PickAgain { .. });
         if self.act_on_notes(action, window, cx) {
             self.notes.back_to_reply = for_reply;

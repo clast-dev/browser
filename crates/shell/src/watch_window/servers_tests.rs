@@ -24,6 +24,7 @@ use super::background::Background;
 use super::browser_window::{BrowserWindow, Showing};
 use super::leave::Target;
 use super::{Command, Link, Notice, WatchWindow, shown};
+use crate::NotesAction;
 use crate::alerts::{self, Alerts, Permission, Step};
 use crate::servers::Server;
 use crate::ui::servers::{Servers, set_app_servers};
@@ -1068,6 +1069,33 @@ fn after_a_restart_no_part_of_the_window_takes_another_session(cx: &mut TestAppC
         person.notice() == Some((Notice::Ended, SESSION_ENDED.to_owned()))
     });
     is_untouched(&mut second, &service);
+}
+
+/// Only the look before the notes fails: no new connection gets in.
+#[gpui::test]
+fn a_pick_whose_notes_do_not_start_does_not_wait_on(cx: &mut TestAppContext) {
+    let here = Machine::new("here");
+    let endpoint = here.browser.endpoint.clone();
+    let mut person = Person::new(&[], endpoint.clone(), cx);
+    let (tasks, svg) = (
+        person.runtime.handle().clone(),
+        person.cx.update(|_, cx| cx.svg_renderer()),
+    );
+    let link = Link::new(&endpoint, &here.browser.session, None, tasks, svg);
+    let tab = here.browser.tab.clone();
+    person.go_to(Target::Tab(link.into(), tab.clone()));
+    person.take_control();
+    let watched = person.watched();
+    let token = endpoint.state_dir.unwrap().join("owner-token");
+    std::fs::remove_file(token).unwrap();
+    watched.update_in(person.cx, |view, window, cx| {
+        view.start_pick(NotesAction::Annotate(tab), window, cx);
+        assert!(view.annotating());
+    });
+    person.until("the pick is over", |person| {
+        watched.read_with(person.cx, |view, _| !view.annotating())
+    });
+    watched.read_with(person.cx, |view, _| assert!(view.ended.is_none()));
 }
 
 /// The person sees nothing any more, while the connection they drive over
