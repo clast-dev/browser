@@ -6141,8 +6141,8 @@ impl Service {
                 let _taking_over = entry.taking_over.read().await;
                 // A drag stops after its event in flight, unless a start
                 // that is refused below would be what stopped it: a second
-                // pick, or one a takeover that finished meanwhile refuses.
-                let goes_ahead = entry.leases.check(conn, &client).is_ok()
+                // pick, or one a takeover meanwhile refuses.
+                let goes_ahead = entry.check_lease(conn, &client).is_ok()
                     && !entry.events.pickers.is_armed(&client);
                 let _stopping = goes_ahead.then(|| entry.holds.gestures.stop(&client));
                 let gate = entry.holds.gate(&client);
