@@ -12,7 +12,6 @@ use super::control::OnScreen;
 use super::sidebar_hint::{self, Place};
 use super::{Installed, Shell};
 use crate::ui::servers::{AskedOn, ServersEvent, ServersView, app_servers};
-use crate::ui::sessions::SECTION_HEIGHT;
 
 /// The tab on screen, and whether the person drives an agent's there. `None`
 /// while the window starts, before its own tabs are there.
@@ -242,29 +241,6 @@ impl Shell {
             let view = servers.view.clone();
             view.update(cx, |view, cx| view.open_form(window, cx));
         }
-    }
-
-    /// The servers, under the window's own sessions.
-    pub(super) fn servers_section(&self, cx: &mut Context<Self>) -> Option<Entity<ServersView>> {
-        let view = &self.servers.as_ref()?.view;
-        if view.read(cx).is_empty(cx) {
-            return None;
-        }
-        let watched = self.watching.as_ref().and_then(|watch| {
-            let server = watch.server.as_ref()?;
-            Some((server.id, watch.session.clone(), watch.tab.clone()))
-        });
-        // Room for two servers.
-        let max_height = self.section_height(1.5 * SECTION_HEIGHT);
-        let place = Place::Sidebar(self.sidebar_width());
-        view.update(cx, |view, _| {
-            view.watched = watched;
-            view.max_height = max_height;
-            view.hint = Rc::new(move |text, face, window, cx| {
-                sidebar_hint::build(text, face, place, window, cx)
-            });
-        });
-        Some(view.clone())
     }
 }
 

@@ -1170,7 +1170,7 @@ mod tests {
     use super::*;
     use crate::NotesFrame;
     use crate::ui::press_keys;
-    use crate::ui::sidebar::SidebarView;
+    use crate::ui::sidebar::PageSidebar;
 
     struct Sent {
         notes: mpsc::UnboundedReceiver<Command>,
@@ -2179,7 +2179,7 @@ mod tests {
         inside(cx, "send-notes");
         inside(cx, "toggle-notes");
         let panel = inside(cx, "notes");
-        let room = px(width) - SidebarView::width(true);
+        let room = px(width) - PageSidebar::width(true);
         assert!(panel.size.width >= room - px(2.), "{panel:?}, {case}");
         let scrolled_to = |cx: &mut VisualTestContext, selector: &'static str| {
             let by = panel.center().y - cx.debug_bounds(selector).expect(selector).center().y;

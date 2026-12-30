@@ -36,7 +36,7 @@ use crate::ui::address::{
 use crate::ui::home::{HomeEvent, HomeView, page_title};
 use crate::ui::servers::{Chosen, app_servers};
 use crate::ui::sessions::{Hint, NamedTab};
-use crate::ui::sidebar::{OpenScreen, Selected, SidebarEvent, SidebarFacts, SidebarView, Watched};
+use crate::ui::sidebar::{OpenScreen, PageSidebar, Selected, SidebarEvent, SidebarFacts, Watched};
 use crate::ui::tabs::{TabAction, TabItem, TabsEvent, TabsView};
 use crate::ui::theme;
 use crate::watched_input::visible_char;
@@ -76,7 +76,7 @@ pub(super) struct BrowserWindow {
     pub(super) endpoint: Endpoint,
     pub(super) tasks: tokio::runtime::Handle,
     pub(super) svg: SvgRenderer,
-    pub(super) sidebar: Entity<SidebarView>,
+    pub(super) sidebar: Entity<PageSidebar>,
     pub(super) own: Entity<OwnTabs>,
     pub(super) address: Entity<AddressView>,
     home: Entity<HomeView>,
@@ -150,7 +150,7 @@ impl BrowserWindow {
             .with_one_engine();
             let hint: Hint =
                 Rc::new(|text, _, window, cx| hint(text.to_owned().into(), window, cx));
-            SidebarView::new(tabs, servers, hint, window, cx)
+            PageSidebar::new(tabs, servers, hint, window, cx)
         });
         let address = cx.new(|cx| {
             let hint = |text: &str, window: &mut Window, cx: &mut gpui::App| {
@@ -1327,7 +1327,7 @@ impl BrowserWindow {
 
     fn sidebar_event(
         &mut self,
-        _: &Entity<SidebarView>,
+        _: &Entity<PageSidebar>,
         event: &SidebarEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1541,7 +1541,7 @@ impl Render for BrowserWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let width = content_size(window).width;
         let narrow = width < theme::ui(NARROW_BELOW);
-        let sidebar = SidebarView::width(narrow);
+        let sidebar = PageSidebar::width(narrow);
         self.draw_composition(window, cx);
         if let Some(page) = self.agent() {
             let link = &page.read(cx).link;
@@ -4048,7 +4048,7 @@ mod tests {
             cx.simulate_resize(gpui::size(gpui::px(420.), gpui::px(260.)));
             cx.run_until_parked();
             let list = cx.debug_bounds("suggestions").unwrap();
-            let rail = SidebarView::width(true);
+            let rail = PageSidebar::width(true);
             assert!(list.left() >= rail, "{percent}: {list:?}");
             assert!(list.size.width >= theme::ui(200.), "{percent}: {list:?}");
             for part in ["toolbar-Back", "toolbar-Reload", "address", "page-area"] {

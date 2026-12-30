@@ -837,7 +837,7 @@ pub struct Shell {
     home_ui: home::HomeUi,
     search_links: search_link::Asked,
     focus: FocusHandle,
-    tabs_ui: sidebar::TabsUi,
+    sidebar: crate::ui::sidebar::SidebarView,
     /// The settings view, while it is open.
     settings: Option<settings::SettingsUi>,
     cookie_import: settings::ImportProgress,
@@ -1056,7 +1056,7 @@ impl Shell {
             home_ui: home::HomeUi::load(preferences.as_deref(), window, cx),
             search_links: search_link::Asked::default(),
             focus: cx.focus_handle(),
-            tabs_ui: sidebar::TabsUi::new(window, cx),
+            sidebar: Self::new_sidebar(window, cx),
             settings: None,
             cookie_import: settings::ImportProgress::default(),
             password_import: settings::ImportProgress::default(),
@@ -2091,7 +2091,7 @@ impl Shell {
             && let Some(active) = frame.active()
             && let Some(index) = frame.tabs().iter().position(|tab| tab.tab == active.tab)
         {
-            self.tabs_ui.view.read(cx).scroll_to_item(index);
+            self.sidebar.scroll_to_tab(index, cx);
         }
         if selected {
             self.recording.stop_local(cx);
@@ -4350,6 +4350,25 @@ mod tests {
     }
 
     #[gpui::test]
+    fn the_sidebar_rail_keeps_tabs_without_labels_or_sessions(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_component::init);
+        let (shell, cx) = cx.add_window_view(|window, cx| {
+            let (actions, _) = mpsc::channel(1);
+            let (_, updates) = mpsc::channel(1);
+            let mut shell = Shell::new(window, cx, actions, updates, None);
+            shell.frame.opened(Tab("own".into()));
+            shell
+        });
+        for expanded in [true, false, true] {
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("tab-own").is_some());
+            assert_eq!(cx.debug_bounds("tab-label").is_some(), expanded);
+            assert_eq!(cx.debug_bounds("sessions-section").is_some(), expanded);
+            shell.update(cx, |shell, cx| shell.toggle_sidebar(cx));
+        }
+    }
+
+    #[gpui::test]
     fn settings_row_accepts_clicks_beyond_the_icon(cx: &mut gpui::TestAppContext) {
         cx.update(gpui_component::init);
         let dir = tempfile::tempdir().unwrap();
@@ -4371,8 +4390,19 @@ mod tests {
             let y = cx.update(|window, _| window.viewport_size().height) - px(18.);
             cx.simulate_click(point(px(width - 10.), y), gpui::Modifiers::none());
             assert!(cx.read(|cx| shell.read(cx).settings_are_open()), "{width}");
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("settings-Tabs").is_some());
+            assert!(cx.debug_bounds("new-tab-hint").is_none());
+            assert!(cx.debug_bounds("sessions-section").is_none());
             cx.simulate_click(point(px(10.), y), gpui::Modifiers::none());
             assert!(!cx.read(|cx| shell.read(cx).settings_are_open()));
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("settings-Tabs").is_none());
+            assert!(cx.debug_bounds("new-tab-hint").is_some());
+            assert_eq!(
+                cx.debug_bounds("sessions-section").is_some(),
+                width == sidebar::SIDEBAR_WIDTH
+            );
             cx.update(|_, cx| shell.update(cx, |shell, cx| shell.toggle_sidebar(cx)));
         }
 

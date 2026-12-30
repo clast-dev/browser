@@ -658,7 +658,7 @@ mod tests {
                 kind: TabKind::Window,
             };
             shell.frame.opened(target.tab.clone());
-            shell.tabs_ui.view.update(cx, |_, cx| {
+            shell.sidebar.tabs.update(cx, |_, cx| {
                 cx.emit(TabsEvent::Tab(target.clone(), TabAction::Select));
                 cx.emit(TabsEvent::Tab(
                     target,

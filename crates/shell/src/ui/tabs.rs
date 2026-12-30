@@ -365,7 +365,14 @@ impl TabsView {
                         .gap_2()
                         .tooltip(title)
                         .child(favicon(&item.url, label))
-                        .child(div().flex_1().min_w_0().truncate().child(label.clone()))
+                        .child(
+                            div()
+                                .debug_selector(|| "tab-label".into())
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .child(label.clone()),
+                        )
                         .when(item.asleep, |row| {
                             row.child(
                                 Icon::new(IconName::Moon)
