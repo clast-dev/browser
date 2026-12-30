@@ -279,7 +279,7 @@ mod tests {
     use gpui::Focusable as _;
     use tokio::sync::mpsc;
 
-    use super::super::Command;
+    use super::super::{Command, Update};
     use super::*;
     use crate::sessions::SessionKey;
 
@@ -594,6 +594,124 @@ mod tests {
         });
         cx.simulate_keystrokes("cmd-w");
         assert!(shell.read_with(cx, |shell, _| shell.watched().is_none()));
+    }
+
+    /// #723: a tab of the window's own picked in the sidebar shows, not
+    /// History, also when it was the selected one.
+    #[gpui::test]
+    #[cfg(debug_assertions)]
+    fn picking_a_tab_leaves_history(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            super::super::bind_keys(cx);
+        });
+        let (actions, mut commands) = mpsc::channel(32);
+        let (shell, cx) = cx.add_window_view(|window, cx| {
+            let (_, updates) = mpsc::channel(1);
+            Shell::new(window, cx, actions, updates, None)
+        });
+        shell.update(cx, |shell, cx| {
+            shell.connected = true;
+            for tab in ["t1", "t2"] {
+                shell.frame.opened(Tab(tab.into()));
+            }
+            cx.notify();
+        });
+        cx.run_until_parked();
+        for (cross, picked, home) in [
+            ("close-t1", "t1", false),
+            ("close-t2", "t2", false),
+            ("close-t2", "t2", true),
+        ] {
+            shell.update_in(cx, |shell, window, cx| {
+                if home {
+                    shell.show_home(window, cx);
+                }
+                shell.toggle_history(window, cx);
+                let view = shell.history_view().unwrap();
+                view.focus_handle(cx).focus(window, cx);
+            });
+            cx.run_until_parked();
+            while commands.try_recv().is_ok() {}
+            let beside = cx.debug_bounds(cross).expect(cross).origin
+                - gpui::point(gpui::px(4.), gpui::px(0.));
+            cx.simulate_click(beside, gpui::Modifiers::none());
+            cx.run_until_parked();
+            assert!(matches!(
+                commands.try_recv(),
+                Ok(Command::Browser(Action::Tab(TabCommand::Select(tab)))) if tab.0 == picked
+            ));
+            assert!(!shell.read_with(cx, |shell, _| shell.history_open()));
+            shell.update_in(cx, |shell, window, cx| {
+                let mut frame = shell.frame.clone();
+                assert!(frame.tabs.select(&Tab(picked.into())));
+                shell.update(Update::Selected(frame), window, cx);
+            });
+            cx.run_until_parked();
+            shell.read_with(cx, |shell, _| {
+                assert_eq!(shell.on_screen(), Some((Kind::Window, Tab(picked.into()))));
+                assert!(!shell.home_visible() && !shell.history_open());
+            });
+            // The window has its shortcuts.
+            for open in [true, false] {
+                cx.simulate_keystrokes("cmd-y");
+                assert_eq!(shell.read_with(cx, |shell, _| shell.history_open()), open);
+            }
+        }
+    }
+
+    /// #723: Settings and History draw neither the address nor the page, so
+    /// neither gets the keys, and the shortcuts still work.
+    #[gpui::test]
+    fn settings_and_history_keep_the_keys(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            super::super::bind_keys(cx);
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let preferences = Some(dir.path().to_owned());
+        let (actions, _commands) = mpsc::channel(32);
+        let (shell, cx) = cx.add_window_view(|window, cx| {
+            let (_, updates) = mpsc::channel(1);
+            Shell::new(window, cx, actions, updates, preferences)
+        });
+        shell.update_in(cx, |shell, window, cx| {
+            shell.connected = true;
+            shell.frame.opened(Tab("t1".into()));
+            shell.take_keys(window, cx);
+        });
+        for (open, close, covers) in [
+            ("cmd-y", "cmd-y", (false, true)),
+            ("cmd-,", "cmd-w", (true, false)),
+        ] {
+            for keys in ["cmd-l", "cmd-shift-l"] {
+                cx.simulate_keystrokes(open);
+                cx.run_until_parked();
+                let field = shell.read_with(cx, |shell, cx| match shell.history_view() {
+                    Some(view) => view.focus_handle(cx),
+                    None => {
+                        let view = &shell.settings.as_ref().unwrap().view;
+                        view.read(cx).field(Key::MaxLoaded).focus_handle(cx)
+                    }
+                });
+                cx.update(|window, cx| field.focus(window, cx));
+                cx.run_until_parked();
+                cx.simulate_keystrokes(keys);
+                cx.run_until_parked();
+                shell.read_with(cx, |shell, _| {
+                    let open = (shell.settings_open(), shell.history_open());
+                    assert_eq!(open, covers, "{keys}");
+                    assert!(!shell.page_should_have_focus, "{keys}");
+                });
+                assert!(cx.update(|window, _| field.is_focused(window)), "{keys}");
+                cx.simulate_keystrokes(close);
+                cx.run_until_parked();
+                shell.read_with(cx, |shell, _| {
+                    let open = (shell.settings_open(), shell.history_open());
+                    assert_eq!(open, (false, false), "{close} after {keys}");
+                });
+            }
+        }
     }
 
     /// #914: the × is on the row, where a click selects the tab.

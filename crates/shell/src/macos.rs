@@ -2723,14 +2723,16 @@ impl Render for Shell {
             // to the page when a viewer control receives a mouse press.
             .when(self.viewer.is_none(), |root| {
                 root.key_context("BrowserShell")
-                    .on_action(cx.listener(|shell, _: &FocusAddress, window, cx| {
-                        shell.focus_address(window, cx)
-                    }))
-                    .on_action(
-                        cx.listener(|shell, _: &FocusPage, window, cx| {
-                            shell.focus_page(window, cx)
-                        }),
-                    )
+                    // Settings and History draw neither, so the keys stay.
+                    .when(!self.settings_open() && !self.history_open(), |frame| {
+                        frame
+                            .on_action(cx.listener(|shell, _: &FocusAddress, window, cx| {
+                                shell.focus_address(window, cx)
+                            }))
+                            .on_action(cx.listener(|shell, _: &FocusPage, window, cx| {
+                                shell.focus_page(window, cx)
+                            }))
+                    })
                     // Without a known agents' token (only CLAST_BROWSER_HOST_TOKEN
                     // was set) the item has no handler, so the menu shows it disabled.
                     .when(
