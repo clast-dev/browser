@@ -11,6 +11,9 @@ pub(crate) struct Scoped {
     pub(crate) omitted: u64,
     /// Whether `max_items`, or the engine before it, cut lines off the end.
     pub(crate) truncated: bool,
+    /// Whether the engine did. It cuts before the scope's limits apply, so
+    /// only another root gets around that.
+    pub(crate) engine_cut: bool,
 }
 
 /// The last line of a snapshot that WebKit's and Firefox's reader cut short.
@@ -41,11 +44,18 @@ pub(crate) fn apply(text: &str, scope: &SnapshotScope) -> Scoped {
         }
         out.push('\n');
     }
+    let engine_cut = engine_cut(text);
     Scoped {
         text: out,
         omitted: (total - kept.len()) as u64,
-        truncated: kept.len() < within || text.lines().next_back() == Some(CUT),
+        truncated: kept.len() < within || engine_cut,
+        engine_cut,
     }
+}
+
+/// Whether the engine reached a limit of its own in this whole snapshot.
+pub(crate) fn engine_cut(text: &str) -> bool {
+    text.lines().next_back() == Some(CUT)
 }
 
 /// How deep a line is.
@@ -368,12 +378,23 @@ mod tests {
     fn a_snapshot_the_engine_cut_is_truncated() {
         let cut = format!("{PAGE}{CUT}\n");
         let all = SnapshotScope::default();
-        assert!(apply(&cut, &all).truncated && !apply(PAGE, &all).truncated);
-        let controls = SnapshotScope {
+        assert!(!apply(PAGE, &all).truncated && !apply(PAGE, &all).engine_cut);
+        let limits = SnapshotScope {
+            depth: Some(1),
             interactive: true,
+            max_items: Some(1),
             ..Default::default()
         };
-        assert!(apply(&cut, &controls).truncated);
+        for scope in [&all, &limits] {
+            let scoped = apply(&cut, scope);
+            assert!(scoped.truncated && scoped.engine_cut);
+        }
+        let own = SnapshotScope {
+            max_items: Some(1),
+            ..Default::default()
+        };
+        let scoped = apply(PAGE, &own);
+        assert!(scoped.truncated && !scoped.engine_cut);
     }
 
     #[test]

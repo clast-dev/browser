@@ -5653,7 +5653,7 @@ impl Service {
                         .snapshot(&client, &snap, &hidden, root.is_some());
                 }
                 let scoped = scope::apply(&snap.text, &scope);
-                let omitted = scoped.omitted;
+                let (omitted, engine_cut) = (scoped.omitted, scoped.engine_cut);
                 let revision = snap.revision;
                 let mut url = snap.shown_url().to_owned();
                 let mut passwords = Vec::new();
@@ -5689,6 +5689,7 @@ impl Service {
                     url,
                     revision,
                     omitted,
+                    engine_cut,
                     baseline: answer.baseline,
                     compared: answer.compared,
                 }))
@@ -7474,6 +7475,7 @@ impl Service {
             }
             let mut url = snap.shown_url().to_owned();
             secrets::hide_address(&passwords, redactor.as_deref(), &mut url);
+            let engine_cut = scope::engine_cut(&snap.text);
             let mut text = snap.text;
             if redactor.is_some() && snap.held.is_some() {
                 text = scope::hide_marked(&text);
@@ -7484,6 +7486,7 @@ impl Service {
                 url,
                 revision: snap.revision,
                 omitted: 0,
+                engine_cut,
                 baseline: None,
                 compared: None,
             });

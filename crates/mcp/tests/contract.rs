@@ -745,6 +745,45 @@ async fn mcp_gets_the_tabs_notes_with_its_claim() {
     page.abort();
 }
 
+/// #1182: no line of the reply advises a limit that would not help.
+#[tokio::test]
+async fn mcp_advises_an_element_for_a_page_that_the_engine_cut() {
+    let mut fixture = PairingFixture::start().await;
+    let mut shown = fixture.hosted(Some("Shown")).await;
+    let opened = HostEvent::Opened { opener: None };
+    shown.sender.event("cut", opened).await.unwrap();
+    assert!(matches!(shown.next_event().await, Event::TabOpened { .. }));
+    let ShownWorkspace {
+        mut requests,
+        mut calls,
+        sender,
+        ..
+    } = shown;
+    let page = tokio::spawn(async move {
+        while let Ok(Some(call)) = calls.next_call().await {
+            assert!(matches!(call.call, HostOp::Snapshot { .. }), "{call:?}");
+            let content = "- document\n  - text \"Row\"\n  - button \"Save\" [ref=e1]\n  \
+                           - note \"Snapshot truncated\"\n";
+            let reply = Ok(HostResult::Snapshot {
+                held: None,
+                content: content.into(),
+                url: "http://fixture.test/a".into(),
+            });
+            sender.reply(call.id, 1, reply).await.unwrap();
+        }
+    });
+    let share = requests.browser().share_tab(&Tab("cut".into())).await;
+    let mut mcp = Mcp::start(fixture.state.path()).await;
+    let code = json!({ "code": share.unwrap().code });
+    mcp.ok("claim_shared_tab", code).await;
+    let asked = json!({ "tab": "cut", "since": "start", "interactive": true, "max_items": 9 });
+    let said = mcp.ok("snapshot", asked).await;
+    assert!(said.contains("Narrow it to an element"), "{said}");
+    assert!(said.contains("\nomitted: 3 lines\n"), "{said}");
+    assert!(!said.contains("raise"), "{said}");
+    page.abort();
+}
+
 /// #600: an MCP server started with a configured token also says why after
 /// Stop Sharing, since the tab grant replaced that token.
 #[tokio::test]
@@ -1590,10 +1629,15 @@ async fn a_scoped_snapshot_names_what_it_left_out() {
         )
         .await;
     assert!(controls.contains("\nomitted: "), "{controls}");
+    assert!(controls.contains("raise depth or max_items"), "{controls}");
     assert!(
         !controls.contains("Generate"),
         "the third control: {controls}"
     );
+
+    let top = json!({ "tab": "t1", "depth": 0 });
+    let top = mcp.ok("snapshot", top).await;
+    assert!(top.contains("raise depth, drop"), "no limit set: {top}");
 
     let both = mcp
         .err(
