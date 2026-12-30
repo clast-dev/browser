@@ -6976,7 +6976,7 @@ impl Service {
         // fails midway may still have landed, and undoing it is harmless.
         // A cancel still owed from an earlier drive is this one's from here on:
         // sent later, it would end what the person composes now.
-        if composing.is_some() && self.take_owed_cancel(&entry.id, &client) {
+        if composing.is_some() && self.take_owed_cancel(&entry.id, &client).await {
             lock(&state.open).composing = true;
         }
         let composed = lock(&state.open).composing;
@@ -7273,11 +7273,14 @@ impl Service {
     }
 
     /// Takes the cancel of a composition from what `client`'s tab is still
-    /// owed; whether there was one.
-    fn take_owed_cancel(&self, session: &str, client: &str) -> bool {
+    /// owed; whether there was one. A drain that is about to send it goes first.
+    async fn take_owed_cancel(&self, session: &str, client: &str) -> bool {
         let key = (session.to_owned(), client.to_owned());
-        let cell = lock(&self.stranded).get(&key).cloned();
-        cell.is_some_and(|cell| std::mem::take(&mut lock(&cell.pending).composing))
+        let Some(cell) = lock(&self.stranded).get(&key).cloned() else {
+            return false;
+        };
+        let _drain = cell.draining.lock().await;
+        std::mem::take(&mut lock(&cell.pending).composing)
     }
 
     fn start_stranded_drain(
