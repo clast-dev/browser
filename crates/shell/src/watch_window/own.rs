@@ -230,7 +230,45 @@ enum Told {
     Answered(TabCommand, Option<String>),
     /// What a page wants to save or to read, or what came of that.
     File(News),
-    Ended(String),
+    /// Why there is no workspace any more, with what is left of its list.
+    Ended(String, Option<Box<Left>>),
+}
+
+/// The list of a workspace that ended, and what the window asked for since the
+/// worker last looked. Only the window knows when that is all.
+struct Left {
+    saver: Saver,
+    asked: mpsc::UnboundedReceiver<Ask>,
+    _kept: Option<Kept>,
+}
+
+impl Left {
+    fn settle(mut self) {
+        let asks = std::iter::from_fn(|| self.asked.try_recv().ok());
+        settle(&mut self.saver, asks);
+    }
+}
+
+/// Puts into the list what nobody got to: where the person sent their tabs, and
+/// which ones they closed.
+fn settle(saver: &mut Saver, asks: impl Iterator<Item = Ask>) {
+    let mut goes = HashMap::new();
+    let mut closes = Vec::new();
+    for ask in asks {
+        match ask {
+            Ask::Goes(tab, url) => drop(goes.insert(tab, url)),
+            Ask::Tab(TabCommand::Close(tab)) => closes.push(tab),
+            _ => {}
+        }
+    }
+    for (tab, url) in goes {
+        if let Some(url) = url {
+            saver.goes(&tab, url);
+        }
+    }
+    for tab in closes {
+        saver.forget(&tab);
+    }
 }
 
 /// The workspace, once there is one.
@@ -806,17 +844,31 @@ impl OwnTabs {
                 edit.await.ok();
             }
             let dir = endpoint.state_dir.clone();
-            let ended = start(endpoint, shown, &mut asked, answered, &tell).await;
-            // What the person closed while the service was still to start.
-            for tab in closes(&mut asked) {
-                if let Some(dir) = &dir
-                    && let Err(why) = forget_tab(dir, &tab.0).await
-                {
-                    eprintln!("{why}");
+            let mut list = None;
+            let ended = start(endpoint, shown, &mut asked, answered, &tell, &mut list).await;
+            let left = match list {
+                Some((saver, _kept)) => Some(Box::new(Left {
+                    saver,
+                    asked,
+                    _kept,
+                })),
+                None => {
+                    // What the person closed while the service was still to start.
+                    for tab in closes(&mut asked) {
+                        if let Some(dir) = &dir
+                            && let Err(why) = forget_tab(dir, &tab.0).await
+                        {
+                            eprintln!("{why}");
+                        }
+                    }
+                    None
                 }
-            }
-            if let Err(why) = ended {
-                tell.send(Told::Ended(why)).ok();
+            };
+            if let Err(why) = ended
+                && let Err(unheard) = tell.send(Told::Ended(why, left))
+                && let Told::Ended(_, Some(left)) = unheard.0
+            {
+                left.settle();
             }
         });
         self.asks = Some(asks);
@@ -928,7 +980,10 @@ impl OwnTabs {
                 };
             }
             Told::File(news) => self.files.update(cx, |files, cx| files.hear(news, cx)),
-            Told::Ended(why) => {
+            Told::Ended(why, left) => {
+                if let Some(left) = left {
+                    left.settle();
+                }
                 self.files.update(cx, |files, cx| files.end(cx));
                 self.frame = Frame::default();
                 self.workspace = None;
@@ -962,6 +1017,7 @@ async fn start(
     asked: &mut mpsc::UnboundedReceiver<Ask>,
     answered: mpsc::UnboundedReceiver<Answer>,
     tell: &mpsc::UnboundedSender<Told>,
+    list: &mut Option<(Saver, Option<Kept>)>,
 ) -> Result<(), String> {
     tokio::select! {
         () = tell.closed() => return Ok(()),
@@ -971,17 +1027,19 @@ async fn start(
                 .map_err(|error| failure(&error, &endpoint))?;
         }
     }
-    serve(endpoint, shown, asked, answered, tell).await
+    serve(endpoint, shown, asked, answered, tell, list).await
 }
 
 /// Makes the workspace, carries out what the window asks and ends the
-/// workspace again, once the window's side is gone or the service is.
+/// workspace again, once the window's side is gone or the service is. `list`
+/// has its tabs then.
 async fn serve(
     endpoint: Endpoint,
     shown: Option<Tab>,
     asked: &mut mpsc::UnboundedReceiver<Ask>,
     answered: mpsc::UnboundedReceiver<Answer>,
     tell: &mpsc::UnboundedSender<Told>,
+    list: &mut Option<(Saver, Option<Kept>)>,
 ) -> Result<(), String> {
     let mut kept = match &endpoint.state_dir {
         Some(dir) => match Kept::take_soon(dir).await {
@@ -1051,25 +1109,8 @@ async fn serve(
         () = tell.closed() => Ok(()),
         never = files::relay(&bound, &own.id, app, answered, hear) => match never {},
     };
-    // What nobody got to.
-    let mut goes = HashMap::new();
-    let mut closes = Vec::new();
     let left = std::iter::from_fn(|| asked.try_recv().ok());
-    for ask in meanwhile.later.drain(..).chain(left) {
-        match ask {
-            Ask::Goes(tab, url) => drop(goes.insert(tab, url)),
-            Ask::Tab(TabCommand::Close(tab)) => closes.push(tab),
-            _ => {}
-        }
-    }
-    for (tab, url) in goes {
-        if let Some(url) = url {
-            saver.goes(&tab, url);
-        }
-    }
-    for tab in closes {
-        saver.forget(&tab);
-    }
+    settle(&mut saver, meanwhile.later.drain(..).chain(left));
     // Otherwise the browser is gone, and its tabs come back.
     if ran.is_ok() {
         saver.write();
@@ -1078,6 +1119,7 @@ async fn serve(
         Some(kept) => kept.end(&endpoint).await,
         None => drop(timeout(END_WITHIN, end(&endpoint, &own)).await),
     }
+    *list = Some((saver, kept));
     ran.map_err(|error| match error {
         ActionError::Sdk(Error::Protocol(why)) if [SERVICE_STOPPED, CRASHED].contains(&&*why) => {
             why
@@ -1910,7 +1952,7 @@ impl OwnTabs {
     }
 
     pub(super) fn stop(&mut self, cx: &mut Context<Self>) {
-        self.take(Told::Ended(SERVICE_STOPPED.into()), cx);
+        self.take(Told::Ended(SERVICE_STOPPED.into(), None), cx);
     }
 
     pub(super) fn answer(
@@ -2005,6 +2047,36 @@ pub(super) mod tests {
         // It answered with a file.
         frame.tabs.tab_mut("t1").unwrap().loading = false;
         assert_eq!(shown(&frame, two), one);
+    }
+
+    /// The window hears of the end of the service a moment after the worker.
+    #[test]
+    fn what_the_person_does_before_the_window_hears_of_the_end_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut frame = Frame::default();
+        for id in ["t1", "t2"] {
+            frame.opened(Tab(id.into()));
+            let (tab, url) = (id.to_owned(), format!("https://{id}.test/"));
+            frame.apply(&Event::UrlChanged { tab, url });
+        }
+        let mut saver = Saver::new(Some(dir.path()), 1, SavedTabs::default());
+        saver.note(&frame, &Headings::default());
+        saver.write();
+        let (asks, asked) = mpsc::unbounded_channel();
+        let left = Left {
+            saver,
+            asked,
+            _kept: None,
+        };
+        let url = "https://new.test/".to_owned();
+        asks.send(Ask::Goes(Tab("t3".into()), Some(url.clone())))
+            .unwrap();
+        let close = TabCommand::Close(Tab("t1".into()));
+        asks.send(Ask::Tab(close)).unwrap();
+        left.settle();
+        let saved = SavedTabs::read(dir.path()).unwrap().tabs;
+        let saved: Vec<_> = saved.into_iter().map(|tab| tab.url).collect();
+        assert_eq!(saved, ["https://t2.test/".to_owned(), url]);
     }
 
     #[test]
@@ -2115,7 +2187,7 @@ pub(super) mod tests {
                 }
                 let (answers, answered) = mpsc::unbounded_channel();
                 let running = tokio::spawn(async move {
-                    serve(service, shown, &mut asked, answered, &tell).await
+                    serve(service, shown, &mut asked, answered, &tell, &mut None).await
                 });
                 let Some(Told::Ready(workspace)) = told.recv().await else {
                     panic!("no workspace");
@@ -2145,7 +2217,7 @@ pub(super) mod tests {
                         Told::Unsaved(why) => panic!("{why:?}"),
                         Told::File(news) => panic!("{news:?}"),
                         Told::Ready(..) => panic!("another workspace"),
-                        Told::Ended(why) => panic!("{why}"),
+                        Told::Ended(why, _) => panic!("{why}"),
                     }
                 }
             }
@@ -2421,7 +2493,7 @@ pub(super) mod tests {
                     match worker.told.recv().await.expect("the worker") {
                         Told::Unloaded(urls) => unloaded = urls.len(),
                         Told::Changed(frame) => return (*frame, unloaded),
-                        Told::Ended(why) => panic!("{why}"),
+                        Told::Ended(why, _) => panic!("{why}"),
                         _ => {}
                     }
                 }
@@ -2579,7 +2651,8 @@ pub(super) mod tests {
             let id = Tab(tab.id);
             asks.send(Ask::Tab(TabCommand::Close(id.clone()))).unwrap();
             drop((asks, told));
-            let served = serve(endpoint, None, &mut asked, answered, &tell);
+            let mut list = None;
+            let served = serve(endpoint, None, &mut asked, answered, &tell, &mut list);
             let served = timeout(Duration::from_secs(3), served).await;
             served.expect("no wait for the service").unwrap();
             assert_eq!(closes(&mut asked), [id], "for the list");
@@ -2593,7 +2666,15 @@ pub(super) mod tests {
             let (tell, _told) = mpsc::unbounded_channel();
             let (_answers, answered) = mpsc::unbounded_channel();
             let gone = Some(Tab("saved-1-t1".into()));
-            let served = serve(endpoint.clone(), gone, &mut asked, answered, &tell).await;
+            let served = serve(
+                endpoint.clone(),
+                gone,
+                &mut asked,
+                answered,
+                &tell,
+                &mut None,
+            )
+            .await;
             assert_eq!(served, Err(CLOSED_ELSEWHERE.to_owned()));
             assert!(endpoint.list_sessions().await.unwrap().is_empty());
         }
@@ -2773,7 +2854,7 @@ pub(super) mod tests {
                     let told = timeout(Duration::from_secs(10), worker.told.recv()).await;
                     match told.expect(expected).expect("the worker") {
                         Told::Changed(changed) => frame = *changed,
-                        Told::Ended(why) => panic!("{why}"),
+                        Told::Ended(why, _) => panic!("{why}"),
                         _ => {}
                     }
                 }
@@ -2822,7 +2903,7 @@ pub(super) mod tests {
                                 return row.tab.clone();
                             }
                         }
-                        Told::Ended(why) => panic!("{why}"),
+                        Told::Ended(why, _) => panic!("{why}"),
                         _ => {}
                     }
                 }
@@ -2965,7 +3046,7 @@ pub(super) mod tests {
                 loop {
                     match worker.told.recv().await.expect("the worker") {
                         Told::Changed(frame) if frame.active().unwrap().title == title => return,
-                        Told::Ended(why) => panic!("{why}"),
+                        Told::Ended(why, _) => panic!("{why}"),
                         _ => {}
                     }
                 }
