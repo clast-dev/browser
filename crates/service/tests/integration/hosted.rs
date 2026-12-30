@@ -4599,6 +4599,55 @@ async fn host_loss_answers_host_unavailable_and_outcome_unknown() {
     assert_eq!(agent.usage().await.unwrap().loaded_tabs, 1);
 }
 
+/// An app whose tabs a window can watch. Without `pictures` it never answers
+/// a screenshot.
+async fn watchable_app(env: &Env, host_token: &str, pictures: bool) -> JoinHandle<()> {
+    let caps = ["open", "navigate", "screenshot", "dialogs", "drive"];
+    let (mut calls, sender) = Host::connect(&env.socket, host_token, "fake", &caps)
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        while let Ok(Some(call)) = calls.next_call().await {
+            let result = match &call.call {
+                HostOp::Screenshot { .. } if !pictures => continue,
+                HostOp::Screenshot { .. } => HostResult::Screenshot {
+                    png_base64: format!("{:08}", call.id),
+                    element: None,
+                    geometry: None,
+                },
+                _ => HostResult::Done,
+            };
+            if sender.reply(call.id, 1, Ok(result)).await.is_err() {
+                return;
+            }
+        }
+    })
+}
+
+#[tokio::test]
+async fn a_watch_that_starts_as_its_app_goes_waits_for_the_next_one() {
+    let env = start().await;
+    let mut owner = env.client(&env.owner).await;
+    let grant = owner
+        .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Hosted))
+        .await
+        .unwrap();
+    let first = watchable_app(&env, &grant.host_token, false).await;
+    let mut agent = env.client(&grant.token).await;
+    let tab = agent.open_tab(Some("http://fixture.test/a")).await.unwrap();
+    let watcher = env.client(&env.owner).await;
+    let (session, watched) = (grant.workspace.clone(), tab.clone());
+    let watch = tokio::spawn(async move { Watch::open(watcher, &session, &watched).await });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!watch.is_finished(), "it waits for the first picture");
+
+    first.abort();
+    eventually!("host loss", agent.workspace_capabilities().await.is_err());
+    let _second = watchable_app(&env, &grant.host_token, true).await;
+    let mut watch = within("the watch", watch).await.unwrap().unwrap();
+    watch.next().await.unwrap().expect("a first picture");
+}
+
 #[tokio::test]
 async fn a_watched_tab_waits_for_its_app_to_come_back() {
     let env = start().await;
@@ -4607,28 +4656,7 @@ async fn a_watched_tab_waits_for_its_app_to_come_back() {
         .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Hosted))
         .await
         .unwrap();
-    let app = async || {
-        let caps = ["open", "screenshot", "dialogs", "drive"];
-        let (mut calls, sender) = Host::connect(&env.socket, &grant.host_token, "fake", &caps)
-            .await
-            .unwrap();
-        tokio::spawn(async move {
-            while let Ok(Some(call)) = calls.next_call().await {
-                let result = match &call.call {
-                    HostOp::Screenshot { .. } => HostResult::Screenshot {
-                        png_base64: call.id.to_string(),
-                        element: None,
-                        geometry: None,
-                    },
-                    _ => HostResult::Done,
-                };
-                if sender.reply(call.id, 1, Ok(result)).await.is_err() {
-                    return;
-                }
-            }
-        })
-    };
-    let first = app().await;
+    let first = watchable_app(&env, &grant.host_token, true).await;
     let mut agent = env.client(&grant.token).await;
     let tab = agent.open_tab(Some("http://fixture.test/a")).await.unwrap();
     let watcher = env.client(&env.owner).await;
@@ -4658,8 +4686,10 @@ async fn a_watched_tab_waits_for_its_app_to_come_back() {
     let waits = tokio::time::timeout(Duration::from_secs(1), waits).await;
     waits.expect_err("the watch goes on");
 
-    let _second = app().await;
-    owner.browser().watched_dialog(session, &tab).await.unwrap();
+    let _second = watchable_app(&env, &grant.host_token, true).await;
+    let back = owner.browser().watched_dialog(session, &tab).await.unwrap();
+    assert!(!back.driving, "the key that failed took no control");
+    agent.navigate(&tab, "http://fixture.test/b").await.unwrap();
     within("a picture from the app that came back", watch.next())
         .await
         .unwrap()

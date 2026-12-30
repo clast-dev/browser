@@ -6,7 +6,7 @@ use std::sync::Arc;
 use clast_browser_sdk::{Popup, WatchedDialog, WatchedDialogState};
 
 use super::Update;
-use crate::watched_input::PageCursor;
+use crate::watched_input::{BROWSER_AWAY, PageCursor};
 
 /// What a step of the loop was, for [`State::settle`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,7 +43,8 @@ pub struct State {
     pub load_failure: Option<(u64, String)>,
     pub error: Option<String>,
     /// The error answers the person or says why control ended: a later
-    /// poll that succeeds does not clear it.
+    /// poll that succeeds does not clear it, unless it shows that a browser
+    /// that was away is back.
     keep_error: bool,
     /// Counts the steps the person asked for ([`Step::Asked`]).
     pub transition: u64,
@@ -91,6 +92,9 @@ impl State {
     }
 
     fn update_dialog(&mut self, next: WatchedDialogState) {
+        if self.error.as_deref() == Some(BROWSER_AWAY) {
+            self.keep_error = false;
+        }
         self.driving = next.driving;
         self.right_click = next.right_click;
         self.middle_click = next.middle_click;
@@ -134,5 +138,27 @@ mod tests {
         control.driving = true;
         control.update_error(None, false, false);
         assert_eq!(control.error, None);
+    }
+
+    #[test]
+    fn a_browser_that_is_back_clears_the_notice_that_it_was_away() {
+        let mut state = State::default();
+        state.apply(&Update::Driving);
+        state.settle(Step::Asked, true);
+        for _ in 0..2 {
+            state.apply(&Update::DriveFailed(BROWSER_AWAY.into()));
+            state.settle(Step::Poll, false);
+            assert_eq!(state.error.as_deref(), Some(BROWSER_AWAY));
+        }
+        state.apply(&Update::Watched(WatchedDialogState {
+            dialog: None,
+            driving: false,
+            right_click: true,
+            middle_click: false,
+            opening: false,
+            loading: false,
+        }));
+        state.settle(Step::Poll, false);
+        assert_eq!(state.error, None);
     }
 }

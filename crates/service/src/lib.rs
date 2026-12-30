@@ -2122,9 +2122,14 @@ impl Service {
         let mut failing_since = None;
         let mut page = None;
         let mut wait = FIRST_FRAME_RETRY;
+        // A Firefox that dies here is known to be gone only a moment later.
+        let no_host = || self.declares(&watching.entry).is_err();
         let first = loop {
             match self.watch_frame(&watching, conn).await {
-                Err(e) if e.code == ErrorCode::Engine => {
+                Err(e)
+                    if e.code == ErrorCode::Engine
+                        || e.code == ErrorCode::HostUnavailable && no_host() =>
+                {
                     let now = page_revision(&watching).await.or(page);
                     if page.is_some() && now != page {
                         failing_since = None;
@@ -6810,6 +6815,10 @@ impl Service {
         // check that this connection drives it and the dispatch.
         let state = self.driven_tab(entry, &client);
         let _input = state.input.lock().await;
+        // A tab without a browser takes no other tab from the person, and no
+        // input holds it until the browser is back.
+        entry.has_browser()?;
+        self.declares(entry)?;
         self.check_other_driver(conn, access).await?;
         let held = entry.leases.holder(&client) == Some(conn);
         let driving = held && self.drives(&driven);
