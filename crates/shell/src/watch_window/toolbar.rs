@@ -135,10 +135,32 @@ impl BrowserWindow {
     }
 
     /// Whether the page on show loads.
-    fn loads(&self, cx: &gpui::App) -> bool {
+    pub(super) fn loads(&self, cx: &gpui::App) -> bool {
         match self.agent() {
             Some(page) => page.read(cx).control.loading,
             None => (self.own.read(cx).frame().active()).is_some_and(|row| row.loading),
+        }
+    }
+
+    /// The word beside the address.
+    pub(super) fn load_state(&self, cx: &gpui::App) -> Option<&'static str> {
+        let page = self.agent().or(self.page.as_ref());
+        let failed = page.is_some_and(|page| {
+            let page = page.read(cx);
+            page.ended.is_some() || page.loads.error().is_some()
+        });
+        // Whoever sent the person's tab there: them, a link or its page.
+        let own = self.own.read(cx).frame().active();
+        let own_failed = own.is_some_and(|row| row.navigation_error.is_some());
+        let failed = failed || self.agent().is_none() && own_failed;
+        let loading = self.loads(cx) || self.leaving != Leaving::No;
+        let blank =
+            self.shows_home(cx) || (self.agent()).is_some_and(|page| page.read(cx).frame.is_none());
+        match blank {
+            true => None,
+            false if loading => Some("Loading"),
+            false if failed => Some("Failed"),
+            false => Some("Loaded"),
         }
     }
 
@@ -151,20 +173,6 @@ impl BrowserWindow {
         cx: &mut Context<Self>,
     ) -> Div {
         let guards = self.composes_for_page(window, cx);
-        let page = self.agent().or(self.page.as_ref());
-        let failed = page.is_some_and(|page| {
-            let page = page.read(cx);
-            page.ended.is_some() || page.loads.error().is_some()
-        });
-        let loading = self.loads(cx) || self.leaving != Leaving::No;
-        let blank =
-            self.shows_home(cx) || (self.agent()).is_some_and(|page| page.read(cx).frame.is_none());
-        let load_state = match blank {
-            true => None,
-            false if loading => Some("Loading"),
-            false if failed => Some("Failed"),
-            false => Some("Loaded"),
-        };
         let (url, watched) = match self.agent() {
             Some(page) => {
                 let page = page.read(cx);
@@ -180,7 +188,7 @@ impl BrowserWindow {
         let facts = AddressFacts {
             url,
             watched,
-            load_state,
+            load_state: self.load_state(cx),
             has_room: room >= theme::ui(SHORT_BELOW) && !shares,
             enabled: true,
         };
