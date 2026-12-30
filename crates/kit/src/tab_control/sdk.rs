@@ -10,7 +10,10 @@ use clast_browser_sdk::{
 use tokio::time::{Instant, timeout};
 
 use super::{DIALOG_POLL, Drive, DriveError, Frame, Frames, Reach, Sent};
-use crate::watched_input::{CONNECTION_LOST, SERVICE_STOPPED, connection_message, ended_message};
+use crate::watched_input::{
+    BROWSER_AWAY, BROWSER_ENDED, BROWSER_SILENT, CONNECTION_LOST, SERVICE_STOPPED,
+    connection_message, ended_message,
+};
 
 /// How often a driver looks whether its connection still is one.
 const LOST_POLL: Duration = Duration::from_millis(500);
@@ -271,6 +274,8 @@ pub fn drive_failed(error: &Error) -> String {
     match error.code() {
         Some(ErrorCode::UnderHumanControl) => "Someone else controls this tab.".into(),
         Some(ErrorCode::Unsupported) => "This tab's browser cannot be driven from here.".into(),
+        Some(ErrorCode::HostUnavailable) => BROWSER_SILENT.into(),
+        Some(ErrorCode::HostGone) => BROWSER_ENDED.into(),
         _ => connection_message(error).map_or_else(
             || format!("Your input did not reach the tab: {error}"),
             str::to_owned,
@@ -403,6 +408,8 @@ impl DialogDriver {
                 DriveError::Dialog(self.legacy.then(|| DIALOG_OPEN.into()))
             }
             Some(ErrorCode::NotInteractable) => DriveError::NotInteractable(message),
+            Some(ErrorCode::HostUnavailable) => DriveError::Failed(BROWSER_SILENT.into()),
+            Some(ErrorCode::HostGone) => DriveError::Failed(BROWSER_ENDED.into()),
             _ => DriveError::Failed(message),
         }
     }
@@ -562,6 +569,9 @@ impl Drive for DialogDriver {
                 self.legacy = true;
                 let update = "Update the browser service to show dialogs in the watched tab.";
                 Err(DriveError::Failed(update.into()))
+            }
+            Ok(Err(error)) if error.code() == Some(ErrorCode::HostUnavailable) => {
+                Err(DriveError::Failed(BROWSER_AWAY.into()))
             }
             Ok(Err(error)) => Err(self.refused(error)),
             Err(_) => Err(DriveError::Failed(
