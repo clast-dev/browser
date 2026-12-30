@@ -148,19 +148,25 @@ async fn read(context: &ChromiumContext, tab: &TabId, source: &str) -> String {
     }
 }
 
-/// Opens the popup of the page's button, whose tab this answers.
+/// Opens the popup of the page's button. Answers its tab once the page is
+/// there: a script is refused while it loads.
 async fn open_popup(context: &ChromiumContext, tab: &TabId) -> TabId {
     let button = context.locate(tab, "button").await.unwrap().unwrap().r#ref;
     let before = context.tab_ids().await;
     context.click(tab, &button).await.unwrap();
+    let mut last = None;
     for _ in 0..200 {
         context.settle_popups().await.unwrap();
         if let Some(popup) = context.tab_ids().await.difference(&before).next() {
-            return popup.clone();
+            let page = context.snapshot(popup).await.map(|page| page.text);
+            if page.as_ref().is_ok_and(|text| text.contains("button")) {
+                return popup.clone();
+            }
+            last = Some(page);
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
-    panic!("no popup");
+    panic!("no popup with its page: {last:?}");
 }
 
 #[tokio::test]
