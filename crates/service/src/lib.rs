@@ -6143,12 +6143,16 @@ impl Service {
                 // A drag stops after its event in flight, unless a start
                 // that is refused below would be what stopped it: a second
                 // pick, or one a takeover meanwhile refuses.
+                let now = || entry.leases.arrive(conn, &client);
+                let arrived = dispatched.arrived.unwrap_or_else(now);
                 let goes_ahead = entry.check_lease(conn, &client).is_ok()
                     && !entry.events.pickers.is_armed(&client);
                 let _stopping = goes_ahead.then(|| entry.holds.gestures.stop(&client));
                 let gate = entry.holds.gate(&client);
                 let _gate = gate.lock().await;
-                entry.check_lease(conn, &client)?;
+                // Not `check_lease`: its receipt would say that nothing
+                // happened, also when this stopped a drag.
+                entry.leases.check_since(conn, &client, arrived)?;
                 // A running pick refuses a second start, as the engine
                 // would, before anyone's keys are released.
                 if entry.events.pickers.is_armed(&client) {
