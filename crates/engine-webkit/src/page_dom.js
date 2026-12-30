@@ -1014,7 +1014,8 @@
 		const summary = foldedSummary(node);
 		const children = summary === undefined ? flatChildren(node) : summary ? [summary] : [];
 		for (const child of children) {
-			if (visited > 4096 || remaining <= 0) break;
+			// With exactly 0 left nothing is missing yet: the next line says so.
+			if (visited > 4096 || remaining < 0) break;
 			walk(
 				child,
 				depth + Number(Boolean(role)),

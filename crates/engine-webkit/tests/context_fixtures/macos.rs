@@ -14,6 +14,8 @@ mod bodies;
 mod callbacks;
 #[path = "console.rs"]
 mod console;
+#[path = "../../../../tests/support/cut_snapshot.rs"]
+mod cut_snapshot;
 #[path = "dialogs.rs"]
 mod dialogs;
 #[path = "../../../../tests/support/element_page.rs"]
@@ -97,6 +99,8 @@ pub(super) fn run() {
             let context = engine.create_context().await.unwrap();
             inspect::assert_inspects(&context, &fixture_url("inspect.html")).await;
             println!("an_inspected_element_reads_like_in_every_other_engine passed");
+            cut_snapshot::assert_says_when_it_is_cut(&context).await;
+            println!("a_snapshot_says_when_it_is_cut passed");
             engine::exercise_engine(engine).await;
         });
         select::a_hidden_select_is_refused(mtm, &runtime, &run_loop);

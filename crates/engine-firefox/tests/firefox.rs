@@ -12,6 +12,8 @@ use clast_browser_engine_chromium::default_cache_dir;
 use clast_browser_engine_firefox::FirefoxContext;
 use clast_browser_engine_firefox::{Firefox, ensure_firefox};
 
+#[path = "../../../tests/support/cut_snapshot.rs"]
+mod cut_snapshot;
 #[path = "../../../tests/support/frame_popups.rs"]
 mod frame_popups;
 #[path = "../../../tests/support/parity.rs"]
@@ -49,6 +51,13 @@ async fn snapshots_read_and_act_like_every_other_engine() {
     let firefox = firefox().await;
     let context = firefox.create_context().await.unwrap();
     parity::assert_parity("firefox", &context, fixture).await;
+}
+
+#[tokio::test]
+async fn a_snapshot_says_when_it_is_cut() {
+    let firefox = firefox().await;
+    let context = firefox.create_context().await.unwrap();
+    cut_snapshot::assert_says_when_it_is_cut(&context).await;
 }
 
 /// Serves `fixtures/` over HTTP on a loopback port; the origin.
