@@ -14,12 +14,13 @@ use serde_json::{Value, json};
 use tokio::time::Instant;
 
 use super::browser_window::MAX_TITLE;
+use super::headings::Headings;
 use crate::Frame;
 
 const FILE: &str = "your-tabs.json";
 /// The service cuts a longer address, and a part of one leads elsewhere.
 const MAX_URL: usize = 8 * 1024;
-const BLANK: &str = "about:blank";
+pub(super) const BLANK: &str = "about:blank";
 /// No tab of a service has such an id.
 const SAVED: &str = "saved-";
 
@@ -118,30 +119,22 @@ impl SavedTabs {
         self.tabs.insert(at, tab.clone());
     }
 
-    /// The tabs in `frame` that have a page to come back to, without those in
-    /// `closed`. `started` says where each tab last set out for.
-    fn of(
-        workspace: u64,
-        frame: &Frame,
-        started: &HashMap<String, String>,
-        closed: &HashSet<String>,
-    ) -> Self {
+    /// The tabs in `frame` that have a page to come back to, or are on their
+    /// way to one, without those in `closed`.
+    fn of(workspace: u64, frame: &Frame, headings: &Headings, closed: &HashSet<String>) -> Self {
         let shown = frame.active().map(|row| &row.tab);
         let mut saved = Self::default();
         for row in frame.tabs() {
-            let url = match row.url.as_str() {
-                // The first page of a tab that is still on its way.
-                BLANK if row.loading => started.get(&row.tab.0).map_or("", String::as_str),
-                url => url,
-            };
+            let next = headings.next(row).filter(|url| url.len() <= MAX_URL);
+            let url = next.unwrap_or(&row.url);
             let kept = !matches!(url, "" | BLANK) && url.len() <= MAX_URL;
             if kept && !closed.contains(&row.tab.0) {
                 saved.tabs.push(SavedTab {
                     id: id_of(workspace, &row.tab.0),
                     url: url.to_owned(),
                     title: match row.navigation_error {
-                        Some(_) => String::new(),
-                        None => row.title.chars().take(MAX_TITLE).collect(),
+                        None if url == row.url => row.title.chars().take(MAX_TITLE).collect(),
+                        _ => String::new(),
                     },
                 });
             }
@@ -203,12 +196,12 @@ impl Saver {
         }
     }
 
-    pub fn note(&mut self, frame: &Frame, started: &HashMap<String, String>) {
+    pub fn note(&mut self, frame: &Frame, headings: &Headings) {
         // The browser ended, and its tabs come back.
         if frame.browser_exit_message().is_some() {
             return;
         }
-        self.next = SavedTabs::of(self.workspace, frame, started, &self.closed);
+        self.next = SavedTabs::of(self.workspace, frame, headings, &self.closed);
         for (at, tab) in &self.held {
             self.next.insert(*at, tab);
         }
@@ -225,9 +218,9 @@ impl Saver {
     }
 
     /// The person closes `tab`: it does not come back, whatever happens next.
-    pub fn close(&mut self, tab: &Tab, frame: &Frame, started: &HashMap<String, String>) {
+    pub fn close(&mut self, tab: &Tab, frame: &Frame, headings: &Headings) {
         self.closes(tab);
-        self.note(frame, started);
+        self.note(frame, headings);
         self.write();
     }
 
@@ -408,21 +401,21 @@ mod tests {
     #[test]
     fn a_tab_without_a_page_is_not_kept() {
         let mut open = frame(&["https://a.test/", BLANK, "https://c.test/", BLANK]);
-        let started = HashMap::from([("t3".to_owned(), "https://d.test/".to_owned())]);
+        let headings = Headings::of(&[("t3", "https://d.test/")]);
         let none = HashSet::new();
-        let saved = SavedTabs::of(1, &open, &started, &none);
+        let saved = SavedTabs::of(1, &open, &headings, &none);
         assert_eq!(urls(&saved), ["https://a.test/", "https://c.test/"]);
         let long = format!("https://a.test/?{}", "q".repeat(MAX_URL));
-        let cut = SavedTabs::of(1, &frame(&[&long]), &started, &none);
+        let cut = SavedTabs::of(1, &frame(&[&long]), &headings, &none);
         assert_eq!(cut, SavedTabs::default(), "the service cuts it");
         // One on its way has where it goes.
         let (tab, url) = ("t3".to_owned(), "https://d.test/".to_owned());
         open.apply(&Event::NavigationStarted { tab, url });
-        let saved = SavedTabs::of(1, &open, &started, &none);
+        let saved = SavedTabs::of(1, &open, &headings, &none);
         assert_eq!(urls(&saved)[2], "https://d.test/");
         for (shown, kept) in [("t0", 0), ("t1", 0), ("t2", 1), ("t3", 2)] {
             assert!(open.tabs.select(&Tab(shown.into())));
-            let saved = SavedTabs::of(1, &open, &started, &none);
+            let saved = SavedTabs::of(1, &open, &headings, &none);
             assert_eq!(saved.shown, kept, "{shown}");
         }
     }
@@ -450,7 +443,7 @@ mod tests {
     fn three(dir: &Path) -> (Saver, Frame) {
         let open = frame(&["https://a.test/", "https://b.test/", "https://c.test/"]);
         let mut saver = Saver::new(Some(dir), 1, SavedTabs::default());
-        saver.note(&open, &HashMap::new());
+        saver.note(&open, &Headings::default());
         assert!(saver.due.is_some() && !saver.has_tabs());
         saver.write();
         assert_eq!(SavedTabs::read(dir).unwrap().tabs.len(), 3);
@@ -460,7 +453,7 @@ mod tests {
     fn leaves(saver: &mut Saver, open: &mut Frame, tab: &str) {
         saver.left(tab);
         open.apply(&Event::TabClosed { tab: tab.into() });
-        saver.note(open, &HashMap::new());
+        saver.note(open, &Headings::default());
     }
 
     #[test]
@@ -468,15 +461,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let on_disk = || SavedTabs::read(dir.path()).unwrap().tabs.len();
         let (mut saver, mut open) = three(dir.path());
-        let started = HashMap::new();
-        saver.close(&Tab("t0".into()), &open, &started);
+        let headings = Headings::default();
+        saver.close(&Tab("t0".into()), &open, &headings);
         assert_eq!(on_disk(), 2, "before the service's list follows");
         // The service refused it.
         saver.stays(&Tab("t0".into()));
-        saver.note(&open, &started);
+        saver.note(&open, &headings);
         saver.write();
         assert_eq!(on_disk(), 3);
-        saver.close(&Tab("t0".into()), &open, &started);
+        saver.close(&Tab("t0".into()), &open, &headings);
         leaves(&mut saver, &mut open, "t0");
         assert!(saver.due.is_none() && saver.ask.is_none());
         assert_eq!(on_disk(), 2);
@@ -488,7 +481,7 @@ mod tests {
         let on_disk = || SavedTabs::read(dir.path()).unwrap();
         let (mut saver, mut open) = three(dir.path());
         assert!(open.tabs.select(&Tab("t2".into())));
-        saver.note(&open, &HashMap::new());
+        saver.note(&open, &Headings::default());
         for tab in ["t1", "t0"] {
             leaves(&mut saver, &mut open, tab);
             assert_eq!(saver.next.shown, 2);
@@ -496,7 +489,7 @@ mod tests {
         // What else changed does not wait for it.
         let (tab, url) = ("t2".to_owned(), "https://d.test/".to_owned());
         open.apply(&Event::UrlChanged { tab, url });
-        saver.note(&open, &HashMap::new());
+        saver.note(&open, &Headings::default());
         saver.write();
         let list = ["https://a.test/", "https://b.test/", "https://d.test/"];
         assert_eq!((urls(&on_disk()), on_disk().shown), (list.to_vec(), 2));
@@ -509,13 +502,13 @@ mod tests {
         };
         assert_eq!(passes(&mut saver), Some(Tab("t0".into())));
         assert_eq!(passes(&mut saver), None);
-        saver.note(&open, &HashMap::new());
+        saver.note(&open, &Headings::default());
         saver.write();
         assert_eq!((urls(&on_disk()), on_disk().shown), (vec![list[2]], 0));
 
         leaves(&mut saver, &mut open, "t2");
         open.apply(&Event::BrowserExited { crashed: true });
-        saver.note(&open, &HashMap::new());
+        saver.note(&open, &Headings::default());
         saver.write();
         assert!(saver.has_tabs());
         assert_eq!(on_disk().tabs.len(), 1, "the browser ended meanwhile");
@@ -527,7 +520,7 @@ mod tests {
         for order in [["t0", "t1", "t2"], ["t2", "t1", "t0"], ["t1", "t2", "t0"]] {
             let (mut saver, mut open) = three(dir.path());
             assert!(open.tabs.select(&Tab("t1".into())));
-            saver.note(&open, &HashMap::new());
+            saver.note(&open, &Headings::default());
             for tab in order {
                 leaves(&mut saver, &mut open, tab);
             }
@@ -543,7 +536,7 @@ mod tests {
         let state = dir.path().join("state");
         let open = frame(&["https://a.test/"]);
         let mut saver = Saver::new(Some(&state), 1, SavedTabs::default());
-        saver.note(&open, &HashMap::new());
+        saver.note(&open, &Headings::default());
         for first in [true, false] {
             saver.write();
             assert_eq!(saver.take_news().is_some(), first);

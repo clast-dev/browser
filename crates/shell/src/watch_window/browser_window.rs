@@ -819,9 +819,6 @@ impl BrowserWindow {
             (DriveInput::Reload, Some(url)) => DriveInput::Navigate { url: url.into() },
             (input, _) => input,
         };
-        if let (DriveInput::Navigate { url }, Some(tab)) = (&input, &self.shown) {
-            self.own.update(cx, |own, _| own.sends(tab, url));
-        }
         self.send_page(input, window, cx);
         self.focus_page(window, cx);
         self.at_home = self.shows_home(cx);
@@ -838,9 +835,14 @@ impl BrowserWindow {
             .page
             .clone()
             .filter(|page| page.read(cx).ended.is_none());
-        // A page that starts goes on from it.
-        if let (Some(tab), Some(_)) = (&self.shown, &running) {
-            self.own.update(cx, |own, _| own.end_departure(tab));
+        if let Some(tab) = &self.shown {
+            self.own.update(cx, |own, _| {
+                // A page that starts goes on from it.
+                if running.is_some() {
+                    own.end_departure(tab);
+                }
+                own.sends(tab, &input);
+            });
         }
         match running {
             Some(page) => page.update(cx, |page, cx| page.load_own(input, cx)),
@@ -919,7 +921,8 @@ impl BrowserWindow {
     }
 
     fn select(&mut self, tab: &Tab, window: &mut Window, cx: &mut Context<Self>) {
-        if self.shown.as_ref() == Some(tab) {
+        let own = self.own.read(cx);
+        if self.shown.as_ref() == Some(tab) && own.next_shown() == Some(tab) {
             self.focus_page(window, cx);
             return;
         }
@@ -955,9 +958,9 @@ impl BrowserWindow {
             return;
         }
         let rows = self.own.read(cx).frame().tabs();
-        let at = rows
-            .iter()
-            .position(|row| Some(&row.tab) == self.shown.as_ref());
+        // Counted from the tab that the presses before this one lead to.
+        let from = self.own.read(cx).next_shown();
+        let at = rows.iter().position(|row| Some(&row.tab) == from);
         let next = match (at, rows.len()) {
             (Some(at), len) if forward => (at + 1) % len,
             (Some(at), len) => (at + len - 1) % len,
@@ -2788,8 +2791,59 @@ mod tests {
             });
             assert_eq!(window.asked.commands(), [], "{keys}");
             window.cx.simulate_keystrokes(keys);
-            assert_eq!(window.asked.commands(), [asks], "{keys}");
+            assert_eq!(window.asked.commands(), [asks.clone()], "{keys}");
+            // It did not work.
+            window.answer(asks, Some("No."));
         }
+    }
+
+    #[gpui::test]
+    fn quick_switches_count_from_where_the_last_one_leads(cx: &mut TestAppContext) {
+        let mut window = open(cx, &[ONE, TWO, "https://three.test/"]);
+        let select = |id: &str| TabCommand::Select(Tab(id.into()));
+        let mut switch = |keys: &str, asks: &[&str]| {
+            window.cx.simulate_keystrokes(keys);
+            let asks: Vec<_> = asks.iter().map(|id| select(id)).collect();
+            assert_eq!(window.asked.commands(), asks, "{keys}");
+            asks
+        };
+        let mut asked = switch("ctrl-tab ctrl-tab", &["t1", "t2"]);
+        asked.extend(switch("ctrl-shift-tab", &["t1"]));
+        // The first one is there, and more are to come.
+        window.change(|frame| assert!(frame.tabs.select(&Tab("t1".into()))));
+        window.answer(asked.remove(0), None);
+        window.cx.simulate_keystrokes("ctrl-tab");
+        assert_eq!(window.asked.commands(), [select("t2")]);
+        asked.push(select("t2"));
+        // A click on the tab on show counts too.
+        let row = window.cx.debug_bounds("tab-t1").unwrap().center();
+        window.cx.simulate_click(row, Modifiers::none());
+        assert_eq!(window.asked.commands(), [select("t1")]);
+        asked.push(select("t1"));
+        for command in asked {
+            let TabCommand::Select(tab) = &command else {
+                unreachable!()
+            };
+            window.change(|frame| assert!(frame.tabs.select(tab)));
+            window.answer(command, None);
+        }
+        window.cx.simulate_click(row, Modifiers::none());
+        assert_eq!(window.asked.commands(), [], "it is on show");
+        window.cx.simulate_keystrokes("ctrl-tab");
+        assert_eq!(window.asked.commands(), [select("t2")]);
+    }
+
+    #[gpui::test]
+    fn the_worker_hears_where_the_person_sends_a_tab(cx: &mut TestAppContext) {
+        let mut window = open(cx, &[ONE]);
+        window.enter(TWO);
+        window.cx.simulate_keystrokes("enter");
+        let goes = window.asked.goes();
+        assert_eq!(goes, [("t0".to_owned(), Some(TWO.to_owned()))]);
+        window.change(|frame| frame.tabs.tab_mut("t0").unwrap().loading = true);
+        let stop = window.cx.debug_bounds("toolbar-Stop").unwrap().center();
+        window.cx.simulate_click(stop, Modifiers::none());
+        assert_eq!(window.asked.goes(), [("t0".to_owned(), None)]);
     }
 
     #[gpui::test]

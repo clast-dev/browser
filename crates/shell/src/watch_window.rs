@@ -39,6 +39,7 @@ mod background;
 mod browser_window;
 mod composing;
 mod files;
+mod headings;
 mod history;
 mod leave;
 mod notes;

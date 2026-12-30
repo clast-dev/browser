@@ -26,6 +26,7 @@ use tokio::task::JoinSet;
 use tokio::time::{Instant, timeout};
 
 use super::files::{self, Answer, Files, News};
+use super::headings::{Headings, heading, is_error_page};
 use super::saved_tabs::{SavedTab, SavedTabs, Saver, is_saved, unread, unsaved};
 use super::session_list::{NO_ANSWER, failure};
 use crate::sessions::SessionKey;
@@ -203,6 +204,9 @@ pub(super) async fn workers_done() {
 /// What the window asks of the worker.
 enum Ask {
     Tab(TabCommand),
+    /// The person sends a tab to an address, or without one stops it or moves
+    /// through its history.
+    Goes(Tab, Option<String>),
     /// Looks for local dev servers again.
     Discover,
 }
@@ -443,6 +447,8 @@ pub(super) struct OwnTabs {
     /// Where the tab on its way goes first. It outlasts a window that shows
     /// something else before the tab comes.
     pub first_address: Option<String>,
+    /// The tabs the worker has yet to switch to, the last one asked for last.
+    selects: VecDeque<Tab>,
     /// The tabs on their way out, by id: the window keeps its hands off them.
     closing: HashSet<String>,
     /// The tabs the person left on their way to an address, by id.
@@ -497,6 +503,7 @@ pub(super) fn own_tabs(
             opened: HashSet::new(),
             arrival: None,
             first_address: None,
+            selects: VecDeque::new(),
             closing: HashSet::new(),
             departures: HashMap::new(),
             headings: HashMap::new(),
@@ -631,6 +638,8 @@ impl OwnTabs {
         if new_tab && let Some(arrived) = self.arrival.take() {
             let url = self.first_address.take();
             if let (Some(tab), Some(url)) = (arrived, url) {
+                let input = DriveInput::Navigate { url: url.clone() };
+                self.sends(&tab, &input);
                 self.control(TabCommand::Load(tab, Load::Address(url)), cx);
             }
         }
@@ -692,11 +701,28 @@ impl OwnTabs {
         }
     }
 
-    /// The person sends `tab` to `url`, and a reload before it is there does.
-    pub fn sends(&mut self, tab: &Tab, url: &str) {
-        if let Some(sleeps) = self.unloaded.get_mut(&tab.0) {
-            sleeps.url = url.to_owned();
+    /// The person sends `tab` where `input` leads. A reload before it is there
+    /// goes there too.
+    pub fn sends(&mut self, tab: &Tab, input: &DriveInput) {
+        let url = match input {
+            DriveInput::Navigate { url } => Some(url.clone()),
+            _ => None,
+        };
+        if let (Some(url), Some(sleeps)) = (&url, self.unloaded.get_mut(&tab.0)) {
+            sleeps.url.clone_from(url);
         }
+        // Nothing to draw before the worker answers.
+        if let Some(asks) = &self.asks {
+            asks.send(Ask::Goes(tab.clone(), url)).ok();
+        }
+    }
+
+    /// The tab on show once the worker did what it was asked for, and now if
+    /// that is nothing.
+    pub fn next_shown(&self) -> Option<&Tab> {
+        let open = |tab: &&Tab| self.frame.tabs.get(tab).is_some();
+        let next = self.selects.back().filter(open);
+        next.or_else(|| self.frame.active().map(|row| &row.tab))
     }
 
     /// Where the shown tab goes from the start page, while it loads.
@@ -811,6 +837,10 @@ impl OwnTabs {
                 self.start(Some(tab.clone()), cx);
                 return cx.notify();
             }
+            // One from the last time gets no answer while those open.
+            TabCommand::Select(tab) if self.asks.is_some() && !is_saved(tab) => {
+                self.selects.push_back(tab.clone());
+            }
             _ => {}
         }
         self.ask(Ask::Tab(command), cx);
@@ -868,6 +898,9 @@ impl OwnTabs {
                     TabCommand::Close(tab) if error.is_some() => {
                         self.closing.remove(&tab.0);
                     }
+                    TabCommand::Select(tab) if self.selects.front() == Some(tab) => {
+                        self.selects.pop_front();
+                    }
                     _ => {}
                 }
                 self.error = error;
@@ -890,6 +923,7 @@ impl OwnTabs {
                 self.workspace = None;
                 self.asks = None;
                 self.closing.clear();
+                self.selects.clear();
                 self.departures.clear();
                 self.headings.clear();
                 self.unloaded.clear();
@@ -1199,8 +1233,7 @@ async fn run(
     let mut session = Session::connect(person).await?;
     session.refresh_dev_servers();
     let mut shown = Frame::default();
-    // Where each tab last set out for.
-    let mut started = HashMap::new();
+    let mut headings = Headings::default();
     let mut empty = EmptyTabs::default();
     let mut meanwhile = Meanwhile::default();
     let open = reopen(&mut session, last, saver, asked, &mut meanwhile).await?;
@@ -1229,24 +1262,20 @@ async fn run(
                 .map(|(id, tab)| (id.clone(), tab.url.clone()));
             tell.send(Told::Unloaded(urls.collect())).ok();
         }
-        let frame = readable(frame, &started, &unloaded);
-        saver.note(&frame, &started);
+        let frame = readable(frame, &headings, &unloaded);
+        saver.note(&frame, &headings);
         if let Some(why) = saver.take_news() {
             tell.send(Told::Unsaved(why)).ok();
         }
+        let frame = heading(frame, &headings);
         if frame != shown {
             shown.clone_from(&frame);
             tell.send(Told::Changed(Box::new(frame))).ok();
         }
         tokio::select! {
-            () = saver.due() => if let Some(tab) = saver.tick() {
-                // The service hears of a browser's end from the next call that
-                // needs it, and says so in an event.
-                match session.tabs.requests().tab_info(&tab).await {
-                    Ok(_) | Err(Error::Service(_)) => {}
-                    Err(error) => return Err(error.into()),
-                }
-            },
+            // An address the person entered is known before its load starts, and
+            // before the end of the service.
+            biased;
             ask = async {
                 match meanwhile.later.pop_front() {
                     Some(ask) => Some(ask),
@@ -1255,6 +1284,15 @@ async fn run(
             } => match ask {
                 None => return Ok(()),
                 Some(Ask::Discover) => session.refresh_dev_servers(),
+                Some(Ask::Goes(tab, url)) => {
+                    let saves = url.is_some();
+                    headings.enter(tab, url);
+                    if saves {
+                        // At once, since the service can stop.
+                        saver.note(&readable(session.frame(), &headings, &unloaded), &headings);
+                        saver.write();
+                    }
+                }
                 Some(Ask::Tab(command)) => {
                     let command = match command {
                         TabCommand::Select(tab) => TabCommand::Select(current(tab)),
@@ -1263,16 +1301,25 @@ async fn run(
                     };
                     // Before the close, which can wait: the app may quit.
                     if let TabCommand::Close(tab) = &command {
-                        let frame = readable(session.frame(), &started, &unloaded);
-                        saver.close(tab, &frame, &started);
+                        let frame = readable(session.frame(), &headings, &unloaded);
+                        saver.close(tab, &frame, &headings);
                     }
                     let error = refusal(act(&mut session, &command).await)?;
                     if let (TabCommand::Close(tab), Some(_)) = (&command, &error) {
                         saver.stays(tab);
                     }
-                    let frame = readable(session.frame(), &started, &unloaded);
+                    let frame = readable(session.frame(), &headings, &unloaded);
+                    let frame = heading(frame, &headings);
                     tell.send(Told::Changed(Box::new(frame))).ok();
                     tell.send(Told::Answered(command, error)).ok();
+                }
+            },
+            () = saver.due() => if let Some(tab) = saver.tick() {
+                // The service hears of a browser's end from the next call that
+                // needs it, and says so in an event.
+                match session.tabs.requests().tab_info(&tab).await {
+                    Ok(_) | Err(Error::Service(_)) => {}
+                    Err(error) => return Err(error.into()),
                 }
             },
             Some(news) = news.recv() => {
@@ -1289,13 +1336,12 @@ async fn run(
             }
             event = session.recv() => {
                 let SessionEvent::Browser(event) = event? else { continue };
+                headings.follow(&event);
                 match &event {
                     Event::NavigationStarted { tab, url } if !is_error_page(url) => {
-                        started.insert(tab.clone(), url.clone());
                         tell.send(Told::Started(tab.clone(), url.clone())).ok();
                     }
                     Event::TabClosed { tab } => {
-                        started.remove(tab);
                         empty.openers.remove(tab);
                         saver.left(tab);
                     }
@@ -1463,32 +1509,23 @@ async fn is_written(person: &Endpoint, tab: &Tab) -> Result<bool, Error> {
     }
 }
 
-/// Chromium shows a page of its own for one that did not load.
-fn is_error_page(url: &str) -> bool {
-    url.starts_with("chrome-error:")
-}
-
 /// `frame` with the address the person knows for a tab whose page did not
 /// load, or not yet since the last time.
-fn readable(
-    mut frame: Frame,
-    started: &HashMap<String, String>,
-    unloaded: &HashMap<String, SavedTab>,
-) -> Frame {
+fn readable(mut frame: Frame, headings: &Headings, unloaded: &HashMap<String, SavedTab>) -> Frame {
     for row in frame.tabs.tabs_mut() {
         if let Some(saved) = unloaded
             .get(&row.tab.0)
             .filter(|_| row.url == "about:blank")
         {
             // The person may have sent it somewhere else since.
-            let goes = started.get(&row.tab.0).filter(|_| row.loading);
-            let goes = goes.filter(|url| !matches!(url.as_str(), "about:blank"));
-            row.url.clone_from(goes.unwrap_or(&saved.url));
+            let goes = headings.started(&row.tab).filter(|_| row.loading);
+            let goes = goes.filter(|url| *url != "about:blank");
+            row.url = goes.unwrap_or(&saved.url).to_owned();
             if row.url == saved.url {
                 row.title.clone_from(&saved.title);
             }
         } else if is_error_page(&row.url) {
-            row.url = started.get(&row.tab.0).cloned().unwrap_or_default();
+            row.url = (headings.started(&row.tab).unwrap_or_default()).to_owned();
             row.title = "Page did not load".into();
             row.navigation_error = Some(row.title.clone());
         }
@@ -1830,7 +1867,17 @@ pub(super) mod tests {
             let asks = std::iter::from_fn(|| self.0.try_recv().ok());
             asks.filter_map(|ask| match ask {
                 Ask::Tab(command) => Some(command),
-                Ask::Discover => None,
+                Ask::Goes(..) | Ask::Discover => None,
+            })
+            .collect()
+        }
+
+        /// Where the person sent which tab since the last call.
+        pub fn goes(&mut self) -> Vec<(String, Option<String>)> {
+            let asks = std::iter::from_fn(|| self.0.try_recv().ok());
+            asks.filter_map(|ask| match ask {
+                Ask::Goes(tab, url) => Some((tab.0, url)),
+                Ask::Tab(_) | Ask::Discover => None,
             })
             .collect()
         }
@@ -1845,8 +1892,8 @@ pub(super) mod tests {
             let tab = id.into();
             frame.apply(&Event::UrlChanged { tab, url });
         }
-        let started = HashMap::from([("t1".to_owned(), "https://nowhere.test/".to_owned())]);
-        let frame = readable(frame, &started, &HashMap::new());
+        let headings = Headings::of(&[("t1", "https://nowhere.test/")]);
+        let frame = readable(frame, &headings, &HashMap::new());
         let shown = |at: usize| {
             (
                 frame.tabs()[at].url.as_str(),
@@ -1874,8 +1921,8 @@ pub(super) mod tests {
         };
         let unloaded = HashMap::from([("t1".to_owned(), saved)]);
         let shown = |frame: &Frame, started: &str| {
-            let started = HashMap::from([("t1".to_owned(), started.to_owned())]);
-            let frame = readable(frame.clone(), &started, &unloaded);
+            let headings = Headings::of(&[("t1", started)]);
+            let frame = readable(frame.clone(), &headings, &unloaded);
             (frame.tabs()[0].url.clone(), frame.tabs()[0].title.clone())
         };
         let one = ("https://one.test/".to_owned(), "One".to_owned());
@@ -2526,6 +2573,84 @@ pub(super) mod tests {
             let (_, open, shown) = reopened(&mut worker).await;
             assert_eq!((open, shown), (urls, 1));
             assert_eq!(requests.load(Ordering::Relaxed), 0);
+        }
+
+        /// Nobody sends the tabs there, as when the service stops right after
+        /// Enter.
+        #[tokio::test]
+        async fn an_entered_address_outlasts_a_service_that_stops_at_once() {
+            let (mut daemon, endpoint) = daemon::start().await;
+            let dir = endpoint.state_dir.clone().unwrap();
+            let mut worker = Worker::start(&endpoint).await;
+            let (mut urls, _) = three_tabs(&mut worker, &dir).await;
+            let mut entered = Vec::new();
+            let frame = worker.act(TabCommand::Open(None)).await;
+            for (at, to) in [(0, "first"), (3, "last")] {
+                let url = format!("https://{to}.test/");
+                entered.push((frame.tabs()[at].tab.clone(), url));
+            }
+            urls[0].clone_from(&entered[0].1);
+            urls.push(entered[1].1.clone());
+            let state = std::mem::replace(&mut daemon.1, tempfile::tempdir().unwrap());
+            for (tab, url) in entered {
+                worker.asks.send(Ask::Goes(tab, Some(url))).unwrap();
+            }
+            drop(daemon);
+            let ran = timeout(Duration::from_secs(20), worker.running).await;
+            assert!(ran.unwrap().unwrap().is_err());
+            let saved = SavedTabs::read(&dir).unwrap();
+            let title = saved.tabs[0].title.clone();
+            let saved: Vec<_> = saved.tabs.into_iter().map(|tab| tab.url).collect();
+            assert_eq!((saved, title), (urls, String::new()));
+            drop(state);
+        }
+
+        /// The page of the tab stays on show meanwhile.
+        #[tokio::test]
+        async fn a_tab_has_the_entered_address_while_that_loads() {
+            let (_daemon, endpoint) = daemon::start().await;
+            let mut worker = Worker::start(&endpoint).await;
+            let frame = worker.act(TabCommand::Open(None)).await;
+            let tab = frame.active().unwrap().tab.clone();
+            let Workspace { id, endpoint, .. } = worker.workspace.clone();
+            let mut driver = OwnDriver::new(endpoint, id, tab.clone(), Unsent::default());
+            driver.take().await.unwrap();
+            let mut held = HeldPage::serve();
+            let old = serve_web("<title>old</title>");
+            async fn shows(worker: &mut Worker, url: &str, loading: bool) {
+                let shown = async {
+                    loop {
+                        if let Told::Changed(frame) = worker.told.recv().await.expect("the worker")
+                            && let Some(row) = frame.active()
+                            && (row.url.as_str(), row.loading) == (url, loading)
+                        {
+                            return;
+                        }
+                    }
+                };
+                let shown = timeout(Duration::from_secs(10), shown).await;
+                shown.unwrap_or_else(|_| panic!("{url}, loading: {loading}"));
+            }
+            let load = async |worker: &Worker, driver: &mut OwnDriver, url: &str| {
+                let url = url.to_owned();
+                let goes = Ask::Goes(tab.clone(), Some(url.clone()));
+                worker.asks.send(goes).unwrap();
+                driver.load(DriveInput::Navigate { url }).await.unwrap();
+            };
+            load(&worker, &mut driver, &old).await;
+            shows(&mut worker, &old, false).await;
+            load(&worker, &mut driver, &held.url).await;
+            held.asked().await;
+            shows(&mut worker, &held.url, true).await;
+            // It says so at once, and the browser after it.
+            worker.asks.send(Ask::Goes(tab.clone(), None)).unwrap();
+            shows(&mut worker, &old, true).await;
+            driver.load(DriveInput::Stop).await.unwrap();
+            shows(&mut worker, &old, false).await;
+            load(&worker, &mut driver, &held.url).await;
+            shows(&mut worker, &held.url, true).await;
+            held.answer.send(true).unwrap();
+            shows(&mut worker, &held.url, false).await;
         }
 
         #[tokio::test]

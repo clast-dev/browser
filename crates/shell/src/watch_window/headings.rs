@@ -1,0 +1,174 @@
+//! Where the person's own tabs are on their way to.
+
+use std::collections::HashMap;
+
+use clast_browser_sdk::{Event, Tab};
+
+use super::saved_tabs::BLANK;
+use crate::{Frame, TabRow};
+
+/// Chromium shows a page of its own for one that did not load.
+pub(super) fn is_error_page(url: &str) -> bool {
+    url.starts_with("chrome-error:")
+}
+
+#[derive(Default)]
+pub(super) struct Headings {
+    /// Where each tab last set out for, by id.
+    started: HashMap<String, String>,
+    /// Where the person sent each tab, until its page came or did not.
+    entered: HashMap<String, Entered>,
+}
+
+struct Entered {
+    url: String,
+    way: Way,
+}
+
+#[derive(PartialEq)]
+enum Way {
+    /// The browser has yet to set out for it. What it says of the tab until
+    /// then is of an earlier load.
+    Ahead,
+    SetOut,
+    /// The page went somewhere else since.
+    Elsewhere,
+}
+
+impl Headings {
+    /// The person sends `tab` to `url`, or without one stops it or moves
+    /// through its history.
+    pub fn enter(&mut self, tab: Tab, url: Option<String>) {
+        match url.filter(|url| url != BLANK) {
+            Some(url) => {
+                let way = Way::Ahead;
+                self.entered.insert(tab.0, Entered { url, way });
+            }
+            None => drop(self.entered.remove(&tab.0)),
+        }
+    }
+
+    pub fn follow(&mut self, event: &Event) {
+        match event {
+            Event::NavigationStarted { tab, url } if !is_error_page(url) => {
+                if let Some(entered) = self.entered.get_mut(tab) {
+                    entered.way = match entered.url == *url {
+                        true => Way::SetOut,
+                        false => Way::Elsewhere,
+                    };
+                }
+                self.started.insert(tab.clone(), url.clone());
+            }
+            Event::NavigationCommitted { tab, .. } | Event::NavigationFailed { tab, .. } => {
+                let ahead = |entered: &Entered| entered.way == Way::Ahead;
+                if !self.entered.get(tab).is_some_and(ahead) {
+                    self.entered.remove(tab);
+                }
+            }
+            Event::TabClosed { tab } => {
+                self.started.remove(tab);
+                self.entered.remove(tab);
+            }
+            _ => {}
+        }
+    }
+
+    pub fn started(&self, tab: &Tab) -> Option<&str> {
+        self.started.get(&tab.0).map(String::as_str)
+    }
+
+    /// Where the person sent `tab`, while its page has yet to come.
+    pub fn entered(&self, tab: &Tab) -> Option<&str> {
+        let entered = self.entered.get(&tab.0)?;
+        (entered.way != Way::Elsewhere).then_some(&entered.url)
+    }
+
+    /// The address of the page that `row` will have, as far as known.
+    pub fn next(&self, row: &TabRow) -> Option<&str> {
+        let started = || self.started(&row.tab);
+        let first = row.loading && row.url == BLANK;
+        self.entered(&row.tab)
+            .or_else(|| started().filter(|_| first))
+    }
+}
+
+/// `frame` as the window shows it: a tab that loads what the person entered
+/// has that address, and no longer the one of the page it still shows.
+pub(super) fn heading(mut frame: Frame, headings: &Headings) -> Frame {
+    for row in frame.tabs.tabs_mut() {
+        if row.loading
+            && row.url != BLANK
+            && let Some(url) = headings.entered(&row.tab)
+        {
+            row.url = url.to_owned();
+        }
+    }
+    frame
+}
+
+#[cfg(test)]
+impl Headings {
+    pub fn of(started: &[(&str, &str)]) -> Self {
+        let mut headings = Self::default();
+        for (tab, url) in started {
+            headings.follow(&Event::NavigationStarted {
+                tab: (*tab).into(),
+                url: (*url).into(),
+            });
+        }
+        headings
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ONE: &str = "https://one.test/";
+    const TWO: &str = "https://two.test/";
+
+    #[test]
+    fn an_address_counts_until_its_own_page_came_or_did_not() {
+        let tab = Tab("t1".into());
+        let id = || "t1".to_owned();
+        let started = |url: &str| Event::NavigationStarted {
+            tab: id(),
+            url: url.into(),
+        };
+        let committed = |url: &str| Event::NavigationCommitted {
+            tab: id(),
+            url: url.into(),
+        };
+        let failed = |url: &str| Event::NavigationFailed {
+            tab: id(),
+            url: url.into(),
+        };
+        let left = |events: &[Event]| {
+            let mut headings = Headings::of(&[("t1", ONE)]);
+            headings.enter(tab.clone(), Some(TWO.into()));
+            events.iter().for_each(|event| headings.follow(event));
+            headings.entered(&tab).is_some()
+        };
+        assert!(left(&[]));
+        // The load before it ends.
+        assert!(left(&[committed(ONE)]));
+        assert!(left(&[failed(ONE)]));
+        assert!(left(&[committed(ONE), started(TWO)]));
+        // A server can send it on.
+        assert!(!left(&[started(TWO), committed("https://two.test/home")]));
+        assert!(!left(&[started(TWO), failed(TWO)]));
+        assert!(!left(&[
+            started(TWO),
+            committed("chrome-error://chromewebdata/")
+        ]));
+        assert!(!left(&[started(ONE)]), "the page went elsewhere");
+        assert!(!left(&[Event::TabClosed { tab: id() }]));
+
+        let mut headings = Headings::default();
+        for url in [None, Some(BLANK.to_owned())] {
+            headings.enter(tab.clone(), Some(ONE.into()));
+            headings.enter(tab.clone(), url);
+            assert_eq!(headings.entered(&tab), None);
+        }
+    }
+}
