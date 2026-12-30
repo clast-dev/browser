@@ -637,7 +637,10 @@ cannot replace the page you control. While you drag, recording pauses and
 the live JPEG stream shows the page responding until you release the button.
 A frame the client has not read yet is replaced by the
 next, never queued. Sending anything or hanging up unwatches; the tab
-closing ends the stream with one `watch_ended` (`unknown_tab`). A watched
+closing ends the stream with one `watch_ended` (`unknown_tab`), and so does the
+end of a session's Firefox (`host_gone`), before the session itself ends.
+While the app that hosts a session's tabs is away, the stream sends nothing and
+`watched_dialog` answers `host_unavailable`; both go on once it is back. A watched
 session does not settle. A hosted WebKit session's tabs are already visible in
 its app: watching one is `unsupported`. A Chromium tab is captured only after it
 paints something new, which a screencast of the watch's own reports, and at

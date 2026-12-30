@@ -41,8 +41,8 @@ use pointer::{Cleanup, Release};
 
 pub use cookies::{key_of_wire, wire_key};
 
-/// Hosted capabilities. The context owns events, budgets, stats and
-/// takeover.
+/// What a hosted workspace can do with a host that declares everything
+/// ([`DECLARABLE`]). The context owns events, budgets, stats and takeover.
 pub const CAPABILITIES: &[Capability] = &[
     Capability::Open,
     Capability::Navigate,
@@ -64,9 +64,11 @@ pub const CAPABILITIES: &[Capability] = &[
     Capability::Console,
     Capability::Network,
     Capability::RequestDetails,
+    Capability::ResponseBody,
     Capability::Traffic,
     Capability::Events,
     Capability::Pick,
+    Capability::PickExtend,
     Capability::Markers,
     Capability::Overlay,
     Capability::Anchor,
@@ -76,6 +78,10 @@ pub const CAPABILITIES: &[Capability] = &[
     Capability::Inspect,
     Capability::SelectTab,
     Capability::SiteCookies,
+    Capability::Drive,
+    Capability::DrivePress,
+    Capability::Downloads,
+    Capability::FilePicker,
     Capability::Budget,
     Capability::Stats,
     Capability::Takeover,
@@ -3459,6 +3465,12 @@ mod tests {
 
     fn done() -> wire::HostOutcome {
         wire::HostOutcome::Result(wire::HostResult::Done)
+    }
+
+    #[test]
+    fn a_workspace_has_every_capability_a_host_can_declare() {
+        let missing = DECLARABLE.iter().filter(|can| !CAPABILITIES.contains(can));
+        assert_eq!(missing.collect::<Vec<_>>(), [&Capability::Open; 0]);
     }
 
     #[test]

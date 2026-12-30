@@ -7486,6 +7486,11 @@ async fn only_the_owner_watches_and_hanging_up_lets_the_session_settle() {
         .create_workspace_on(WorkspaceOptions::new(WorkspaceEngine::Hosted))
         .await
         .unwrap();
+    let caps = ["open", "screenshot"];
+    let _app =
+        clast_browser_sdk::host::Host::connect(&service.socket, &hosted.host_token, "app", &caps)
+            .await
+            .unwrap();
     let watcher = Client::connect(&service.socket, &service.owner_token())
         .await
         .unwrap();
