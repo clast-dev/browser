@@ -159,8 +159,11 @@ async fn a_frame_of_another_site_follows_the_accepted_hosts() {
             .await
             .is_err()
         {
+            // The log alone does not say whether the frame never wrote its text
+            // or the snapshot missed it.
             let listed = context.network(&tab).await.unwrap().entries;
-            panic!("{asked}: never {want:?}: {listed:#?}");
+            let snapshot = context.snapshot(&tab).await.map(|s| s.text);
+            panic!("{asked}: never {want:?} in {snapshot:#?}: {listed:#?}");
         }
     }
 }
