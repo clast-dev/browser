@@ -20,7 +20,8 @@ pub const BROWSER_SILENT: &str = "This session's browser did not answer. Try aga
 
 /// The browser hangs, or the page is stuck in a script, which trying again
 /// does not help.
-pub const INPUT_TIMED_OUT: &str = "The browser did not answer in time. Try again. If it keeps happening, close the tab or end its session.";
+pub const INPUT_TIMED_OUT: &str =
+    "The browser did not answer. Try again, or close the tab or session.";
 
 /// A session's browser ended, and the session ends with it.
 pub const BROWSER_ENDED: &str =
