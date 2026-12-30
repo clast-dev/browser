@@ -5,7 +5,7 @@
 
 use std::{cell::RefCell, future::poll_fn, rc::Rc, sync::LazyLock};
 
-use clast_browser_sdk::{Bounds, DriveInput};
+use clast_browser_sdk::{Bounds, DriveInput, LocalEndpoint};
 use gpui::{
     AnyElement, App, ClipboardItem, Context, Entity, FocusHandle, Focusable as _, Pixels,
     ScrollHandle, SharedString, Size, Subscription, Task, Window, canvas, div, prelude::*, px,
@@ -368,7 +368,7 @@ impl WatchWindow {
 
     pub(super) fn start_notes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Notes stay on the computer that has the project.
-        let Some(endpoint) = self.link.here().cloned() else {
+        let Some(endpoint) = self.link.here().map(LocalEndpoint::endpoint).cloned() else {
             return;
         };
         let running = self.notes.commands.as_ref();

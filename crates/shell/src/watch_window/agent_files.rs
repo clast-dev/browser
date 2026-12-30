@@ -8,7 +8,6 @@ use std::collections::HashSet;
 use clast_browser_sdk::{LocalEndpoint, Tab};
 use gpui::{App, Context, Entity, Global, Window, div, prelude::*};
 use tokio::sync::mpsc;
-use tokio::time::timeout;
 
 use super::WatchWindow;
 use super::files::{ATTACH_AGAIN, Answer, Answered, Files, News, attach, follow};
@@ -175,6 +174,7 @@ mod session_tests {
     use tokio::net::{UnixListener, UnixStream};
     use tokio::sync::{broadcast, mpsc::UnboundedReceiver, mpsc::UnboundedSender};
     use tokio::task::JoinHandle;
+    use tokio::time::timeout;
 
     use super::*;
 

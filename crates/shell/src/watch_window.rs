@@ -405,6 +405,8 @@ impl Link {
 
     /// The same if it is this computer's. Notes, recordings, settings and
     /// the person's own tabs work with no other.
+    ///
+    /// Notes and recordings still go by the session's id alone (#1213).
     fn here(&self) -> Option<&LocalEndpoint> {
         self.server.is_none().then_some(&self.home)
     }
@@ -1330,7 +1332,7 @@ impl WatchWindow {
 
     /// Records the element the person picks next in the page.
     fn record(&mut self, cx: &mut Context<Self>) {
-        let Some(endpoint) = self.link.here().cloned() else {
+        let Some(endpoint) = self.link.here().map(LocalEndpoint::endpoint).cloned() else {
             return;
         };
         if !self.can_pick(cx) || self.annotating() {
@@ -1341,7 +1343,7 @@ impl WatchWindow {
         let source = Source::Watched(self.link.session.clone());
         self.link
             .tasks
-            .spawn(async move { recorder.run(endpoint, &tab, source).await });
+            .spawn(async move { recorder.run(&endpoint, &tab, source).await });
         self.recording_error = None;
         self.recording
             .update(cx, |recording, cx| recording.begin(true, feed, cx));
