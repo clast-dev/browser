@@ -7,7 +7,7 @@ use std::time::Instant;
 
 use gpui::{
     App, Context, Edges, EventEmitter, FocusHandle, Focusable, Image, MouseButton, Pixels, Point,
-    RenderImage, Task, Window, div, img, point, prelude::*, px, size,
+    RenderImage, Task, Window, div, point, prelude::*, px, size,
 };
 use gpui_component::{
     Disableable as _, FocusTrapElement as _, Selectable as _, Sizable as _, StyledExt as _,
@@ -15,7 +15,7 @@ use gpui_component::{
 };
 
 use super::notes::dimensions;
-use super::theme;
+use super::{picture, theme};
 
 const BAR: f32 = 52.;
 const OPTIONS: f32 = 44.;
@@ -268,7 +268,7 @@ impl CaptureViewer {
         self.loading[index] = Some(cx.spawn(async move |viewer, cx| {
             let decoded = cx
                 .background_executor()
-                .spawn(async move { image.to_image_data(renderer).ok() })
+                .spawn(async move { picture::decode(&image, renderer) })
                 .await;
             let _ = viewer.update(cx, |viewer, cx| {
                 viewer.textures[index] = decoded;
@@ -385,7 +385,7 @@ impl Render for CaptureViewer {
             if visible(i)
                 && let Some(texture) = texture
             {
-                let size = texture.size(0);
+                let size = picture::size(texture);
                 extent.x = extent.x.max(px(size.width.0 as f32 / 2.));
                 extent.y = extent.y.max(px(size.height.0 as f32 / 2.));
             }
@@ -545,7 +545,7 @@ impl Render for CaptureViewer {
                 .items_center()
                 .justify_center();
             if let Some(texture) = &viewer.textures[i] {
-                let size = texture.size(0);
+                let size = picture::size(texture);
                 let scale =
                     viewer.transform.zoom.unwrap_or_else(|| geometry.fit()) / geometry.scale;
                 let radius =
@@ -555,7 +555,7 @@ impl Render for CaptureViewer {
                     pos.x -= left;
                 }
                 layer = layer.child(
-                    img(texture.clone())
+                    picture::picture(texture.clone())
                         .absolute()
                         .left(pos.x)
                         .top(pos.y)
@@ -1054,6 +1054,10 @@ mod tests {
         bytes.extend(16384u32.to_be_bytes());
         bytes.extend(16384u32.to_be_bytes());
         assert_eq!(dimensions(&bytes), Err("Capture too large to display"));
+        for (width, fits) in [(picture::MAX_SIDE, true), (picture::MAX_SIDE + 1, false)] {
+            bytes[16..24].copy_from_slice(&(u64::from(width) << 32 | 1).to_be_bytes());
+            assert_eq!(dimensions(&bytes).is_ok(), fits, "{width}");
+        }
     }
 
     #[test]

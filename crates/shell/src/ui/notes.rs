@@ -6,9 +6,8 @@ use std::sync::Arc;
 use clast_browser_sdk::{Note, NoteAnswer, NoteRound, NoteStatus, Tab};
 use gpui::{
     AnyView, App, AppContext as _, Bounds, Context, Div, ElementId, Entity, EventEmitter,
-    FocusHandle, Focusable as _, Image, ImageFormat, ObjectFit, Pixels, Point, ScrollHandle,
-    SharedString, Stateful, StyledImage as _, Subscription, Window, div, img, point, prelude::*,
-    px,
+    FocusHandle, Focusable as _, Image, ImageFormat, Pixels, Point, ScrollHandle, SharedString,
+    Stateful, Subscription, Window, div, point, prelude::*, px,
 };
 use gpui_component::{
     ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, StyledExt as _,
@@ -18,7 +17,7 @@ use gpui_component::{
 };
 use gpui_kit_assets::IconName;
 
-use super::{leaves_on_tab, theme};
+use super::{leaves_on_tab, picture, theme};
 use crate::notes::RoundCapture;
 use crate::{Frame, NotesAction, TabRow};
 
@@ -2186,33 +2185,20 @@ impl NotesView {
                 cx.stop_propagation();
                 view.open_capture(&id, target, cx);
             }));
-        // GPUI starts decoding in img's layout pass. Only lay out visible thumbnails.
+        // GPUI starts decoding when it is asked for one. Only ask for visible thumbnails.
         slot.child(
             gpui::canvas(
                 move |bounds, window, cx| {
                     if !window.content_mask().bounds.intersects(&bounds) {
                         return None;
                     }
-                    let mut element = img(image)
-                        .w(bounds.size.width)
-                        .h(bounds.size.height)
-                        .aspect_ratio(bounds.size.width / bounds.size.height)
-                        .object_fit(ObjectFit::Contain)
-                        .rounded_sm()
-                        .into_any_element();
-                    element.layout_as_root(
-                        bounds.size.map(gpui::AvailableSpace::Definite),
-                        window,
-                        cx,
-                    );
-                    element.prepaint_at(bounds.origin, window, cx);
-                    Some(element)
+                    window.use_asset::<picture::Decoded>(&image, cx).flatten()
                 },
-                |bounds, element, window, cx| {
-                    if let Some(mut element) = element {
-                        window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
-                            element.paint(window, cx);
-                        });
+                |bounds, picture, window, _| {
+                    if let Some(picture) = picture {
+                        // As `rounded_sm`.
+                        let corner = gpui::rems(0.25).to_pixels(window.rem_size());
+                        picture::paint(bounds, picture, corner.into(), window);
                     }
                 },
             )
@@ -2444,7 +2430,7 @@ pub(crate) fn dimensions(bytes: &[u8]) -> Result<(u32, u32), &'static str> {
         return Err("Capture unavailable");
     }
     // At most 128 MiB per frame and within Metal's 2D texture limit.
-    if w.max(h) > 16384 || u64::from(w) * u64::from(h) > 32 * 1024 * 1024 {
+    if w.max(h) > picture::MAX_SIDE || u64::from(w) * u64::from(h) > 32 * 1024 * 1024 {
         return Err("Capture too large to display");
     }
     Ok((w, h))
