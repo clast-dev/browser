@@ -105,7 +105,7 @@ impl WatchWindow {
                     }
                 })
                 .detach();
-                let mut files = Files::new(clast_browser_os::files::downloads_folder());
+                let mut files = Files::new(clast_browser_os::files::downloads_folder(), cx);
                 files.answer_to(answers);
                 files
             });
@@ -118,8 +118,9 @@ impl WatchWindow {
                     view.show_files(cx);
                     cx.notify();
                 }),
-                cx.subscribe_in(files, window, |view, _, _: &Answered, window, cx| {
-                    if !view.notes.has_keys(window, cx) {
+                cx.subscribe_in(files, window, |view, files, _: &Answered, window, cx| {
+                    let given = files.update(cx, |files, cx| files.give_back(window, cx));
+                    if !given && !view.notes.has_keys(window, cx) {
                         view.focus.focus(window, cx);
                     }
                 }),
@@ -549,9 +550,18 @@ mod window_tests {
                     cx.simulate_resize(size(px(width), px(height)));
                     cx.run_until_parked();
                     let card = cx.debug_bounds("file-card").expect("the question");
-                    let save = cx.debug_bounds("file-save").unwrap();
                     let at = format!("{percent}% {width} notes {notes}: {card:?}");
-                    assert!(card.contains(&save.bottom_right()), "{at} {save:?}");
+                    // The lowest page has no line for the key alone.
+                    let low = percent == 150 && width == 420. && !notes;
+                    let key = if low { "F6" } else { "F6 to answer" };
+                    for part in ["file-save", key] {
+                        let part = cx.debug_bounds(part).unwrap();
+                        assert!(card.contains(&part.origin), "{at} {part:?}");
+                        assert!(card.contains(&part.bottom_right()), "{at} {part:?}");
+                    }
+                    let says = cx.debug_bounds("file-text").unwrap();
+                    let key = cx.debug_bounds(key).unwrap();
+                    assert_eq!(key.top() <= says.top(), low, "{at} {key:?}");
                     assert!(
                         card.right() <= px(width) && card.bottom() <= px(height),
                         "{at}"
