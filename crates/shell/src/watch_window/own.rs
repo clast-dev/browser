@@ -83,11 +83,9 @@ pub(super) async fn agents_only(
     mut listed: Vec<SessionInfo>,
 ) -> Vec<SessionInfo> {
     drop(timeout(END_WITHIN, MAKING.lock()).await);
-    let elsewhere = |session: &SessionInfo| {
-        session.person && !is_own(session) && session.state != SessionState::Ending
-    };
-    if listed.iter().any(elsewhere) {
-        end_leftover(endpoint.clone()).await;
+    if let Some((left, _kept)) = crashed(endpoint, &listed) {
+        // When this fails, the next list tries again.
+        timeout(END_WITHIN, end(endpoint, &left)).await.ok();
     }
     listed.retain(|session| !session.person && !is_own(session));
     listed
@@ -168,14 +166,31 @@ impl Kept {
     }
 }
 
+/// The file, when an app left it and none runs.
+fn left_behind(endpoint: &Endpoint) -> Option<Kept> {
+    let dir = endpoint.state_dir.as_ref()?;
+    if !dir.join(Kept::FILE).exists() {
+        return None;
+    }
+    Kept::take(dir).ok()?
+}
+
 /// Ends the tabs of an app that crashed: they would show as an agent's session.
 pub(super) async fn end_leftover(endpoint: Endpoint) {
-    if let Some(dir) = &endpoint.state_dir
-        && dir.join(Kept::FILE).exists()
-        && let Ok(Some(mut kept)) = Kept::take(dir)
-    {
+    if let Some(mut kept) = left_behind(&endpoint) {
         kept.end(&endpoint).await;
     }
+}
+
+/// The one of the `listed` workspaces that an app left when it crashed, and
+/// the file, so that no app starts meanwhile.
+fn crashed(endpoint: &Endpoint, listed: &[SessionInfo]) -> Option<(SessionKey, Kept)> {
+    let runs = |open: &&SessionInfo| open.person && open.state != SessionState::Ending;
+    listed.iter().find(runs)?;
+    let mut kept = left_behind(endpoint)?;
+    let left = kept.read()?;
+    let found = listed.iter().filter(runs).any(|open| is(open, &left));
+    found.then_some((left, kept))
 }
 
 /// Waits until no worker runs.
@@ -2063,6 +2078,19 @@ pub(super) mod tests {
 
             own.running.abort();
             own.running.await.unwrap_err();
+            let dir = tempfile::tempdir().unwrap();
+            let fails = Endpoint {
+                socket: dir.path().join("browser.sock"),
+                ..endpoint.clone()
+            };
+            let server = clast_browser_os::local::listen(&fails.socket).unwrap();
+            let hangs_up = tokio::spawn(async move { while server.accept().await.is_ok() {} });
+            agents_only(&fails, endpoint.list_sessions().await.unwrap()).await;
+            hangs_up.abort();
+            assert!(
+                !ends(&endpoint, &id).await,
+                "the service did not hear of it"
+            );
             let ended = async {
                 while !ends(&endpoint, &id).await {
                     assert_eq!(lists().await, [agents.workspace.clone()]);
