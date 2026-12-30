@@ -23,7 +23,7 @@ use gpui_kit_assets::IconName;
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 
-use crate::ui::theme;
+use crate::ui::{RAW_KEYS, theme};
 
 /// The wait before it attaches again after it lost the service, which hangs
 /// up on an app that falls behind.
@@ -392,9 +392,14 @@ pub(super) struct Files {
     /// of one.
     held: Option<u64>,
     came_from: Option<CameFrom>,
+    /// Has the keys while the system's dialog opens and is up: what the person
+    /// types for it is for nothing in the window.
+    waits: FocusHandle,
+    /// An answer left a dialog up, and [`Self::waits`] has yet to get the keys.
+    wants_keys: bool,
 }
 
-/// Where F6 took the keys from for the card.
+/// Where the keys were before the card had them.
 struct CameFrom {
     before: FocusHandle,
     /// The view of the whole window, which `before` can leave meanwhile.
@@ -425,6 +430,8 @@ impl Files {
             stops: new_stops(cx),
             held: None,
             came_from: None,
+            waits: cx.focus_handle(),
+            wants_keys: false,
         }
     }
 
@@ -474,10 +481,11 @@ impl Files {
     }
 
     /// Whether one of the card's buttons has the keys, or had them until its
-    /// question went.
+    /// question went, or a dialog keeps them from the window.
     pub fn has_keys(&self, window: &Window) -> bool {
         let before = self.came_from.iter().flat_map(|from| &from.stops);
-        (self.stops.iter().chain(before)).any(|stop| stop.is_focused(window))
+        let mut stops = self.stops.iter().chain(before).chain([&self.waits]);
+        stops.any(|stop| stop.is_focused(window))
     }
 
     /// Gives the keys to the card's first button. With `root`, the view of the
@@ -488,17 +496,56 @@ impl Files {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.come_from(root, window, cx);
+        self.stops[0].focus(window, cx);
+    }
+
+    /// Keeps the keys from the whole window while a dialog is up. `root` as for
+    /// [`Self::take_keys`], unless the card has the keys already.
+    pub fn hold_keys(
+        &mut self,
+        root: Option<FocusHandle>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.has_keys(window) {
+            self.come_from(root, window, cx);
+        }
+        self.waits.focus(window, cx);
+    }
+
+    fn come_from(&mut self, root: Option<FocusHandle>, window: &Window, cx: &App) {
         let before = window.focused(cx).zip(root);
         self.came_from = before.map(|(before, root)| CameFrom {
             before,
             root,
             stops: self.stops.clone(),
         });
-        self.stops[0].focus(window, cx);
     }
 
-    /// Gives the keys back to what had them before [`Self::take_keys`]. `false`
-    /// if the card does not have them from there, or that is gone.
+    /// Whether a dialog that an answer opened, or left up, has yet to get the
+    /// keys, for [`Self::hold_keys`]. It says so once.
+    pub fn wants_keys(&mut self) -> bool {
+        std::mem::take(&mut self.wants_keys) && self.awaits_dialog()
+    }
+
+    /// Whether the keys are still kept for a dialog that closed.
+    pub fn holds_for_nothing(&self, window: &Window) -> bool {
+        self.waits.is_focused(window) && !self.awaits_dialog()
+    }
+
+    /// What has the keys for [`Self::hold_keys`]. The card can go before the
+    /// dialog does, so this is not a part of it.
+    pub fn key_holder(&self) -> impl IntoElement + use<> {
+        div()
+            .absolute()
+            .key_context(RAW_KEYS)
+            .track_focus(&self.waits)
+            .on_key_down(|_, _, cx| cx.stop_propagation())
+    }
+
+    /// Gives the keys back to what had them before the card. `false` if the
+    /// card does not have them from there, or that is gone.
     pub fn give_back(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let has_keys = self.has_keys(window);
         let from = self.came_from.take().filter(|_| has_keys);
@@ -831,6 +878,16 @@ impl Files {
         };
         if click.click_count() < 2 && self.front_since.is_some_and(meant) {
             act(self, id, cx);
+            self.answered(cx);
+        }
+    }
+
+    /// The person is done with the card. The keys wait for a dialog to close.
+    fn answered(&mut self, cx: &mut Context<Self>) {
+        if self.awaits_dialog() {
+            self.wants_keys = true;
+            cx.notify();
+        } else {
             cx.emit(Answered);
         }
     }
@@ -904,6 +961,12 @@ impl Files {
     /// Whether a dialog is up whose answer still counts.
     fn has_dialog(&self) -> bool {
         let up = |item: &Item| item.state == State::Dialog { over: None };
+        self.items.iter().any(up)
+    }
+
+    /// Whether a dialog is up, or on its way, also for a question that is over.
+    fn awaits_dialog(&self) -> bool {
+        let up = |item: &Item| matches!(item.state, State::Dialog { .. });
         self.items.iter().any(up)
     }
 
@@ -1087,7 +1150,8 @@ impl Render for Files {
             self.front_since = front.map(|id| (id, now));
             self.stops = new_stops(cx);
         }
-        let has_keys = self.stops.iter().any(|stop| stop.is_focused(window));
+        let mut stops = self.stops.iter().chain([&self.waits]);
+        let has_keys = stops.any(|stop| stop.is_focused(window));
         self.held = front.filter(|_| has_keys);
         let Some(item) = self.front() else {
             return place;
@@ -1127,7 +1191,7 @@ impl Render for Files {
             .accessibility_label("Close message")
             .on_click(cx.listener(move |files, _, _, cx| {
                 files.dismiss(id, cx);
-                cx.emit(Answered);
+                files.answered(cx);
             }));
         // The text gives way, so the smallest window keeps the buttons.
         let line = div()
@@ -1196,10 +1260,10 @@ impl Render for Files {
                     .track_focus(&self.stops[1])
                     .small()
                     .label("Show in Folder")
-                    .on_click(cx.listener(move |_, click, _, cx| {
+                    .on_click(cx.listener(move |files, click, _, cx| {
                         cx.reveal_path(&path);
                         if matches!(click, ClickEvent::Keyboard(_)) {
-                            cx.emit(Answered);
+                            files.answered(cx);
                         }
                     }));
                 // Not where Save was: a second click would press it.
