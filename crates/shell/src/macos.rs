@@ -186,6 +186,8 @@ enum Update {
         show: bool,
     },
     Finished(Frame, Option<String>),
+    /// The Add of the note written on this tab was answered.
+    NoteAddFinished(Tab, Frame, Option<String>),
     NoteEditFinished(Frame, Option<String>),
     NoteGroupFinished(Frame, Option<String>),
     ViewChanged(Option<Tab>),
@@ -595,6 +597,10 @@ async fn drive(
                         }
                     };
                     let selected_from_chrome = matches!(action, Action::Tab(TabCommand::Select(_)));
+                    let adding_note = match &action {
+                        Action::Notes(crate::NotesAction::Queue { tab, .. }) => Some(tab.clone()),
+                        _ => None,
+                    };
                     let editing_note = matches!(&action, Action::Notes(action) if action.submits_edit());
                     let grouping_notes = matches!(&action, Action::Notes(action) if action.changes_group());
                     if matches!(
@@ -618,7 +624,9 @@ async fn drive(
                         Err(error) => return Err(error),
                     };
                     let frame = session.frame();
-                    if editing_note {
+                    if let Some(tab) = adding_note {
+                        Update::NoteAddFinished(tab, frame, error)
+                    } else if editing_note {
                         Update::NoteEditFinished(frame, error)
                     } else if grouping_notes {
                         Update::NoteGroupFinished(frame, error)
@@ -1914,6 +1922,15 @@ impl Shell {
                     if let Some(home) = &mut self.home {
                         home.opening = false;
                     }
+                    self.error = error;
+                }
+                frame
+            }
+            Update::NoteAddFinished(tab, frame, error) => {
+                if let Some(editor) = self.note_editors.get_mut(&tab.0) {
+                    editor.settle(false);
+                }
+                if error.is_some() {
                     self.error = error;
                 }
                 frame
