@@ -6644,9 +6644,14 @@ impl ChromiumContext {
             }
         };
         tab.mark_input();
-        let answer = match focus.foreign {
-            true => "insert".to_owned(),
-            false => self.send_paste(tab, &focus.document?, text).await?,
+        let own = element.frame.is_none();
+        let answer = if focus.foreign {
+            "insert".to_owned()
+        } else if tab.revision.get() != revision {
+            // Another page than the one the caller saw.
+            "elsewhere".to_owned()
+        } else {
+            self.send_paste(tab, &focus.document?, own, text).await?
         };
         if answer.is_empty() {
             return Err(EngineError::Engine("could not send the paste event".into()));

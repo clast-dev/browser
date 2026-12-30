@@ -102,17 +102,17 @@ const ACTIVE: &str = "function () {
     return at;
 }";
 
-/// Called with what [`ACTIVE`] finds: true if text goes into it, else the
-/// element. An `EditContext` takes text for an element that holds none itself. A
-/// frame in an editable element is one that can be edited too, but shows its own.
-const TAKES_TEXT: &str = "(at) => {
-    if (/^(iframe|frame|object|embed)$/.test(at?.localName)) return at;
-    const takes = at instanceof HTMLInputElement
-        ? /^(text|search|url|tel|email|password|number)$/.test(at.type) && !at.readOnly
-        : at instanceof HTMLTextAreaElement
-            ? !at.readOnly
-            : at?.isContentEditable || at?.editContext;
-    return takes ? true : at;
+/// Called with what [`ACTIVE`] finds: whether it is a field text goes into.
+/// Nothing can be hidden in one, unlike in an element that is [`EDITABLE`].
+const FIELD: &str = "(at) => at instanceof HTMLInputElement
+    ? /^(text|search|url|tel|email|password|number)$/.test(at.type) && !at.readOnly
+    : at instanceof HTMLTextAreaElement && !at.readOnly";
+
+/// Run on an element that is no [`FIELD`]: whether text goes into it. An
+/// `EditContext` takes text for an element that holds none itself.
+const EDITABLE: &str = "function () {
+    const field = this instanceof HTMLInputElement || this instanceof HTMLTextAreaElement;
+    return !field && Boolean(this.isContentEditable || this.editContext);
 }";
 
 /// Run on a frame element: whether its document can read the one it shows. No
@@ -121,18 +121,24 @@ const READABLE: &str = "function () { return Boolean(this.contentDocument); }";
 
 /// Run on the closed shadow root that has the focus, or for the document
 /// without one, with the payload and what had the focus: sends the `paste`
-/// event there, or to a text field that has the focus now. `elsewhere`, and
-/// nobody hears of it, for anything else: it can hide a frame.
+/// event there, or to a [`FIELD`] that has the focus now. `elsewhere`, and
+/// nobody hears of it, for anything else: it can hide a frame. The same with
+/// `own` if the document cannot read all those around it: the frame shows
+/// another one than when it was found.
 fn paste_script() -> String {
     format!(
-        "function (text, had) {{
+        "function (text, had, own) {{
     const active = {ACTIVE};
     const at = active.call(this)
         ?? (this instanceof ShadowRoot ? active.call(this.host.getRootNode()) : null);
-    const here = at === had || ({TAKES_TEXT})(at) === true;
     const target = at ?? document.documentElement;
-    if (!here || !target || !Document.prototype.hasFocus.call(document)) return 'elsewhere';
-    return ({SEND_PASTE})(target, text);
+    let here = target && (at === had || ({FIELD})(at))
+        && Document.prototype.hasFocus.call(document);
+    for (let view = window; own && view !== view.parent; view = view.parent) {{
+        here &&= view.frameElement;
+        if (!here) break;
+    }}
+    return here ? ({SEND_PASTE})(target, text) : 'elsewhere';
 }}"
     )
 }
@@ -661,12 +667,12 @@ impl Shared {
         element: &Element,
     ) -> Result<FocusedDocument> {
         let stale = || EngineError::StaleRef(r.to_owned());
-        let world = self.element_world(tab, element).await?;
+        let world = self.element_world(tab, element).await;
         // It can be the world of the frame's next document.
         if self.moved(tab, tab.revision.get(), element).await? {
             return Err(stale());
         }
-        match self.text_focus(tab, &world).await? {
+        match self.text_focus(tab, &world?).await? {
             TextFocus::Element(focused) => Ok(focused),
             TextFocus::Frame(..) => Err(stale()),
         }
@@ -674,11 +680,13 @@ impl Shared {
 
     /// Sends the `paste` event to what has the focus in `focus`: `insert`,
     /// `cancelled` by the page, or `elsewhere` if the focus is not there any
-    /// more. Then nobody hears of it.
+    /// more. Then nobody hears of it. `own` if only a document of the page's
+    /// own origin may.
     pub(crate) async fn send_paste(
         &self,
         tab: &Tab,
         focus: &FocusedDocument,
+        own: bool,
         text: &str,
     ) -> Result<String> {
         const GROUP: &str = "clast-paste";
@@ -687,7 +695,7 @@ impl Shared {
         let sent = async {
             let mut call = json!({
                 "functionDeclaration": paste_script(),
-                "arguments": [{ "value": text }, { "value": null }],
+                "arguments": [{ "value": text }, { "value": null }, { "value": own }],
                 "returnByValue": true,
             });
             let object = async |node: i64| {
@@ -748,11 +756,13 @@ impl Shared {
         const GROUP: &str = "clast-text-focus";
         let session = Some(world.session.as_str());
         // At once, so that the page cannot move the focus in between.
-        let look = format!("function () {{ return ({TAKES_TEXT})(({ACTIVE}).call(this)); }}");
+        let look = format!(
+            "function () {{ const at = ({ACTIVE}).call(this); return ({FIELD})(at) || at; }}"
+        );
         let found = async {
             let mut within = json!({ "executionContextId": world.context });
             let mut root = None;
-            let mut host = None;
+            let mut host: Option<(Option<i64>, String)> = None;
             let element = |takes_text, root, element| {
                 let focused = world.focused(takes_text);
                 TextFocus::Element(FocusedDocument {
@@ -761,6 +771,15 @@ impl Shared {
                     ..focused
                 })
             };
+            let editable = async |object: &str| {
+                let call = json!({
+                    "objectId": object,
+                    "functionDeclaration": EDITABLE,
+                    "returnByValue": true,
+                });
+                let told = self.frame_call(tab, session, "Runtime.callFunctionOn", call);
+                Ok::<_, EngineError>(told.await?["result"]["value"] == true)
+            };
             loop {
                 within["functionDeclaration"] = json!(look);
                 within["objectGroup"] = json!(GROUP);
@@ -768,8 +787,14 @@ impl Shared {
                     .frame_call(tab, session, "Runtime.callFunctionOn", within)
                     .await?;
                 let Some(active) = active["result"]["objectId"].as_str() else {
+                    if active["result"]["value"] == true {
+                        return Ok(element(true, root, None));
+                    }
                     // Nothing in a closed shadow root: its host has the focus.
-                    return Ok(element(active["result"]["value"] == true, root, host));
+                    return Ok(match host {
+                        Some((at, host)) => element(editable(&host).await?, root, at),
+                        None => element(false, root, None),
+                    });
                 };
                 let node = json!({ "objectId": active, "depth": 0 });
                 let node = self
@@ -795,9 +820,9 @@ impl Shared {
                     return Ok(TextFocus::Frame(frame.to_owned(), !readable));
                 }
                 let Some(closed) = closed_root(node) else {
-                    return Ok(element(false, root, at));
+                    return Ok(element(editable(active).await?, root, at));
                 };
-                (root, host) = (Some(closed), at);
+                (root, host) = (Some(closed), Some((at, active.to_owned())));
                 let node = json!({
                     "backendNodeId": closed,
                     "executionContextId": world.context,

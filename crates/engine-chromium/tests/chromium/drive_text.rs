@@ -364,6 +364,9 @@ async fn a_page_hears_of_its_own_pastes_only(isolate_sites: bool) {
          const rich = document.body.appendChild(document.createElement('div'));
          rich.contentEditable = true;
          add('rich-object', document.createElement('object'), rich);
+         const editor = document.body.appendChild(document.createElement('div'));
+         editor.contentEditable = true;
+         add('editor-iframe', document.createElement('iframe'), editor.attachShadow({ mode: 'closed' }));
          // In a closed shadow root below frames of the page's own origin.
          for (const depth of [1, 9]) {
              let doc = document;
@@ -380,7 +383,7 @@ async fn a_page_hears_of_its_own_pastes_only(isolate_sites: bool) {
          Promise.all(loads).then(() => loads.length)",
     )
     .await;
-    assert_eq!(built, 7);
+    assert_eq!(built, 8);
     let heard = "heard.splice(0).join()";
     let places = [
         "other",
@@ -389,6 +392,7 @@ async fn a_page_hears_of_its_own_pastes_only(isolate_sites: bool) {
         "closed-iframe",
         "closed-object",
         "rich-object",
+        "editor-iframe",
         "below-1",
         "below-9",
     ];
@@ -484,6 +488,13 @@ async fn a_paste_is_heard_where_the_focus_is() {
          fields.host.tabIndex = 0;
          fields.host.attachShadow({ mode: 'closed' }).innerHTML = '<input>';
          listen('host', fields.host);
+         fields.editor = closed(document).appendChild(document.createElement('div'));
+         fields.editor.contentEditable = true;
+         listen('editor', fields.editor);
+         fields['editor host'] = host(document);
+         fields['editor host'].contentEditable = true;
+         fields['editor host'].attachShadow({ mode: 'closed' }).innerHTML = '<slot></slot>';
+         listen('editor host', fields['editor host']);
          fields.button = closed(document).appendChild(document.createElement('button'));
          listen('button', fields.button);",
     )
@@ -499,6 +510,8 @@ async fn a_paste_is_heard_where_the_focus_is() {
         ("deep", "deep:x", true),
         ("host", "host:x,page:x", false),
         ("button", "button:x,page:x", false),
+        ("editor", "editor:x,page:x", true),
+        ("editor host", "editor host:x,page:x", true),
     ];
     for (name, expected, takes) in cases {
         run(&context, &tab, &format!("fields['{name}'].focus()")).await;
@@ -506,7 +519,12 @@ async fn a_paste_is_heard_where_the_focus_is() {
         let heard = run(&context, &tab, "heard.splice(0).join()").await;
         assert_eq!(heard, expected, "{name}");
         if takes {
-            let text = run(&context, &tab, &format!("fields['{name}'].value")).await;
+            let text = run(
+                &context,
+                &tab,
+                &format!("fields['{name}'].value ?? fields['{name}'].textContent"),
+            )
+            .await;
             assert_eq!(text, "x", "{name}");
         }
     }
