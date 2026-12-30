@@ -81,7 +81,9 @@ impl Section {
         match self {
             Section::Tabs => "Choose engines for new tabs and workspaces, and manage idle tabs.",
             Section::Appearance => "How the browser's own controls look. Pages keep their size.",
-            Section::Sessions => "How long an agent session lives once no agent is connected.",
+            Section::Sessions => {
+                "How long an agent session lives once no agent is connected, and the limits for new ones."
+            }
             Section::Agents => "How agents join this window and how their actions show.",
             Section::Journal => "What the browser records of agent actions, and for how long.",
             Section::NewTab => "The local dev servers a new tab lists.",
@@ -112,7 +114,12 @@ impl Section {
                 Key::EngineSleepAfter,
                 Key::MaxLoaded,
             ],
-            Section::Sessions => &[Key::SettleAfter, Key::KeepSettled],
+            Section::Sessions => &[
+                Key::SettleAfter,
+                Key::KeepSettled,
+                Key::MaxSessions,
+                Key::MaxMemory,
+            ],
             Section::Agents => &[
                 Key::UpdateAgents,
                 Key::AutoAllowJoin,
@@ -240,6 +247,8 @@ pub fn key_label(key: Key) -> &'static str {
         Key::MaxLoaded => "Most loaded tabs",
         Key::SettleAfter => "Settle unattended sessions after",
         Key::KeepSettled => "End settled sessions after",
+        Key::MaxSessions => "Most sessions at once",
+        Key::MaxMemory => "Start no session above this memory",
         Key::AutoAllowJoin => "Let agents join without asking",
         Key::UpdateAgents => "Update connected agents with the app",
         Key::AgentOpen => "When an agent opens a visible tab",
@@ -273,7 +282,10 @@ pub fn key_hint(key: Key) -> &'static str {
         Key::KeepSettled => "From 1h to 30d",
         Key::JournalRetention => "At least 1m, like 7d",
         Key::JournalMaxSize => "Bytes, KiB, MiB or GiB",
-        Key::MaxLoaded => "A whole number, or off",
+        Key::MaxLoaded | Key::MaxSessions => "A whole number, or off",
+        // WebKit runs in the app, which the limit does not count.
+        Key::MaxMemory if cfg!(target_os = "macos") => "Like 4GiB, or off. WebKit is not counted",
+        Key::MaxMemory => "Like 4GiB, or off",
         Key::WatchFps => "From 1 to 30",
         Key::DriveFps => "From 1 to 60",
         Key::AgentOpen => "show_inactive, notify or none",

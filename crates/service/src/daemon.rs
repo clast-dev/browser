@@ -46,9 +46,8 @@
 //! is in use.
 //! `--max-sessions` refuses a new session while that many run, and
 //! `--max-memory` while the service and its browsers use that much (both
-//! default `off`; `CLAST_BROWSER_MAX_SESSIONS`, `CLAST_BROWSER_MAX_MEMORY`),
-//! or keeps it in line if it asks to wait. They have no key in
-//! `settings.toml`. See `admission.rs`.
+//! default `off`), or keeps it in line if it asks to wait. See
+//! `admission.rs`.
 //! `--engine-sleep-after` stops Chromium once no tab of any workspace has
 //! been loaded for that long (default `2m`, `off` never) and no call is
 //! running. A touched tab never unloads by `--unload-idle-after`, so it keeps
@@ -106,7 +105,7 @@ use clast_browser_engine_chromium::{
 };
 use clast_browser_os::files::{self, Private as _};
 use clast_browser_os::local;
-use clast_browser_protocol::settings::{self, Key, Parsed, Setting};
+use clast_browser_protocol::settings::{self, Key, Parsed, Setting, Source};
 
 /// `clast-browser firefox-host`, which the service starts for each Firefox
 /// workspace: the host of that workspace, on the pinned Firefox. Not for
@@ -177,7 +176,6 @@ struct Args {
     cache_dir: PathBuf,
     window_size: Option<Viewport>,
     settings: Settings,
-    limits: SessionLimits,
 }
 
 /// The service's worker thread stack. Debug builds give every awaited future
@@ -206,6 +204,7 @@ struct Settings {
     settle_sessions_after: Option<Duration>,
     keep_settled: Duration,
     service_exit_idle_after: Option<Duration>,
+    limits: SessionLimits,
     report: Vec<Setting>,
 }
 
@@ -222,6 +221,7 @@ fn resolve_settings(
         settle_sessions_after: None,
         keep_settled: Duration::ZERO,
         service_exit_idle_after: None,
+        limits: SessionLimits::default(),
         report: Vec::new(),
     };
     for (key, flag) in Key::ALL.into_iter().zip(flags) {
@@ -246,6 +246,21 @@ fn resolve_settings(
             (Key::SettleAfter, Parsed::Time(t)) => out.settle_sessions_after = t,
             (Key::KeepSettled, Parsed::Time(Some(t))) => out.keep_settled = t,
             (Key::ServiceExitIdleAfter, Parsed::Time(t)) => out.service_exit_idle_after = t,
+            (Key::MaxSessions, Parsed::Count(n)) => out.limits.max_sessions = n,
+            (Key::MaxMemory, Parsed::Memory(max)) => {
+                if max.is_some() && process_memory(std::process::id()).is_none() {
+                    let given = match setting.source {
+                        Source::Flag => key.flag(),
+                        Source::Env => key.env(),
+                        Source::File | Source::Default => None,
+                    };
+                    return Err(format!(
+                        "config_invalid: {}: this system does not report how much memory a process uses; use off",
+                        given.unwrap_or(key.name())
+                    ));
+                }
+                out.limits.max_memory = max;
+            }
             // The service uses these directly from the effective settings.
             (
                 Key::ScanPorts | Key::JournalRecord | Key::JournalFullUrls | Key::AutoAllowJoin,
@@ -261,37 +276,6 @@ fn resolve_settings(
         out.report.push(setting);
     }
     Ok(out)
-}
-
-/// `--max-sessions` and `--max-memory` (#628), each from its flag, else its
-/// variable, else off.
-fn session_limits(
-    max_sessions: Option<String>,
-    max_memory: Option<String>,
-) -> Result<SessionLimits, String> {
-    let given = |flag: Option<String>, name: &'static str, env: &'static str| {
-        let env = || Some((env, std::env::var(env).ok().filter(|v| !v.is_empty())?));
-        flag.map(|text| (name, text)).or_else(env)
-    };
-    let mut limits = SessionLimits::default();
-    if let Some((name, text)) = given(max_sessions, "--max-sessions", "CLAST_BROWSER_MAX_SESSIONS")
-    {
-        limits.max_sessions =
-            settings::parse_count(&text).map_err(|e| format!("config_invalid: {name}: {e}"))?;
-    }
-    if let Some((name, text)) = given(max_memory, "--max-memory", "CLAST_BROWSER_MAX_MEMORY")
-        && text != "off"
-    {
-        let bytes = settings::parse_bytes(&text)
-            .map_err(|e| format!("config_invalid: {name}: {e}, or use off"))?;
-        if process_memory(std::process::id()).is_none() {
-            return Err(format!(
-                "config_invalid: {name}: this system does not report how much memory a process uses; use off"
-            ));
-        }
-        limits.max_memory = Some(bytes);
-    }
-    Ok(limits)
 }
 
 /// `1280x720`, or `1280x720@2` for 2 pixels per CSS pixel.
@@ -317,23 +301,17 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Mode, String> 
     let mut cache_dir = None;
     let mut window_size = None;
     let mut flags: [Option<String>; Key::ALL.len()] = Default::default();
-    let (mut max_sessions, mut max_memory) = (None, None);
     let mut update = None;
     let mut args = args.into_iter();
     while let Some(flag) = args.next() {
-        let setting = match flag.to_str() {
-            Some("--max-sessions") => Some(&mut max_sessions),
-            Some("--max-memory") => Some(&mut max_memory),
-            _ => Key::ALL
-                .iter()
-                .position(|key| key.flag().is_some_and(|f| flag == f))
-                .map(|i| &mut flags[i]),
-        };
-        if let Some(setting) = setting {
+        if let Some(i) = Key::ALL
+            .iter()
+            .position(|key| key.flag().is_some_and(|f| flag == f))
+        {
             let value = args
                 .next()
                 .ok_or_else(|| format!("{flag:?} needs a value"))?;
-            *setting = Some(value.to_string_lossy().into_owned());
+            flags[i] = Some(value.to_string_lossy().into_owned());
             continue;
         }
         let slot = match flag.to_str() {
@@ -375,7 +353,6 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Mode, String> 
     let state_dir = state_dir.ok_or(USAGE)?;
     let window_size = window_size.map(|s| parse_size(s.as_os_str())).transpose()?;
     let settings = resolve_settings(&state_dir, flags)?;
-    let limits = session_limits(max_sessions, max_memory)?;
     Ok(Mode::Serve(Box::new(Args {
         socket,
         state_dir,
@@ -383,7 +360,6 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Mode, String> 
         cache_dir,
         window_size,
         settings,
-        limits,
     })))
 }
 
@@ -627,7 +603,7 @@ async fn run(args: Args, inherited: Option<Inherited>) -> Result<(), String> {
         launch: Box::new(launch),
         remove: Box::new(remove),
     });
-    service.set_session_limits(args.limits);
+    service.set_session_limits(args.settings.limits);
     // Firefox workspaces run their host as this same binary.
     if let Ok(exe) = std::env::current_exe() {
         // WebKit workspaces go to the Mac app beside this binary
@@ -862,6 +838,35 @@ mod tests {
         for bad in ["1280", "0x720", "1280x720@", "1280x720@0", "1280x720@NaN"] {
             assert_eq!(parsed(bad), None, "{bad}");
         }
+    }
+
+    /// #691: a flag wins over the file, and a limit that the system cannot
+    /// check names what set it.
+    #[test]
+    fn session_limits_come_from_the_file_and_its_flags() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(settings::FILE_NAME);
+        std::fs::write(&file, "[sessions]\nmax_active = 2\n").unwrap();
+        let limits = |flags| resolve_settings(dir.path(), flags).map(|s| s.limits);
+        assert_eq!(limits(Default::default()).unwrap().max_sessions, Some(2));
+        let mut flags: [Option<String>; Key::ALL.len()] = Default::default();
+        let at = |key| Key::ALL.iter().position(|&k| k == key).unwrap();
+        flags[at(Key::MaxSessions)] = Some("off".into());
+        assert_eq!(limits(flags.clone()).unwrap().max_sessions, None);
+
+        std::fs::write(&file, "[sessions]\nmax_memory = '4GiB'\n").unwrap();
+        let read = limits(Default::default()).map(|l| l.max_memory);
+        if process_memory(std::process::id()).is_some() {
+            assert_eq!(read, Ok(Some(4 << 30)));
+        } else {
+            let error = read.unwrap_err();
+            assert!(
+                error.starts_with("config_invalid: sessions.max_memory: "),
+                "{error}"
+            );
+        }
+        flags[at(Key::MaxMemory)] = Some("off".into());
+        assert_eq!(limits(flags).unwrap().max_memory, None);
     }
 
     /// No file keeps the behavior from before the file existed.

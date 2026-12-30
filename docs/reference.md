@@ -347,6 +347,8 @@ max_loaded = 4            # --max-loaded-tabs, CLAST_BROWSER_MAX_LOADED_TABS; "o
 engine = "automatic"      # new agent workspaces only, also accepts "webkit", "chromium" or "firefox"
 settle_after = "60m"      # --session-settle-after, CLAST_BROWSER_SESSION_SETTLE_AFTER; "off" never
 keep_settled = "24h"      # --session-keep-settled, CLAST_BROWSER_SESSION_KEEP_SETTLED; 1h to 30d
+max_active = "off"        # --max-sessions, CLAST_BROWSER_MAX_SESSIONS; a whole number, see "Limits on sessions and memory"
+max_memory = "off"        # --max-memory, CLAST_BROWSER_MAX_MEMORY; bytes, KiB, MiB or GiB
 auto_allow_join = "on"    # --auto-allow-join, CLAST_BROWSER_AUTO_ALLOW_JOIN; "off" asks Allow/Deny
 update_agents = "on"      # at start, the app updates agents an older build connected; "off" leaves them
 
@@ -462,18 +464,19 @@ keys, which have no flag or variable. See [Agent cursor](agent-cursor.md).
 ### Limits on sessions and memory
 
 A service can hold back new sessions when the machine is busy. Both limits
-are off unless you set them, as flags of `clast-browser serve` or as
-variables in the environment of the process that starts the service. A flag
-wins over its variable. They have no key in `settings.toml`, and `config`
-does not list them.
+are off unless you set them: in `settings.toml`, in **Settings → Sessions**
+of the app, as variables in the environment of the process that starts the
+service, or as flags of `clast-browser serve`. A service that a client,
+launchd or systemd starts reads them from the file. A change applies when the
+service next starts.
 
-| Flag | Variable | Value |
-| --- | --- | --- |
-| `--max-sessions` | `CLAST_BROWSER_MAX_SESSIONS` | The most sessions at once: a whole number of at least 1, or `off` |
-| `--max-memory` | `CLAST_BROWSER_MAX_MEMORY` | New sessions start only below this much memory: bytes, or a number with `KiB`, `MiB` or `GiB`, or `off` |
+| Key | Flag | Variable | Value |
+| --- | --- | --- | --- |
+| `sessions.max_active` | `--max-sessions` | `CLAST_BROWSER_MAX_SESSIONS` | The most sessions at once: a whole number of at least 1, or `off` |
+| `sessions.max_memory` | `--max-memory` | `CLAST_BROWSER_MAX_MEMORY` | New sessions start only below this much memory: bytes, or a number with `KiB`, `MiB` or `GiB`, or `off` |
 
-Any other value refuses the start with `config_invalid`, naming the flag or
-the variable. An empty variable counts as unset.
+Any other value refuses the start with `config_invalid`, naming the key, the
+flag or the variable. An empty variable counts as unset.
 
 - **What counts as a session:** each active workspace the service runs for an
   agent, private test workspaces included, and each `ending` one until its
@@ -492,7 +495,9 @@ the variable. An empty variable counts as unset.
   call needs one, so several can start before the memory in use rises. Set
   `--max-sessions` as well to bound that. Firefox starts with its session.
 - **No reading:** where the system does not report the memory of a process
-  (Windows), the service refuses to start with `--max-memory`. If a reading
+  (Windows), the service refuses to start with a memory limit, also one in
+  `settings.toml`, and names what set it. Set `sessions.max_memory` to `off`
+  there. The window's Settings on Windows has no row for it. If a reading
   fails later, no session starts until one succeeds. It fails when a Chromium
   takes more than 5 s to start or close and list its processes.
 - **Running sessions** are never ended or unloaded to make room. The
