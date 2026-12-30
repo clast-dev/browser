@@ -2442,6 +2442,10 @@ impl Context for HostedContext {
         match self.wait(queued, Some(id.clone())).await {
             // The page opened a dialog while it loaded: the tab is open.
             Ok(_) | Err(EngineError::DialogOpened(_) | EngineError::DialogOpen(_)) => Ok(id),
+            // The caller never got its id. In Chromium's words.
+            Err(EngineError::UnknownTab(_)) => {
+                Err(EngineError::Engine("the tab closed during the load".into()))
+            }
             Err(e) => Err(e),
         }
     }

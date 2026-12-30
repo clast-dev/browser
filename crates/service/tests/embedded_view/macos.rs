@@ -2097,7 +2097,7 @@ async fn close_during_a_load(
     mut held: BufReader<tokio::net::TcpStream>,
 ) {
     let limit = Duration::from_secs(4);
-    clients.agent.set_action(&new_action_id());
+    clients.agent.set_action(new_action_id());
     let closed = tokio::time::timeout(limit, clients.agent.close_tab(tab)).await;
     closed.expect("the close waited for the load").unwrap();
     let ended = tokio::time::timeout(limit, held.read_line(&mut String::new())).await;
@@ -2164,9 +2164,8 @@ async fn a_close_ends_a_load_that_hangs(
         tabs.retain(|tab| !before.contains(tab));
         close_during_a_load(clients, &tabs[0], held).await;
     });
-    // An open names no tab in its request.
-    let error = opened.unwrap_err();
-    assert_eq!(error.code(), Some(ErrorCode::UnknownTab), "{error}");
+    let error = opened.unwrap_err().to_string();
+    assert!(error.contains("the tab closed during the load"), "{error}");
 
     // The load that wakes a sleeping tab.
     let (listener, url) = slow_page().await;
