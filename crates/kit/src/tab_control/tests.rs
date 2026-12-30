@@ -442,6 +442,10 @@ impl Window for FakeWindow {
         self.holds_popups
     }
 
+    fn load_answered(&self, id: u64) {
+        self.state.lock().unwrap().answered_load = id;
+    }
+
     fn settled(&self, step: Step, driving: bool) {
         self.state.lock().unwrap().settle(step, driving);
         self.steps.lock().unwrap().push(step);
@@ -1088,6 +1092,7 @@ async fn a_load_holds_input_back_and_a_stop_lets_it_through() {
     let mut control = Control::default();
     drive_on(&mut control, &mut tab, &window, commands).await;
     assert!(window.state().opening && window.state().loading);
+    assert_eq!(window.state().answered_load, 1);
     assert_eq!(
         tab.calls_since_taken(),
         [&Call::Send(down()), &Call::Load(open)],

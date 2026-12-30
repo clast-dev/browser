@@ -260,6 +260,7 @@ impl WatchWindow {
         self.popup = None;
         self.last_popup = None;
         self.loads.reset();
+        self.loads.asked = None;
         self.input_revision.set(0);
         self.copies_pending = 0;
         self.clear_stay_notice();

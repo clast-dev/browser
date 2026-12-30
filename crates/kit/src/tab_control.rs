@@ -380,6 +380,12 @@ pub trait Window {
         false
     }
 
+    /// The browser answered load `id` ([`Command::Load`]), or it was not
+    /// sent. What the tab shows since is in the step's [`Update`]s.
+    fn load_answered(&self, id: u64) {
+        let _ = id;
+    }
+
     /// A step of the loop is through, with every [`Update`] it had; a
     /// window that draws from one [`State`] publishes it now.
     fn settled(&self, step: Step, driving: bool) {
@@ -567,6 +573,10 @@ impl Control {
             Some(Command::TakeControl | Command::HandBack | Command::Answer { .. }) => Step::Asked,
             Some(_) => Step::Other,
         };
+        let load = match &command {
+            Some(Command::Load { id, .. }) => Some(*id),
+            _ => None,
+        };
         let mut updates = Vec::new();
         let mut popup = match command {
             Some(command) => self.command(command, driver, window, &mut updates).await,
@@ -608,6 +618,9 @@ impl Control {
             if !window.update(update).await {
                 return false;
             }
+        }
+        if let Some(id) = load {
+            window.load_answered(id);
         }
         window.settled(step, driver.driving());
         true
