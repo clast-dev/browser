@@ -1674,35 +1674,45 @@ pub(super) mod tests {
             server.is_not_asked_again().await;
         }
 
+        /// Sent there by the person's drive, the worker hears of it from the
+        /// browser alone, as after a link.
         #[tokio::test]
-        async fn a_tab_says_that_its_page_did_not_load_until_one_does() {
+        async fn a_tab_says_that_its_page_did_not_load_until_it_does() {
             let (_daemon, endpoint) = daemon::start().await;
             let mut worker = Worker::start(&endpoint).await;
             let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            let nowhere = format!("http://{}/", free.local_addr().unwrap());
+            let at = free.local_addr().unwrap();
             drop(free);
-            let web = serve_web("<title>arrived</title>");
+            let url = format!("http://{at}/");
             let frame = worker.act(TabCommand::Open(None)).await;
             let tab = frame.active().unwrap().tab.clone();
-            for (url, fails) in [(nowhere, true), (web, false)] {
-                worker
-                    .act(TabCommand::Load(tab.clone(), Load::Address(url.clone())))
-                    .await;
+            let Workspace { id, endpoint } = worker.workspace.clone();
+            let mut driver = OwnDriver::new(endpoint, id, tab, Unsent::default());
+            driver.take().await.unwrap();
+            let there = DriveInput::Navigate { url: url.clone() };
+            for (load, title) in [
+                (there, "Page did not load"),
+                (DriveInput::Reload, "arrived"),
+            ] {
+                let fails = title != "arrived";
+                if !fails {
+                    let server = std::net::TcpListener::bind(at).unwrap();
+                    serve_on(server, "<title>arrived</title>");
+                }
+                assert_eq!(driver.load(load).await.is_err(), fails);
                 let settled = async {
                     loop {
                         if let Told::Changed(frame) = worker.told.recv().await.expect("the worker")
+                            && let Some(row) = frame.active()
+                            && row.title == title
+                            && !row.loading
                         {
-                            let row = frame.active().unwrap();
-                            let failed = row.title == "Page did not load";
-                            let done = failed || row.title == "arrived";
-                            if row.url == url && !row.loading && done && failed == fails {
-                                return row.navigation_error.is_some();
-                            }
+                            return (row.url.clone(), row.navigation_error.is_some());
                         }
                     }
                 };
-                let failed = timeout(Duration::from_secs(20), settled).await;
-                assert_eq!(failed.expect("the end of the load"), fails, "{url}");
+                let settled = timeout(Duration::from_secs(20), settled).await;
+                assert_eq!(settled.expect("the end of the load"), (url.clone(), fails));
             }
         }
 
@@ -1991,7 +2001,10 @@ pub(super) mod tests {
         /// The address of a server that answers `/report` with a file, `/none`
         /// with nothing, `/slow` late and all else with `page`.
         fn serve_web(page: &'static str) -> String {
-            let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            serve_on(std::net::TcpListener::bind("127.0.0.1:0").unwrap(), page)
+        }
+
+        fn serve_on(server: std::net::TcpListener, page: &'static str) -> String {
             let url = format!("http://{}/", server.local_addr().unwrap());
             std::thread::spawn(move || {
                 for asked in server.incoming() {
