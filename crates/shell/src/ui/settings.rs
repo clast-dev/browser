@@ -1368,6 +1368,33 @@ mod tests {
         });
     }
 
+    /// #691: the limits on new sessions are in Sessions. Each row says that
+    /// it needs a restart, and what the service uses until then.
+    #[gpui::test]
+    fn session_limits_wait_for_a_restart(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (view, cx) = open(OFFER, dir.path(), cx);
+        view.update(cx, |view, cx| view.open(Section::Sessions, cx));
+        for (key, text) in [(Key::MaxSessions, "4"), (Key::MaxMemory, "4GiB")] {
+            assert!(Section::Sessions.keys().contains(&key));
+            assert_eq!(model::applies(key), "needs a restart");
+            enter(&view, key, text, cx);
+            let file = service::File::read(dir.path()).unwrap();
+            assert_eq!(file.get(key), Some(text));
+            let running = [Setting {
+                key: key.name().into(),
+                value: "off".into(),
+                source: Source::Default,
+            }];
+            let rows = model::service_rows(dir.path(), Some(&running)).unwrap();
+            let row = rows.iter().find(|row| row.key == key).unwrap();
+            assert_eq!(
+                row.pending.as_deref(),
+                Some("Applies when the service restarts; it uses off now")
+            );
+        }
+    }
+
     /// Two values are refused, one as the person went on to the other
     /// section, and a search hides both. Each shows once, with its field
     /// focused; then nothing holds the window back.

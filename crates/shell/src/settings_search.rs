@@ -51,6 +51,7 @@ static INDEX: LazyLock<Vec<Entry>> = LazyLock::new(|| {
                 Key::SearchEngine => "provider web query",
                 Key::AutoAllowJoin => "permission approval",
                 Key::ScanPorts => "localhost discovery",
+                Key::MaxSessions | Key::MaxMemory => "sessions limit cap ram",
                 _ => section.label(),
             },
         }));

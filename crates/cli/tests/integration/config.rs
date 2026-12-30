@@ -39,6 +39,8 @@ async fn list_shows_the_file_and_defaults_without_a_service() {
          tabs.max_loaded\toff\tdefault\n\
          sessions.settle_after\t60m\tdefault\n\
          sessions.keep_settled\t24h\tdefault\n\
+         sessions.max_active\toff\tdefault\n\
+         sessions.max_memory\toff\tdefault\n\
          newtab.scan_ports\ton\tdefault\n\
          newtab.port_range\t3000-9999\tdefault\n\
          service.exit_idle_after\t30m\tdefault\n\
@@ -60,6 +62,19 @@ async fn list_shows_the_file_and_defaults_without_a_service() {
          history.retention\t90d\tdefault\n"
     );
     assert!(err.contains("no service"), "{err}");
+
+    for (key, value) in [
+        ("sessions.max_active", "4"),
+        ("sessions.max_memory", "4GiB"),
+    ] {
+        let (code, _, err) = run(state, &["config", "set", key, value]).await;
+        assert_eq!(code, 0, "{err}");
+        let (_, out, _) = run(state, &["config", "get", key]).await;
+        assert_eq!(out, format!("{value}\tfile\n"));
+        let (code, _, err) = run(state, &["config", "set", key, "0"]).await;
+        assert_ne!(code, 0);
+        assert!(err.contains(key), "{err}");
+    }
 
     for engine in [
         "google",

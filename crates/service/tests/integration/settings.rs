@@ -71,6 +71,8 @@ fn command(state_dir: &std::path::Path, env: &[(&str, &str)]) -> Command {
         .env_remove("CLAST_BROWSER_MAX_LOADED_TABS")
         .env_remove("CLAST_BROWSER_SESSION_SETTLE_AFTER")
         .env_remove("CLAST_BROWSER_SESSION_KEEP_SETTLED")
+        .env_remove("CLAST_BROWSER_MAX_SESSIONS")
+        .env_remove("CLAST_BROWSER_MAX_MEMORY")
         .envs(env.iter().copied());
     command
 }
@@ -106,6 +108,19 @@ fn a_bad_file_or_variable_refuses_the_start_naming_the_key() {
         assert_eq!(code, 2, "{stderr}");
         assert!(
             stderr.starts_with(&format!("config_invalid: {key}: ")),
+            "{stderr}"
+        );
+    }
+
+    for (text, key) in [
+        ("[sessions]\nmax_active = 0\n", "sessions.max_active"),
+        ("[sessions]\nmax_memory = \"4GB\"\n", "sessions.max_memory"),
+    ] {
+        std::fs::write(&file, text).unwrap();
+        let (code, stderr) = start(dir.path(), &[]);
+        assert_eq!(code, 2, "{stderr}");
+        assert!(
+            stderr.starts_with(&format!("config_invalid: {key}: wants a")),
             "{stderr}"
         );
     }
