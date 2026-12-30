@@ -1642,6 +1642,12 @@ options, `clast-browser snapshot TAB --ref|--selector|--depth|--interactive|--ma
 The reply's `omitted` counts the lines the scope left out of the root's
 subtree.
 
+WebKit and Firefox have limits of their own for one snapshot: 64 KiB of text,
+4096 nodes, 64 levels and 512 new refs. One that reaches them ends in
+`note "Snapshot truncated"`, and the reply has `engine_cut`. The options above
+apply to what the engine read, so only a `root` shows the rest. A repeated call
+gives the next 512 refs, up to 2048 for a page.
+
 #### Only what changed
 
 `since` returns the changes since an earlier snapshot instead of the whole tree
@@ -1685,7 +1691,7 @@ it does without `since`.
 | `unknown_baseline` | It expired, or is of another tab or client |
 | `navigated` | The tab shows another document, so every earlier ref is stale |
 | `other_scope` | It was taken with other options |
-| `truncated` | `max_items`, or the engine's own limit on WebKit and Firefox, cut lines off the end. The reply has no baseline: narrow it with `depth`, `interactive` or an element instead |
+| `truncated` | `max_items`, or the engine's own limit on WebKit and Firefox, cut lines off the end. The reply has no baseline. After `max_items`, raise it or narrow the snapshot with `depth`, `interactive` or an element; after the engine's limit (`engine_cut`), only an element helps |
 | `too_large` | The snapshot has more than 8 MiB of text. The reply has no baseline |
 | `password` | It hides a password that the baseline may show: the tab's password fields held something new, or other lines of the page are masked now, also ones the options leave out |
 | `shorter` | The whole snapshot is shorter than its changes |

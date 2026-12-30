@@ -2504,6 +2504,9 @@ pub fn describe_compared(s: &Snapshot) -> String {
                 "whole snapshot: the page navigated, so every earlier ref is stale"
             }
             WholeReason::OtherScope => "whole snapshot: that baseline has other options",
+            WholeReason::Truncated if s.engine_cut => {
+                "not compared, no baseline: the page is larger than the browser reads at once, so this snapshot is cut, not whole. Narrow it to an element; depth, interactive and an item limit do not help"
+            }
             WholeReason::Truncated => {
                 "not compared, no baseline: this snapshot is cut at its item limit, not whole. Raise the limit, or narrow it with depth, interactive or an element"
             }
@@ -3070,6 +3073,35 @@ mod tests {
         let listener = clast_browser_os::local::Listener::bind(&socket).unwrap();
         let (ours, theirs) = tokio::join!(Stream::connect(&socket), listener.accept());
         (ours.unwrap(), theirs.unwrap().0)
+    }
+
+    #[test]
+    fn a_cut_snapshot_advises_only_what_helps() {
+        let said = |engine_cut| {
+            describe_compared(&Snapshot {
+                url: "http://a/".into(),
+                revision: 1,
+                content: Untrusted {
+                    origin: "http://a".into(),
+                    nonce: "n".into(),
+                    text: String::new(),
+                },
+                omitted: 0,
+                engine_cut,
+                baseline: None,
+                compared: Some(Compared::Whole {
+                    reason: WholeReason::Truncated,
+                }),
+            })
+        };
+        let own = said(false);
+        assert!(own.contains("Raise the limit, or narrow it"), "{own}");
+        let engine = said(true);
+        assert!(!engine.to_lowercase().contains("raise"), "{engine}");
+        assert!(engine.contains("Narrow it to an element"), "{engine}");
+        for cut in [own, engine] {
+            assert!(cut.contains("not whole"), "{cut}");
+        }
     }
 
     #[test]

@@ -6394,6 +6394,12 @@ pub struct Snapshot {
     /// `root`, or raise `depth`, to see them.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub omitted: u64,
+    /// The engine reached a limit of its own, so lines or refs are missing
+    /// that `omitted` does not count. A smaller `root` gets around it; the
+    /// other limits of the scope do not, as they apply to what the engine
+    /// read. Never set by services before #1182.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub engine_cut: bool,
     /// Names this snapshot in a later call's [`SnapshotScope::since`]. Only
     /// for a call with `since`, and absent when the snapshot cannot be compared with
     /// ([`WholeReason::Truncated`], [`WholeReason::TooLarge`]). It holds for
@@ -6436,8 +6442,8 @@ pub enum WholeReason {
     Navigated,
     /// The baseline has another scope.
     OtherScope,
-    /// Not whole: `max_items` or the engine cut lines off the end, so changes
-    /// would name lines that only moved past it.
+    /// Not whole: `max_items` or the engine ([`Snapshot::engine_cut`]) cut
+    /// lines off the end, so changes would name lines that only moved past it.
     Truncated,
     /// The snapshot is too large to keep.
     TooLarge,

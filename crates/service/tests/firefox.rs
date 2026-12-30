@@ -13,8 +13,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use clast_browser_sdk::{
-    AnchorLookup, BrowserMode, Client, CloseReason, DriveInput, Error, ErrorCode, Event, Gesture,
-    Origin, Press, SnapshotScope, Target, Unit, Watch, WorkspaceEngine, WorkspaceOptions,
+    AnchorLookup, BrowserMode, Client, CloseReason, Compared, DriveInput, Error, ErrorCode, Event,
+    Gesture, Origin, Press, SNAPSHOT_START, SnapshotScope, Target, Unit, Watch, WholeReason,
+    WorkspaceEngine, WorkspaceOptions,
 };
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{Notify, Semaphore, SemaphorePermit, watch};
@@ -298,6 +299,35 @@ async fn an_agent_drives_a_page_in_firefox() {
     assert_eq!(tabs.len(), 2, "{tabs:?}");
     ws.close_tab(&counter).await.unwrap();
     assert_eq!(ws.list_tabs().await.unwrap().len(), 1);
+}
+
+/// Only a snapshot of an element gets around Firefox's own limit.
+#[tokio::test]
+async fn a_page_too_large_for_firefox_says_that_the_engine_cut_it() {
+    let service = Service::start().await;
+    let mut ws = service.firefox_workspace().await;
+    let rows = "<p>A row of this page</p>".repeat(3000);
+    let page = format!("data:text/html,<button>Go</button>{rows}");
+    let tab = ws.open_tab(Some(&page)).await.unwrap();
+    let scope = |max_items, interactive, root| SnapshotScope {
+        root,
+        interactive,
+        max_items,
+        since: Some(SNAPSHOT_START.into()),
+        ..SnapshotScope::default()
+    };
+    for (max, interactive) in [(None, false), (None, true), (Some(2), false)] {
+        let cut = scope(max, interactive, None);
+        let cut = ws.snapshot_scoped(&tab, cut).await.unwrap();
+        assert!(cut.engine_cut && cut.baseline.is_none(), "{cut:?}");
+        let reason = WholeReason::Truncated;
+        assert_eq!(cut.compared, Some(Compared::Whole { reason }));
+    }
+    let page = ws.snapshot(&tab).await.unwrap().content.text;
+    let button = Target::Ref(ref_of(&page, "Go"));
+    let part = scope(None, false, Some(button));
+    let part = ws.snapshot_scoped(&tab, part).await.unwrap();
+    assert!(!part.engine_cut && part.baseline.is_some(), "{part:?}");
 }
 
 #[tokio::test]
