@@ -769,6 +769,10 @@ fn no_input_follows_the_last_picture(cx: &mut TestAppContext) {
     person.press("enter");
     person.take_control();
     let watched = person.watched();
+    // Control can come first, and then no connection has the pictures yet.
+    person.until("the window asks for pictures", |_| {
+        one.asked().contains("watch")
+    });
     one.lose_pictures();
     let wait = |person: &Person, ms| {
         (person.runtime).block_on(async { tokio::time::sleep(Duration::from_millis(ms)).await });
