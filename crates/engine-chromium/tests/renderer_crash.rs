@@ -430,7 +430,13 @@ async fn a_device_outlives_a_crash_but_not_a_refused_change_of_it() {
     context.run_page_script(&tab, listen, within).await.unwrap();
     let page = context.locate(&tab, "body").await.unwrap().unwrap().r#ref;
     context.click(&tab, &page).await.unwrap();
-    assert_eq!(context.tab_info(&tab).await.unwrap().title, "mouse");
+    // The page says: the browser can hear of a new title a moment later.
+    let title = context.run_page_script(&tab, "document.title", within);
+    let (_, clicked) = title.await.unwrap();
+    assert!(
+        matches!(&clicked, PageScriptValue::Returned(v) if v == "mouse"),
+        "{clicked:?}"
+    );
 }
 
 /// #623: a crashed tab takes no other network, and its next page has the one
