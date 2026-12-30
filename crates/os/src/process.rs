@@ -12,6 +12,24 @@ pub const DETACHED: [&str; 2] = ["with setsid", "the caller's cgroup"];
 #[cfg(windows)]
 pub const DETACHED: [&str; 2] = ["detached", "a job of the caller that keeps its processes"];
 
+/// Call before `spawn` on a command with a `pre_exec`, which makes it fork.
+///
+/// On macOS the C library runs code of its own in the new process before
+/// anything else. If another thread is using libnotify for the first time at
+/// that moment, this code finds it half set up and ends the process with
+/// signal 9, while `spawn` still answers `Ok`. This sets libnotify up, or
+/// waits for the thread that does.
+#[cfg(unix)]
+pub fn ready_to_fork() {
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" {
+            safe fn notify_is_valid_token(token: libc::c_int) -> bool;
+        }
+        notify_is_valid_token(0);
+    }
+}
+
 /// Starts `command` in its own session, so it leaves the caller's terminal
 /// and process group.
 #[cfg(unix)]
@@ -26,6 +44,7 @@ pub fn spawn_detached(command: &mut Command) -> io::Result<Child> {
             Ok(())
         });
     }
+    ready_to_fork();
     command.spawn()
 }
 
