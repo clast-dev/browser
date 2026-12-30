@@ -9,15 +9,10 @@ use clast_browser_sdk::settings::Setting;
 use gpui::{
     AnyElement, Context, Entity, SharedString, Subscription, Task, Window, div, prelude::*, px,
 };
-use gpui_component::{
-    Disableable as _, Selectable as _, Sizable as _,
-    button::{Button, ButtonVariants as _},
-};
-use gpui_kit_assets::IconName;
+use gpui_component::{Disableable as _, Selectable as _, Sizable as _, button::Button};
 use objc2::{class, msg_send, rc::Retained, runtime::AnyObject};
 
 use super::login::{self, LoginItem};
-use super::sidebar_hint::{Place, hinted};
 use super::{Command, Shell, sidebar, theme};
 use crate::INTERFACE_SIZES;
 use crate::agents::{Action, Agent, Report};
@@ -398,58 +393,6 @@ impl Shell {
         if let Some(ui) = &self.settings {
             ui.view.update(cx, |view, cx| view.open(section, cx));
         }
-    }
-
-    /// The sidebar's section list while the view is open.
-    pub(super) fn settings_nav(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let collapsed = self.sidebar_collapsed;
-        let view = &self.settings.as_ref()?.view;
-        Some(view.update(cx, |view, cx| view.nav(collapsed, cx).into_any_element()))
-    }
-
-    fn footer_button(&self, id: &'static str, label: &'static str) -> Button {
-        Button::new(id)
-            .ghost()
-            .w_full()
-            .h(theme::ui(32.))
-            .rounded(theme::RADIUS_SM)
-            .accessibility_label(label)
-            .when(!self.sidebar_collapsed, |button| {
-                button.justify_start().label(label)
-            })
-    }
-
-    pub(super) fn settings_entry(&self, cx: &mut Context<Self>) -> AnyElement {
-        let open = self.settings_open();
-        let label = if open { "Back to tabs" } else { "Settings" };
-        let button = self
-            .footer_button("settings", label)
-            .icon(if open {
-                IconName::ArrowLeft
-            } else {
-                IconName::Settings
-            })
-            .on_click(cx.listener(|shell, _, window, cx| shell.toggle_settings(window, cx)));
-        let hint = if open {
-            "Back to tabs (⌘,)"
-        } else {
-            "Settings (⌘,)"
-        };
-        let place = Place::Sidebar(self.sidebar_width());
-        let button = hinted("settings-hint", hint, place, button)
-            .debug_selector(|| "settings-entry".to_owned());
-        div()
-            .flex_shrink_0()
-            .flex()
-            .flex_col()
-            .gap(theme::ui(4.))
-            .px(theme::ui(6.))
-            .py(theme::ui(2.))
-            .border_t_1()
-            .border_color(theme::LINE)
-            .children(self.update_button(cx))
-            .child(button)
-            .into_any_element()
     }
 
     /// The header strip in place of the address bar.

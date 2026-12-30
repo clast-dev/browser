@@ -1,10 +1,12 @@
+use std::rc::Rc;
+
 use clast_browser_sdk::Tab;
 use gpui::{
-    Context, Div, Entity, MouseButton, Pixels, Point, SharedString, Stateful, Subscription, Window,
-    div, prelude::*, px,
+    Context, Div, Entity, MouseButton, Pixels, Point, SharedString, Stateful, Window, div,
+    prelude::*,
 };
 use gpui_component::{
-    Disableable as _, Selectable as _, Sizable as _,
+    Disableable as _, Selectable as _,
     button::{Button, ButtonVariants as _},
 };
 use gpui_kit_assets::IconName;
@@ -17,11 +19,12 @@ use super::page_slot::chrome_view;
 use super::share::ShareCommand;
 use super::sidebar_hint::{self, Place, hinted};
 use super::{Shell, popup, theme};
+use crate::ui::sidebar::{OpenScreen, Sections, SidebarView};
 use crate::ui::tabs::{
-    HintPlace, ROW_HEIGHT, SECTION_HEIGHT, TabAction, TabItem, TabKind, TabTarget, TabsEvent,
-    TabsFacts, TabsView, personal_tooltip, section_header,
+    HintPlace, TabAction, TabItem, TabKind, TabTarget, TabsEvent, TabsFacts, TabsView,
+    personal_tooltip,
 };
-use crate::{Action, TabCommand, save_sidebar_collapsed, save_sidebar_width, usage_label};
+use crate::{Action, TabCommand, save_sidebar_collapsed, save_sidebar_width};
 
 pub(super) const SIDEBAR_WIDTH: f32 = 200.;
 const MIN_WIDTH: f32 = 160.;
@@ -39,31 +42,20 @@ pub(super) const TOOLBAR_HEIGHT: f32 = 44.;
 pub(super) const TRAFFIC_LIGHTS_END: f32 = 76.;
 pub(super) const TOOLBAR_BUTTON: f32 = 28.;
 
-pub(super) struct TabsUi {
-    pub(super) view: Entity<TabsView>,
-    _events: Subscription,
-}
-
-impl TabsUi {
-    pub(super) fn new(window: &Window, cx: &mut Context<Shell>) -> Self {
-        let view = cx.new(|_| {
-            TabsView::new(Some(|text, place, window, cx| {
-                let place = match place {
-                    HintPlace::Sidebar(width) => Place::Sidebar(width),
-                    HintPlace::Pointer => Place::Pointer,
-                };
-                sidebar_hint::build(text, None, place, window, cx)
-            }))
-        });
-        let events = cx.subscribe_in(&view, window, Shell::tabs_event);
-        Self {
-            view,
-            _events: events,
-        }
-    }
-}
-
 impl Shell {
+    pub(super) fn new_sidebar(window: &Window, cx: &mut Context<Self>) -> SidebarView {
+        let tabs = TabsView::new(Some(|text, place, window, cx| {
+            let place = match place {
+                HintPlace::Sidebar(width) => Place::Sidebar(width),
+                HintPlace::Pointer => Place::Pointer,
+            };
+            sidebar_hint::build(text, None, place, window, cx)
+        }));
+        let tabs = cx.new(|_| tabs);
+        let events = cx.subscribe_in(&tabs, window, Self::tabs_event);
+        SidebarView::new(tabs, events)
+    }
+
     /// The sidebar's width on screen. The field and the saved width are for
     /// an interface size of 100% and a window with room for them.
     pub(super) fn sidebar_width(&self) -> f32 {
@@ -189,71 +181,67 @@ impl Shell {
     }
 
     pub(super) fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let collapsed = self.sidebar_collapsed;
-        // In a low window the sessions here and on servers give way first, and
-        // up to three tabs only once those have.
-        let tabs = self.frame.tabs().len() + self.personal.tabs.len();
-        let kept = tabs.min(3) as f32 * (ROW_HEIGHT + 2.);
-        div()
-            .id("sidebar")
-            .relative()
-            .w(px(self.sidebar_width()))
-            .h_full()
-            .flex_shrink_0()
-            .flex()
-            .flex_col()
-            .border_r_1()
-            .border_color(theme::LINE)
+        let width = self.sidebar_width();
+        let screen = self
+            .settings
+            .as_ref()
+            .map_or(OpenScreen::None, |ui| OpenScreen::Settings {
+                sections: Some(ui.view.downgrade()),
+                back: "Back to tabs",
+            });
+        // The last frame stays after the connection, its tabs do not.
+        let mut usage = self.frame.usage().filter(|_| self.connected).cloned();
+        if let Some(usage) = &mut usage {
+            usage.loaded_tabs += self.personal.tabs.len() as u64;
+        }
+        let waking = self.sessions.waking.as_ref();
+        let watched = self
+            .watched_here()
+            .or_else(|| waking.map(|(session, tab, _)| (session.as_str(), tab)))
+            .map(|(session, tab)| (session.to_owned(), tab.clone()));
+        let remote = self.watching.as_ref().and_then(|watch| {
+            Some((
+                watch.server.as_ref()?.id,
+                watch.session.clone(),
+                watch.tab.clone(),
+            ))
+        });
+        let sections = Sections {
+            screen,
+            home: self.home_visible(),
+            tabs: self.tab_facts(),
             // The traffic lights sit in this strip; it also moves the window.
-            .child(
-                self.window_drag_area("sidebar-titlebar", cx)
-                    .h(theme::ui(TOOLBAR_HEIGHT)),
-            )
-            .when(self.settings_open(), |sidebar| {
-                sidebar
-                    .child(section_header("SETTINGS", collapsed))
-                    .children(self.settings_nav(cx))
-            })
-            .when(!self.settings_open(), |sidebar| {
-                sidebar.child(self.home_entry(cx)).child(
-                    div()
-                        .flex_grow_1()
-                        .flex_basis(theme::ui(SECTION_HEIGHT + kept))
-                        .min_h(theme::ui(SECTION_HEIGHT))
-                        .flex()
-                        .flex_col()
-                        .child(self.prepare_tabs(cx)),
-                )
-            })
-            .when(!collapsed && !self.settings_open(), |sidebar| {
-                sidebar
-                    .child(self.sessions_section(cx))
-                    .children(self.servers_section(cx))
-            })
-            .child(self.usage_footer())
-            .child(self.settings_entry(cx))
-            .when(!collapsed, |sidebar| sidebar.child(self.resize_handle(cx)))
-    }
-
-    fn home_entry(&self, cx: &mut Context<Self>) -> Stateful<Div> {
-        hinted(
-            "home-entry-hint",
-            "Home",
-            Place::Sidebar(self.sidebar_width()),
-            Button::new("home-entry")
-                .ghost()
-                .small()
-                .w_full()
-                .icon(IconName::House)
-                .when(!self.sidebar_collapsed, |button| button.label("Home"))
-                .selected(self.home_visible())
-                .accessibility_label("Home")
-                .disabled(!self.can_act())
-                .on_click(cx.listener(|shell, _, window, cx| shell.show_home(window, cx))),
+            title: self
+                .window_drag_area("sidebar-titlebar", cx)
+                .h(theme::ui(TOOLBAR_HEIGHT)),
+            resize: (!self.sidebar_collapsed).then(|| self.resize_handle(cx).into_any_element()),
+            update: self.update_button(cx),
+            hint: Rc::new(move |text, face, window, cx| {
+                sidebar_hint::build(text, face, Place::Sidebar(width), window, cx)
+            }),
+            settings_key: "⌘,",
+            height: self.viewport.map(|viewport| viewport.height),
+            sessions: self.sessions.view.clone(),
+            servers: self.servers.as_ref().map(|ui| ui.view.clone()),
+            open: self.sessions.open,
+            nothing: if self.connected {
+                "No sessions"
+            } else {
+                "Not connected"
+            },
+            watched,
+            remote,
+            usage,
+        };
+        self.sidebar.sections(
+            sections,
+            cx.listener(|shell, _, window, cx| shell.show_home(window, cx)),
+            cx.listener(|shell, _, window, cx| shell.toggle_settings(window, cx)),
+            cx,
         )
     }
 
-    fn prepare_tabs(&self, cx: &mut Context<Self>) -> Entity<TabsView> {
+    fn tab_facts(&self) -> TabsFacts {
         let can_act = self.can_act();
         let own = self.own_page();
         let personal = self.personal_tab();
@@ -301,17 +289,13 @@ impl Shell {
                 closable: true,
             }
         });
-        let facts = TabsFacts {
+        TabsFacts {
             rows: window_rows.chain(personal_rows).collect(),
             width: self.sidebar_width(),
             collapsed: self.sidebar_collapsed,
             can_act,
             starting_chromium: self.personal.opening,
-        };
-        self.tabs_ui
-            .view
-            .update(cx, |view, _| view.set_facts(facts));
-        self.tabs_ui.view.clone()
+        }
     }
 
     fn tabs_event(
@@ -463,52 +447,6 @@ impl Shell {
                 }
             },
         );
-    }
-
-    fn usage_footer(&self) -> impl IntoElement {
-        // The last frame stays after the connection, its tabs do not.
-        let mut totals = self.frame.usage().filter(|_| self.connected).cloned();
-        if let Some(usage) = &mut totals {
-            usage.loaded_tabs += self.personal.tabs.len() as u64;
-        }
-        let usage = totals.as_ref();
-        let label = usage.map(usage_label);
-        div()
-            .id("usage")
-            .flex_shrink_0()
-            .flex()
-            .items_center()
-            .gap_2()
-            .h(theme::ui(32.))
-            .px(theme::ui(10.))
-            .border_t_1()
-            .border_color(theme::LINE)
-            .text_size(theme::ui(theme::TEXT_XS))
-            .text_color(theme::FG_3)
-            .whitespace_nowrap()
-            .overflow_hidden()
-            .when(self.sidebar_collapsed, |footer| footer.justify_center())
-            .when_some(usage, |footer, usage| {
-                footer
-                    .child(
-                        div()
-                            .debug_selector(|| "usage-dot".to_owned())
-                            .size(theme::ui(6.))
-                            .flex_shrink_0()
-                            .rounded_full()
-                            .bg(theme::POSITIVE),
-                    )
-                    .child(if self.sidebar_collapsed {
-                        format!("{}", usage.loaded_tabs)
-                    } else {
-                        label.clone().unwrap_or_default()
-                    })
-            })
-            .when_some(label, |footer, label| {
-                let place = Place::Sidebar(self.sidebar_width());
-                footer
-                    .tooltip(move |window, cx| sidebar_hint::build(&label, None, place, window, cx))
-            })
     }
 
     /// An empty strip of chrome that moves the window, as a title bar would.
