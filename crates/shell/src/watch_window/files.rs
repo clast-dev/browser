@@ -12,8 +12,8 @@ use clast_browser_sdk::{
     AppAnswer, AppHost, AppRequestEnd, AppWant, Endpoint, Error, Event, SecretValue, Tab,
 };
 use gpui::{
-    ClickEvent, Context, EventEmitter, Global, PathPromptOptions, Role, SharedString, Task,
-    WeakEntity, Window, div, prelude::*,
+    App, ClickEvent, Context, EventEmitter, FocusHandle, Global, PathPromptOptions, Pixels, Role,
+    SharedString, Task, WeakEntity, Window, canvas, div, prelude::*,
 };
 use gpui_component::{
     Disableable as _, Icon, Sizable as _,
@@ -45,6 +45,8 @@ const MAX_LATE: usize = 3;
 /// How much of a file's name and of a site the card shows.
 const MAX_NAME: usize = 48;
 const MAX_SITE: usize = 40;
+/// Below this height the card has no line of its own for its key.
+const LOW_BELOW: f32 = 100.;
 
 /// Whether the system's dialog closes once nobody waits for its answer.
 const DIALOG_CLOSES: bool = cfg!(windows);
@@ -381,12 +383,23 @@ pub(super) struct Files {
     front_since: Option<(u64, Instant)>,
     /// When the last press on the card began.
     pressed: Option<Instant>,
+    /// The focus of the card's buttons, from the first one on. Another item
+    /// gets others: a key for one never presses a button of the next.
+    stops: [FocusHandle; 3],
+    /// What had the keys before F6 gave them to the card.
+    came_from: Option<FocusHandle>,
+    /// How high the card can be, as last drawn.
+    room: Pixels,
+}
+
+fn new_stops(cx: &App) -> [FocusHandle; 3] {
+    std::array::from_fn(|_| cx.focus_handle().tab_stop(true))
 }
 
 impl EventEmitter<Answered> for Files {}
 
 impl Files {
-    pub fn new(folder: Option<PathBuf>) -> Self {
+    pub fn new(folder: Option<PathBuf>, cx: &App) -> Self {
         Self {
             items: Vec::new(),
             last_id: 0,
@@ -398,6 +411,9 @@ impl Files {
             drives: true,
             front_since: None,
             pressed: None,
+            stops: new_stops(cx),
+            came_from: None,
+            room: Pixels::MAX,
         }
     }
 
@@ -444,6 +460,27 @@ impl Files {
 
     pub fn has_card(&self) -> bool {
         self.front().is_some()
+    }
+
+    /// Whether one of the card's buttons has the keys.
+    pub fn has_keys(&self, window: &Window) -> bool {
+        self.stops.iter().any(|stop| stop.is_focused(window))
+    }
+
+    /// Gives the keys to the card's first button.
+    pub fn take_keys(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.came_from = window.focused(cx);
+        self.stops[0].focus(window, cx);
+    }
+
+    /// Gives the keys back to what had them before [`Self::take_keys`]. `false`
+    /// if the card does not have them from there.
+    pub fn give_back(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let before = self.came_from.take().filter(|_| self.has_keys(window));
+        if let Some(before) = &before {
+            before.focus(window, cx);
+        }
+        before.is_some()
     }
 
     /// Whether `tab` has a question that waits for the person.
@@ -768,14 +805,21 @@ impl Files {
     }
 
     /// The buttons under a question.
-    fn choices(&self, item: &Item, cx: &mut Context<Self>) -> impl IntoElement {
+    fn choices(
+        &self,
+        item: &Item,
+        keys: Option<&'static str>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let id = item.id;
         let waits = item.state == State::Asking;
         let dialogs = waits && !self.has_dialog();
         // Their ids have the question's: a press on one never ends as a click
         // on the next one's.
-        let button = |name: &'static str, label: &'static str, enabled: bool, act| {
+        let button = |at: usize, name: &'static str, label: &'static str, enabled: bool, act| {
             Button::new((name, id))
+                .track_focus(&self.stops[at])
+                .tab_index(at as isize)
                 .debug_selector(move || name.to_owned())
                 .small()
                 .label(label)
@@ -789,23 +833,40 @@ impl Files {
                     false => "Choose File…",
                 };
                 vec![
-                    button("file-no", "Cancel", true, Self::refuse).ghost(),
-                    button("file-choose", label, dialogs, Self::ask_with_dialog).primary(),
+                    button(0, "file-no", "Cancel", true, Self::refuse).ghost(),
+                    button(1, "file-choose", label, dialogs, Self::ask_with_dialog).primary(),
                 ]
             }
             _ => vec![
-                button("file-no", "Don’t Save", true, Self::refuse).ghost(),
-                button("file-save-as", "Save As…", dialogs, Self::ask_with_dialog),
-                button("file-save", "Save", waits, Self::save).primary(),
+                button(0, "file-no", "Don’t Save", true, Self::refuse).ghost(),
+                button(
+                    1,
+                    "file-save-as",
+                    "Save As…",
+                    dialogs,
+                    Self::ask_with_dialog,
+                ),
+                button(2, "file-save", "Save", waits, Self::save).primary(),
             ],
         };
+        // From the right: where the line is too short for all, only the key
+        // goes below.
         div()
             .flex_none()
             .flex()
+            .flex_row_reverse()
             .flex_wrap()
-            .justify_end()
+            .items_center()
             .gap(theme::ui(6.))
-            .children(buttons)
+            .children(buttons.into_iter().rev())
+            .children(keys.map(|keys| {
+                div()
+                    .debug_selector(|| "file-keys".into())
+                    .flex_1()
+                    .whitespace_nowrap()
+                    .text_color(theme::FG_2)
+                    .child(keys)
+            }))
     }
 
     /// Whether a dialog is up whose answer still counts.
@@ -955,7 +1016,7 @@ fn changed_at(path: &Path) -> Option<SystemTime> {
 }
 
 impl Render for Files {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // It takes no pointer beside the card.
         let place = div()
             .absolute()
@@ -968,10 +1029,31 @@ impl Render for Files {
             .items_start()
             .text_color(theme::FG)
             .text_size(theme::ui(theme::TEXT_SM));
+        let files = cx.entity();
+        let measured = canvas(
+            move |bounds, window, cx| {
+                let room = bounds.size.height;
+                if files.read(cx).room != room {
+                    window.defer(cx, move |_, cx| {
+                        files.update(cx, |files, cx| {
+                            files.room = room;
+                            cx.notify();
+                        });
+                    });
+                }
+            },
+            |_, (), _, _| {},
+        );
+        let place = place.child(measured.absolute().inset_0());
         let front = self.front().map(|item| item.id);
         if front != self.front_since.map(|(id, _)| id) {
             let now = cx.background_executor().now();
             self.front_since = front.map(|id| (id, now));
+            self.stops = new_stops(cx);
+        }
+        let has_keys = self.has_keys(window);
+        if !has_keys {
+            self.came_from = None;
         }
         let Some(item) = self.front() else {
             return place;
@@ -986,7 +1068,26 @@ impl Render for Files {
             (_, false) => IconName::File,
         };
         let says = SharedString::from(self.says(item));
+        let keys = match has_keys {
+            true => "F6 to go back",
+            false => "F6 to answer",
+        };
+        let low = question && self.room < theme::ui(LOW_BELOW);
+        let icon = match low {
+            true => div()
+                .debug_selector(|| "file-keys".into())
+                .flex_none()
+                .text_color(theme::FG_2)
+                .child("F6")
+                .into_any_element(),
+            false => Icon::new(icon)
+                .size(theme::ui(16.))
+                .flex_none()
+                .text_color(if failed { theme::NEGATIVE } else { theme::FG_2 })
+                .into_any_element(),
+        };
         let dismiss = Button::new(("file-dismiss", id))
+            .track_focus(&self.stops[0])
             .ghost()
             .xsmall()
             .icon(IconName::Close)
@@ -1001,15 +1102,11 @@ impl Render for Files {
             .flex()
             .items_start()
             .gap(theme::ui(8.))
-            .child(
-                Icon::new(icon)
-                    .size(theme::ui(16.))
-                    .flex_none()
-                    .text_color(if failed { theme::NEGATIVE } else { theme::FG_2 }),
-            )
+            .child(icon)
             .child(
                 div()
                     .id(("file-text", id))
+                    .debug_selector(|| "file-text".into())
                     .flex_1()
                     .min_w_0()
                     .max_h_full()
@@ -1024,11 +1121,17 @@ impl Render for Files {
             State::Saved(path) => Some(path.clone()),
             _ => None,
         };
+        let label = match question {
+            true => format!("{says} {keys}.").into(),
+            false => says,
+        };
         let card = div()
             .id(("file-card", id))
             .debug_selector(|| "file-card".into())
+            // Tab takes the buttons in their own order.
+            .tab_group()
             .role(Role::Alert)
-            .aria_label(says)
+            .aria_label(label)
             .occlude()
             .capture_any_mouse_down(cx.listener(|files, _, _, cx| {
                 files.pressed = Some(cx.background_executor().now());
@@ -1046,9 +1149,12 @@ impl Render for Files {
             .bg(theme::SURFACE)
             .shadow_md()
             .child(line)
-            .when(question, |card| card.child(self.choices(item, cx)))
+            .when(question, |card| {
+                card.child(self.choices(item, (!low).then_some(keys), cx))
+            })
             .when_some(saved, |card, path| {
                 let show = Button::new(("file-show", id))
+                    .track_focus(&self.stops[1])
                     .small()
                     .label("Show in Folder")
                     .on_click(move |_, _, cx| cx.reveal_path(&path));
@@ -1118,7 +1224,7 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let (answers, answered) = mpsc::unbounded_channel();
         let files = cx.new(|cx| {
-            let mut files = Files::new(Some(folder.path().to_owned()));
+            let mut files = Files::new(Some(folder.path().to_owned()), cx);
             files.answer_to(answers);
             files.show(Some(Tab("t1".into())), cx);
             files
@@ -1449,7 +1555,7 @@ mod tests {
 
         // Another session's download takes another name.
         let folder = card.folder.path().to_owned();
-        let other = card.cx.new(|_| Files::new(Some(folder.clone())));
+        let other = card.cx.new(|cx| Files::new(Some(folder.clone()), cx));
         let taken = other.update(card.cx, |other, cx| other.taken(cx));
         assert_eq!(taken, [folder.join("a.pdf")]);
         card.hear(News::Done {

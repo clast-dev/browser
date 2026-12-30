@@ -401,7 +401,7 @@ pub(super) fn own_tabs(
             headings: HashMap::new(),
             error: None,
             unsaved: None,
-            files: cx.new(|_| Files::new(clast_browser_os::files::downloads_folder())),
+            files: cx.new(|cx| Files::new(clast_browser_os::files::downloads_folder(), cx)),
             _listener: None,
         };
         own.read_saved();

@@ -213,8 +213,10 @@ impl BrowserWindow {
                 }
             }),
             cx.observe(&files, |_, _, cx| cx.notify()),
-            cx.subscribe_in(&files, window, |view, _, _, window, cx| {
-                if matches!(view.showing, Showing::Own) {
+            cx.subscribe_in(&files, window, |view, files, _, window, cx| {
+                if matches!(view.showing, Showing::Own)
+                    && !files.update(cx, |files, cx| files.give_back(window, cx))
+                {
                     view.focus_page(window, cx);
                 }
             }),
@@ -1234,6 +1236,10 @@ impl BrowserWindow {
         if (agent.as_ref()).is_some_and(|page| !page.read(cx).notes.viewer_is_closed()) {
             return;
         }
+        if self.switch_card_keys(event, window, cx) {
+            cx.stop_propagation();
+            return;
+        }
         let stroke = &event.keystroke;
         let control = stroke.modifiers == Modifiers::control();
         // A screen has no tab and no address to act on.
@@ -1275,6 +1281,39 @@ impl BrowserWindow {
             }
             _ => self.go_to(Target::Settings(None), window, cx),
         }
+    }
+
+    /// F6 goes to the card that tells of a file, and back. No page gets that
+    /// key anyway.
+    fn switch_card_keys(
+        &self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if event.keystroke.key != "f6" || event.keystroke.modifiers.modified() {
+            return false;
+        }
+        let files = match &self.showing {
+            Showing::Home => None,
+            Showing::Own => Some(self.files.clone()),
+            Showing::Agent(page) => page.read(cx).files_card(cx),
+        };
+        let Some(files) = files.filter(|files| files.read(cx).has_card()) else {
+            return false;
+        };
+        if event.is_held {
+            return true;
+        }
+        if !files.read(cx).has_keys(window) {
+            if let Some(page) = self.typed_page().cloned() {
+                page.update(cx, |page, cx| page.lend_keys(cx));
+            }
+            files.update(cx, |files, cx| files.take_keys(window, cx));
+        } else if !files.update(cx, |files, cx| files.give_back(window, cx)) {
+            self.focus_page(window, cx);
+        }
+        true
     }
 
     fn key_in_page(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -1669,7 +1708,7 @@ mod tests {
 
     use clast_browser_kit::tab_control::Command;
     use clast_browser_kit::tabs::Load;
-    use clast_browser_sdk::{AppAnswer, AppWant, Event, SessionInfo};
+    use clast_browser_sdk::{AppAnswer, AppRequestEnd, AppWant, Event, SessionInfo};
     use gpui::{EntityInputHandler as _, TestAppContext, VisualTestContext, point};
     use gpui_component::Root;
     use tokio::sync::{mpsc, watch};
@@ -1684,6 +1723,7 @@ mod tests {
     use super::super::{Connection, Control, Feed};
     use super::*;
     use crate::search_engines::{self, Fields};
+    use crate::ui::press_keys;
     use crate::{DevServers, Frame};
 
     struct Opened<'a> {
@@ -2857,8 +2897,16 @@ mod tests {
                 window.cx.run_until_parked();
                 let area = window.cx.debug_bounds("page-area").unwrap();
                 let card = window.cx.debug_bounds("file-card").unwrap();
-                let save = window.cx.debug_bounds("file-save").unwrap();
-                assert!(card.contains(&save.bottom_right()), "{percent}: {save:?}");
+                for part in ["file-save", "file-keys"] {
+                    let part = window.cx.debug_bounds(part).unwrap();
+                    assert!(card.contains(&part.origin), "{percent}: {part:?}");
+                    assert!(card.contains(&part.bottom_right()), "{percent}: {part:?}");
+                }
+                let says = window.cx.debug_bounds("file-text").unwrap();
+                assert!(
+                    says.size.height >= theme::ui(theme::TEXT_SM),
+                    "{percent}: {says:?}"
+                );
                 assert!(area.contains(&card.origin), "{percent}: {card:?}");
                 assert!(area.contains(&card.bottom_right()), "{percent}: {card:?}");
             }
@@ -2895,6 +2943,161 @@ mod tests {
         assert_eq!(answered.try_recv(), Ok((7, AppAnswer::Refuse)));
         assert!(window.cx.debug_bounds("file-card").is_none());
         assert!(window.page_has_keys());
+    }
+
+    fn asks_to_save(request: u64, tab: &str) -> News {
+        let (url, filename) = ("https://one.test/a.pdf".into(), "a.pdf".into());
+        News::Asked {
+            request,
+            tab: Tab(tab.into()),
+            origin: "https://one.test".into(),
+            want: AppWant::Download { url, filename },
+            by_person: true,
+        }
+    }
+
+    impl Opened<'_> {
+        /// `files` hears `news`, and a second passes: the card takes answers.
+        fn hear(&mut self, files: &Entity<Files>, news: News) {
+            files.update(self.cx, |files, cx| files.hear(news, cx));
+            self.cx.run_until_parked();
+            self.cx.executor().advance_clock(Duration::from_secs(1));
+        }
+
+        fn card_has_keys(&mut self, files: &Entity<Files>) -> bool {
+            files.update_in(self.cx, |files, window, _| files.has_keys(window))
+        }
+    }
+
+    /// The keys the page was sent.
+    fn keys(sent: &mut mpsc::UnboundedReceiver<Command>) -> Vec<String> {
+        std::iter::from_fn(|| sent.try_recv().ok())
+            .filter_map(|command| match command {
+                Command::Input(DriveInput::Key { key }) => Some(key),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[gpui::test]
+    fn keys_alone_answer_a_question_of_an_own_tab(cx: &mut TestAppContext) {
+        let mut window = open(cx, &[ONE]);
+        window.activate();
+        own_page(&mut window);
+        let mut sent = window.page_commands();
+        let files = window
+            .view
+            .read_with(window.cx, |view, _| view.files.clone());
+        let (answers, mut answered) = mpsc::unbounded_channel();
+        files.update(window.cx, |files, _| files.answer_to(answers));
+        (window.view).update_in(window.cx, |view, window, cx| view.focus_page(window, cx));
+
+        press_keys(window.cx, "f6");
+        assert!(window.page_has_keys(), "there is no card");
+        window.hear(&files, asks_to_save(1, "t0"));
+        press_keys(window.cx, "tab enter");
+        assert_eq!(keys(&mut sent), ["Tab", "Enter"], "they are the page's");
+
+        press_keys(window.cx, "f6");
+        assert!(window.card_has_keys(&files));
+        press_keys(window.cx, "f6");
+        assert!(window.page_has_keys(), "it goes back, too");
+
+        // From Don't Save over Save As… to Save.
+        press_keys(window.cx, "f6 tab tab enter");
+        let (request, answer) = answered.try_recv().unwrap();
+        assert!(matches!((request, answer), (1, AppAnswer::Save { .. })));
+        assert!(window.page_has_keys());
+
+        window.hear(&files, asks_to_save(2, "t0"));
+        press_keys(window.cx, "f6 tab shift-tab enter");
+        assert_eq!(answered.try_recv(), Ok((2, AppAnswer::Refuse)));
+        assert!(window.page_has_keys());
+
+        // One that ends by itself does not take the keys along.
+        window.hear(&files, asks_to_save(3, "t0"));
+        press_keys(window.cx, "f6");
+        assert!(window.card_has_keys(&files));
+        let end = AppRequestEnd::Cancelled;
+        window.hear(&files, News::Ended { request: 3, end });
+        assert!(window.page_has_keys());
+
+        assert_eq!(keys(&mut sent), Vec::<String>::new());
+        press_keys(window.cx, "enter");
+        assert_eq!(keys(&mut sent), ["Enter"]);
+    }
+
+    #[gpui::test]
+    fn a_key_for_one_question_does_not_answer_the_next(cx: &mut TestAppContext) {
+        let mut window = open(cx, &[ONE, TWO]);
+        window.activate();
+        own_page(&mut window);
+        let files = window
+            .view
+            .read_with(window.cx, |view, _| view.files.clone());
+        let (answers, mut answered) = mpsc::unbounded_channel();
+        files.update(window.cx, |files, _| files.answer_to(answers));
+        window.hear(&files, asks_to_save(1, "t1"));
+        press_keys(window.cx, "f6");
+        assert!(window.card_has_keys(&files));
+        // It goes first, being of the tab on show.
+        window.hear(&files, asks_to_save(2, "t0"));
+        press_keys(window.cx, "enter");
+        assert!(answered.try_recv().is_err());
+        assert!(!window.card_has_keys(&files));
+    }
+
+    #[gpui::test]
+    fn an_answer_leaves_what_the_person_types_in_the_address(cx: &mut TestAppContext) {
+        let mut window = open(cx, &[ONE]);
+        window.activate();
+        let files = window
+            .view
+            .read_with(window.cx, |view, _| view.files.clone());
+        let (answers, mut answered) = mpsc::unbounded_channel();
+        files.update(window.cx, |files, _| files.answer_to(answers));
+        window.hear(&files, asks_to_save(1, "t0"));
+        window.enter("two");
+        press_keys(window.cx, "f6 enter");
+        assert_eq!(answered.try_recv(), Ok((1, AppAnswer::Refuse)));
+        assert_eq!(window.address(), "two");
+        let typing = window.view.update_in(window.cx, |view, window, cx| {
+            view.address.read(cx).has_focus(window, cx)
+        });
+        assert!(typing);
+    }
+
+    #[gpui::test]
+    fn keys_alone_answer_a_question_of_an_agents_tab(cx: &mut TestAppContext) {
+        for driving in [false, true] {
+            let mut window = open(cx, &[ONE]);
+            window.activate();
+            let page = window.watch("t1");
+            let mut line = driving.then(|| window.drive(&page, "http://agent.test/"));
+            let files = page.read_with(window.cx, |page, cx| page.files_card(cx));
+            assert!(files.is_none());
+            let files = page.read_with(window.cx, |page, _| page.files[0].clone());
+            let (answers, mut answered) = mpsc::unbounded_channel();
+            files.update(window.cx, |files, _| files.answer_to(answers));
+            page.update_in(window.cx, |page, window, cx| page.focus.focus(window, cx));
+            for (request, keys) in [(1, "f6 enter"), (2, "tab enter")] {
+                if driving && request == 2 {
+                    break;
+                }
+                window.hear(&files, asks_to_save(request, "t1"));
+                press_keys(window.cx, keys);
+                let answer = answered.try_recv();
+                assert_eq!(answer, Ok((request, AppAnswer::Refuse)), "{driving}");
+                let has =
+                    page.update_in(window.cx, |page, window, _| page.focus.is_focused(window));
+                assert!(has, "{driving} {keys}");
+            }
+            if let Some(line) = &mut line {
+                assert_eq!(keys(&mut line.sent), Vec::<String>::new());
+                press_keys(window.cx, "enter");
+                assert_eq!(keys(&mut line.sent), ["Enter"]);
+            }
+        }
     }
 
     #[gpui::test]
