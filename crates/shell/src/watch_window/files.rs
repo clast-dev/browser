@@ -386,7 +386,8 @@ pub(super) struct Files {
     /// The focus of the card's buttons, from the first one on. Another item
     /// gets others: a key for one never presses a button of the next.
     stops: [FocusHandle; 3],
-    /// The item whose buttons have the keys. No other one takes its place.
+    /// The item whose buttons have the keys. No other question takes the place
+    /// of one.
     held: Option<u64>,
     came_from: Option<CameFrom>,
 }
@@ -666,12 +667,12 @@ impl Files {
     }
 
     /// The item the card is about. A question goes first, and one of the tab
-    /// on show before the others. The one the person is at with the keys stays.
+    /// on show before the others. One the person is at with the keys stays.
     fn front(&self) -> Option<&Item> {
         let mut questions = self.items.iter().filter(|item| item.is_question());
         let here = |item: &&Item| Some(&item.tab) == self.shown.as_ref();
-        let held = |item: &&Item| Some(item.id) == self.held && item.tells();
-        (self.items.iter().find(held))
+        let held = |item: &&Item| Some(item.id) == self.held;
+        (questions.clone().find(held))
             .or_else(|| questions.clone().find(here))
             .or_else(|| questions.next())
             .or_else(|| self.items.iter().rev().find(|item| item.tells()))

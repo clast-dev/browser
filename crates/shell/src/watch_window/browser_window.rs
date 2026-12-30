@@ -3128,6 +3128,14 @@ mod tests {
         window.hear(&files, News::Ended { request: 2, end });
         press_keys(window.cx, "enter");
         assert!(answered.try_recv().is_err(), "it was not for this one");
+
+        // What only tells of a file hides no question.
+        press_keys(window.cx, "f6 tab tab enter f6");
+        assert!(window.card_has_keys(&files));
+        window.hear(&files, asks_to_save(4, "t0"));
+        let line = files.read_with(window.cx, |files, _| files.line());
+        assert_eq!(line, "Save “a.pdf” from one.test?");
+        assert!(window.page_has_keys());
     }
 
     #[gpui::test]
