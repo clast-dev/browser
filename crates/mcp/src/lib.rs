@@ -1897,6 +1897,8 @@ impl Session {
                 let snap = snap?;
                 let omitted = match snap.omitted {
                     0 => String::new(),
+                    // `describe_compared` says what helps.
+                    n if asked && snap.engine_cut => format!("omitted: {n} lines\n"),
                     n => format!(
                         "omitted: {n} lines; to see them, raise {raise}, drop \
                          interactive, or pass the ref of a line marked [+N] (children cut by depth)\n"

@@ -6442,8 +6442,9 @@ pub enum WholeReason {
     Navigated,
     /// The baseline has another scope.
     OtherScope,
-    /// Not whole: `max_items` or the engine ([`Snapshot::engine_cut`]) cut
-    /// lines off the end, so changes would name lines that only moved past it.
+    /// Not whole: `max_items` cut lines off the end, or the engine lines or
+    /// refs ([`Snapshot::engine_cut`]), so changes would name lines that only
+    /// moved past the limit.
     Truncated,
     /// The snapshot is too large to keep.
     TooLarge,
