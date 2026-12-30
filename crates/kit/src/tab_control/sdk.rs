@@ -4,8 +4,8 @@
 use std::time::Duration;
 
 use clast_browser_sdk::{
-    AnyEndpoint, Client, DialogKind, DriveInput, Error, ErrorCode, Press, Tab, Watch, WatchFrame,
-    WatchedDialogState,
+    AnyEndpoint, Client, DialogKind, DriveInput, Error, ErrorCode, NetworkFilter, NetworkRequest,
+    Press, Tab, Watch, WatchFrame, WatchedDialogState,
 };
 use tokio::time::{Instant, timeout};
 
@@ -655,11 +655,56 @@ fn load_failure(input: &DriveInput, error: &Error) -> String {
         DriveInput::Navigate { url } => url,
         _ => return error.to_string(),
     };
-    let host = host(url);
     let reason = match error {
         Error::Service(body) => body.message.rsplit(": ").next().unwrap_or_default(),
         _ => "",
     };
+    no_page(url, reason)
+}
+
+/// Why `tab` has no page of `url`, where it went last, whoever sent it there:
+/// in the words of a driver that did. `None` when the browser does not tell.
+pub async fn failed_load(
+    client: &mut Client,
+    tab: &Tab,
+    url: &str,
+) -> Result<Option<String>, Error> {
+    let documents = NetworkFilter {
+        resource_type: Some("document"),
+        ..NetworkFilter::default()
+    };
+    let log = client.inspect().network(tab, documents).await?;
+    let failure = failure_of(&log.requests, url);
+    Ok(failure.map(|(url, reason)| no_page(url, reason)))
+}
+
+/// How the last load of `url` failed, and at which address.
+fn failure_of<'a>(requests: &'a [NetworkRequest], url: &str) -> Option<(&'a str, &'a str)> {
+    let failed = |request: &'a NetworkRequest| {
+        let reason = match request.failure.as_deref() {
+            // An error without a page of its own.
+            None if request.status >= Some(400) => "net::ERR_HTTP_RESPONSE_CODE_FAILURE",
+            // The tab stays where it is then.
+            Some("net::ERR_ABORTED") | None => return None,
+            Some(reason) => reason,
+        };
+        Some((request.url.as_str(), reason))
+    };
+    // By its server: the log hides credentials in the rest of an address. A
+    // frame of the page before can load from there, too, and fails alike.
+    let server = |url: &str| url::Url::parse(url).ok().map(|url| url.origin());
+    let to = server(url);
+    let asked = |request: &&NetworkRequest| server(&request.url) == to;
+    let mut newest = requests.iter().rev().filter(asked);
+    newest.find_map(|request| {
+        // A redirect goes on as one more request with the same id.
+        let mut hops = requests.iter().rev();
+        failed(hops.find(|hop| hop.id == request.id)?)
+    })
+}
+
+fn no_page(url: &str, reason: &str) -> String {
+    let host = host(url);
     match reason {
         "net::ERR_NAME_NOT_RESOLVED" => format!("Could not find {host}."),
         "net::ERR_CONNECTION_REFUSED" => format!("{host} refused the connection."),
@@ -684,6 +729,49 @@ fn host(url: &str) -> String {
 mod tests {
     use super::*;
     use clast_browser_sdk::ErrorBody;
+
+    #[test]
+    fn a_failed_load_is_told_from_those_of_frames_and_of_earlier_pages() {
+        let request = |id: &str, url: &str, status, failure: Option<&str>| NetworkRequest {
+            id: id.into(),
+            method: "GET".into(),
+            url: url.into(),
+            resource_type: "Document".into(),
+            status,
+            mime_type: None,
+            failure: failure.map(str::to_owned),
+            script: None,
+            messages: None,
+        };
+        let (page, frame) = ("http://a.test/?token=x", "http://frame.test/");
+        let (reset, refused) = ("net::ERR_CONNECTION_RESET", "net::ERR_CONNECTION_REFUSED");
+        // The log hides the token.
+        let hidden = "http://a.test/?token=[redacted]";
+        let failed = [
+            request("1", hidden, None, Some(reset)),
+            request("2", hidden, None, Some(refused)),
+            request("3", frame, None, Some(reset)),
+            request("4", "http://a.test/frame", Some(200), None),
+            request("5", "http://a.test/frame", None, Some("net::ERR_ABORTED")),
+            request("6", "https://a.test/", None, Some(reset)),
+        ];
+        assert_eq!(failure_of(&failed, page), Some((hidden, refused)));
+        assert_eq!(failure_of(&failed, "http://other.test/"), None);
+        let sent_on = [
+            request("2", hidden, Some(302), None),
+            request("2", "http://b.test/", None, Some(refused)),
+        ];
+        let there = Some(("http://b.test/", refused));
+        assert_eq!(failure_of(&sent_on, page), there);
+        let empty = [
+            request("1", hidden, None, Some(refused)),
+            request("2", hidden, Some(500), None),
+        ];
+        let status = Some((hidden, "net::ERR_HTTP_RESPONSE_CODE_FAILURE"));
+        assert_eq!(failure_of(&empty, page), status);
+        let fine = [request("1", hidden, Some(200), None)];
+        assert_eq!(failure_of(&fine, page), None);
+    }
 
     #[test]
     fn a_failed_load_names_the_host_and_the_reason() {
