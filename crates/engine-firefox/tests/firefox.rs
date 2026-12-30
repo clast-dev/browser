@@ -2210,16 +2210,15 @@ async fn a_cancel_with_nothing_composed_brings_no_tab_to_the_front() {
     let context = firefox.create_context().await.unwrap();
     let behind = context.open_tab(Some(FOCUS_PAGE)).await.unwrap();
     let shown = context.open_tab(Some(FOCUS_PAGE)).await.unwrap();
-    send(&context, &behind, CLICK).await;
-    titles(&context, [&behind, &shown], ["true", "false"]).await;
+    titles(&context, [&behind, &shown], ["false", "true"]).await;
     let cancel = DriveInput::Compose {
         text: String::new(),
         selection: None,
     };
-    context.undo(&shown, &cancel).await.unwrap();
+    context.undo(&behind, &cancel).await.unwrap();
     // Time for the focus to move.
     tokio::time::sleep(Duration::from_millis(300)).await;
-    titles(&context, [&behind, &shown], ["true", "false"]).await;
+    titles(&context, [&behind, &shown], ["false", "true"]).await;
 }
 
 /// Controls of `keys-behind.html` with the key to press each with. The last one
