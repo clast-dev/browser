@@ -1,6 +1,7 @@
 //! The person's own tabs: a Chromium workspace that this app makes for them,
 //! apart from every agent's. It is there from the first look at the tabs until
-//! the app quits, whatever the window shows meanwhile.
+//! the app quits, whatever the window shows meanwhile. The tabs of the last one
+//! are listed again, and open once the person chooses one or asks for another.
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
@@ -24,9 +25,10 @@ use tokio::task::JoinSet;
 use tokio::time::{Instant, timeout};
 
 use super::files::{self, Answer, Files, News};
+use super::saved_tabs::{SavedTab, SavedTabs, Saver};
 use super::session_list::{NO_ANSWER, failure};
 use crate::sessions::SessionKey;
-use crate::{Action, ActionError, Frame, Session, SessionEvent, TabCommand};
+use crate::{Action, ActionError, Frame, Session, SessionEvent, TabCommand, TabRow};
 
 /// How long the service may take to start.
 const START_WITHIN: Duration = Duration::from_secs(30);
@@ -43,6 +45,8 @@ const TOGETHER: Duration = Duration::from_secs(5);
 const LOOK_AGAIN: Duration = Duration::from_millis(100);
 /// How long a tab without a page may keep from being looked into.
 const LOOKED_WITHIN: Duration = Duration::from_secs(60);
+/// Why the tabs ended with the browser.
+const CRASHED: &str = "The browser crashed. Choose a tab to open your tabs again.";
 /// The sides of a page, in CSS pixels, whatever the window's size.
 const SIDES: std::ops::RangeInclusive<f64> = 100.0..=4096.0;
 
@@ -101,7 +105,7 @@ impl Kept {
 
     /// Waits a moment for [`end_leftover`] to be through with it.
     async fn take_soon(dir: &Path) -> Option<Self> {
-        for _ in 0..20 {
+        for _ in 0..80 {
             if let Some(kept) = Self::take(dir) {
                 return Some(kept);
             }
@@ -170,6 +174,9 @@ enum Told {
     /// The workspace's id, and how to act in it for the person.
     Ready(String, Endpoint),
     Changed(Box<Frame>),
+    /// The tabs from the last time that have no page yet, by id, with where
+    /// they go. Comes before the list with them.
+    Unloaded(HashMap<String, String>),
     /// A tab, by id, set out for an address.
     Started(String, String),
     /// A command is through, with why it did not happen.
@@ -291,10 +298,22 @@ async fn send_off(
     }
 }
 
+/// A tab from the last time, open and without its page.
+struct Unloaded {
+    url: String,
+    /// The window sent it there.
+    asked: bool,
+}
+
 pub(super) struct OwnTabs {
     endpoint: Endpoint,
     tasks: tokio::runtime::Handle,
     frame: Frame,
+    /// The tabs of the last workspace, while there is no list of this one.
+    saved: Vec<TabRow>,
+    /// Which of them was on show.
+    saved_shown: usize,
+    unloaded: HashMap<String, Unloaded>,
     workspace: Option<Workspace>,
     /// `None` while no worker runs.
     asks: Option<mpsc::UnboundedSender<Ask>>,
@@ -339,7 +358,7 @@ pub(super) fn own_tabs(
             async {}
         })
         .detach();
-        OwnTabs {
+        let mut own = OwnTabs {
             // A token in the environment is for one agent's workspace.
             endpoint: Endpoint {
                 token: None,
@@ -348,6 +367,9 @@ pub(super) fn own_tabs(
             },
             tasks: tasks.clone(),
             frame: Frame::default(),
+            saved: Vec::new(),
+            saved_shown: 0,
+            unloaded: HashMap::new(),
             workspace: None,
             asks: None,
             opening: 0,
@@ -360,7 +382,9 @@ pub(super) fn own_tabs(
             error: None,
             files: cx.new(|_| Files::new(clast_browser_os::files::downloads_folder())),
             _listener: None,
-        }
+        };
+        own.read_saved();
+        own
     });
     cx.set_global(Shared(own.clone()));
     own
@@ -369,6 +393,69 @@ pub(super) fn own_tabs(
 impl OwnTabs {
     pub fn frame(&self) -> &Frame {
         &self.frame
+    }
+
+    /// The tabs to list: those of the last workspace until there is a new one.
+    pub fn rows(&self) -> &[TabRow] {
+        match self.saved.is_empty() {
+            true => self.frame.tabs(),
+            false => &self.saved,
+        }
+    }
+
+    fn read_saved(&mut self) {
+        let dir = self.endpoint.state_dir.as_deref();
+        let saved = dir.map(SavedTabs::read).unwrap_or_default();
+        self.saved_shown = saved.shown;
+        let tabs = saved.tabs.into_iter().enumerate();
+        self.saved = tabs.map(|(at, tab)| saved_row(at, tab)).collect();
+    }
+
+    fn saved_at(&self, tab: &Tab) -> Option<usize> {
+        self.saved.iter().position(|row| row.tab == *tab)
+    }
+
+    /// Whether `tab` is one of the last workspace.
+    pub fn is_saved(&self, tab: &Tab) -> bool {
+        self.saved_at(tab).is_some()
+    }
+
+    /// The one of them that was on show.
+    pub fn saved_on_show(&self) -> Option<&Tab> {
+        self.saved.get(self.saved_shown).map(|row| &row.tab)
+    }
+
+    /// Where a tab from the last time goes that has no page yet.
+    pub fn unloaded(&self, tab: &Tab) -> Option<&str> {
+        self.unloaded.get(&tab.0).map(|tab| tab.url.as_str())
+    }
+
+    /// Whether `tab` loads its page once it is on show.
+    pub fn sleeps(&self, tab: &Tab) -> bool {
+        self.is_saved(tab) || self.unloaded.get(&tab.0).is_some_and(|tab| !tab.asked)
+    }
+
+    /// Takes `tab` off the list of the last workspace.
+    fn forget_saved(&mut self, tab: &Tab) {
+        let (Some(at), Some(dir)) = (self.saved_at(tab), &self.endpoint.state_dir) else {
+            return;
+        };
+        // Another app that has these tabs open keeps its list.
+        if let Some(_kept) = Kept::take(dir) {
+            let mut saved = SavedTabs::read(dir);
+            if saved
+                .tabs
+                .get(at)
+                .is_some_and(|tab| tab.url == self.saved[at].url)
+            {
+                saved.tabs.remove(at);
+                saved.shown -= usize::from(saved.shown > at);
+                if let Err(error) = saved.write(dir) {
+                    self.error = Some(format!("Could not save the list of your tabs: {error}"));
+                }
+            }
+        }
+        self.read_saved();
     }
 
     pub fn files(&self) -> &Entity<Files> {
@@ -426,6 +513,11 @@ impl OwnTabs {
     /// Where `tab` is still on its way, for a window that shows it again, and
     /// whether it set out. If not, that ends: the window sends it there.
     pub fn take_back(&mut self, tab: &Tab) -> Option<(String, bool)> {
+        if let Some(sleeps) = self.unloaded.get_mut(&tab.0)
+            && !std::mem::replace(&mut sleeps.asked, true)
+        {
+            return Some((sleeps.url.clone(), false));
+        }
         let left = self.departures.get(&tab.0)?;
         let (url, going) = (left.url.clone(), left.going.load(Ordering::Relaxed));
         let ended = left.task.is_finished();
@@ -439,6 +531,9 @@ impl OwnTabs {
     pub fn end_departure(&mut self, tab: &Tab) {
         self.departures.remove(&tab.0);
         self.headings.remove(&tab.0);
+        if let Some(sleeps) = self.unloaded.get_mut(&tab.0) {
+            sleeps.asked = true;
+        }
     }
 
     /// Where the shown tab goes from the start page, while it loads.
@@ -490,8 +585,9 @@ impl OwnTabs {
     }
 
     /// Makes the workspace, unless there is one or it is on its way. It starts
-    /// the service, but no browser.
-    fn start(&mut self, cx: &mut Context<Self>) {
+    /// the service, and a browser only for the tabs of the last one. Of those
+    /// it shows the one at `shown`, or the one on show then.
+    fn start(&mut self, shown: Option<usize>, cx: &mut Context<Self>) {
         if self.asks.is_some() {
             return;
         }
@@ -503,7 +599,7 @@ impl OwnTabs {
         let endpoint = self.endpoint.clone();
         self.tasks.spawn(async move {
             let _running = running;
-            if let Err(why) = start(endpoint, asked, answered, &tell).await {
+            if let Err(why) = start(endpoint, shown, asked, answered, &tell).await {
                 tell.send(Told::Ended(why)).ok();
             }
         });
@@ -518,7 +614,7 @@ impl OwnTabs {
     }
 
     pub fn open(&mut self, cx: &mut Context<Self>) {
-        self.start(cx);
+        self.start(None, cx);
         self.error = None;
         self.opening += 1;
         self.ask(Ask::Tab(TabCommand::Open(None)), cx);
@@ -526,9 +622,19 @@ impl OwnTabs {
 
     pub fn control(&mut self, command: TabCommand, cx: &mut Context<Self>) {
         self.error = None;
-        if let TabCommand::Close(tab) = &command {
-            self.closing.insert(tab.0.clone());
-            self.end_departure(tab);
+        match &command {
+            TabCommand::Close(tab) if self.asks.is_none() => self.forget_saved(tab),
+            TabCommand::Close(tab) => {
+                self.closing.insert(tab.0.clone());
+                self.end_departure(tab);
+            }
+            TabCommand::Select(tab) if self.asks.is_none() => {
+                if let Some(at) = self.saved_at(tab) {
+                    self.start(Some(at), cx);
+                    return cx.notify();
+                }
+            }
+            _ => {}
         }
         self.ask(Ask::Tab(command), cx);
     }
@@ -547,7 +653,16 @@ impl OwnTabs {
     fn take(&mut self, told: Told, cx: &mut Context<Self>) {
         match told {
             Told::Ready(id, endpoint) => self.workspace = Some(Workspace { id, endpoint }),
+            Told::Unloaded(urls) => {
+                let asked = |id: &String| self.unloaded.get(id).is_some_and(|tab| tab.asked);
+                let tabs = urls.into_iter().map(|(id, url)| {
+                    let asked = asked(&id);
+                    (id, Unloaded { url, asked })
+                });
+                self.unloaded = tabs.collect();
+            }
             Told::Changed(frame) => {
+                self.saved.clear();
                 self.frame = *frame;
                 let tabs = self.frame.tabs();
                 let open = |id: &String| tabs.iter().any(|row| row.tab.0 == *id);
@@ -592,6 +707,8 @@ impl OwnTabs {
                 self.closing.clear();
                 self.departures.clear();
                 self.headings.clear();
+                self.unloaded.clear();
+                self.read_saved();
                 self.arrival = (std::mem::take(&mut self.opening) > 0).then_some(None);
                 if self.arrival.is_none() {
                     self.first_address = None;
@@ -606,6 +723,7 @@ impl OwnTabs {
 /// Starts the service if none runs, and then [`serve`]s.
 async fn start(
     endpoint: Endpoint,
+    shown: Option<usize>,
     asked: mpsc::UnboundedReceiver<Ask>,
     answered: mpsc::UnboundedReceiver<Answer>,
     tell: &mpsc::UnboundedSender<Told>,
@@ -618,13 +736,14 @@ async fn start(
                 .map_err(|error| failure(&error, &endpoint))?;
         }
     }
-    serve(endpoint, asked, answered, tell).await
+    serve(endpoint, shown, asked, answered, tell).await
 }
 
 /// Makes the workspace, carries out what the window asks and ends the
 /// workspace again, once the window's side is gone or the service is.
 async fn serve(
     endpoint: Endpoint,
+    shown: Option<usize>,
     asked: mpsc::UnboundedReceiver<Ask>,
     answered: mpsc::UnboundedReceiver<Answer>,
     tell: &mpsc::UnboundedSender<Told>,
@@ -649,17 +768,30 @@ async fn serve(
     let (hear, news) = mpsc::unbounded_channel();
     let hear = |news| drop(hear.send(news));
     tell.send(Told::Ready(own.id.clone(), person.clone())).ok();
+    // Without the lock they are another app's.
+    let dir = endpoint.state_dir.as_deref().filter(|_| kept.is_some());
+    let mut last = dir.map(SavedTabs::read).unwrap_or_default();
+    let mut saver = Saver::new(dir, last.clone());
+    last.shown = shown
+        .filter(|at| *at < last.tabs.len())
+        .unwrap_or(last.shown);
     let ran = tokio::select! {
         () = tell.closed() => Ok(()),
-        ran = run(&person, asked, news, tell) => ran,
+        ran = run(&person, last, &mut saver, asked, news, tell) => ran,
         never = files::relay(&person, &own.id, app, answered, hear) => match never {},
     };
+    // Otherwise the browser is gone, and its tabs come back.
+    if ran.is_ok() {
+        saver.finish();
+    }
     match &mut kept {
         Some(kept) => kept.end(&endpoint).await,
         None => drop(timeout(END_WITHIN, end(&endpoint, &own)).await),
     }
     ran.map_err(|error| match error {
-        ActionError::Sdk(Error::Protocol(why)) if why == SERVICE_STOPPED => why,
+        ActionError::Sdk(Error::Protocol(why)) if [SERVICE_STOPPED, CRASHED].contains(&&*why) => {
+            why
+        }
         ActionError::Sdk(error) => failure(&error, &endpoint),
         error => error.to_string(),
     })
@@ -704,8 +836,52 @@ async fn end(endpoint: &Endpoint, own: &SessionKey) -> Result<(), Error> {
     Ok(())
 }
 
+/// The row of a tab that is not open. No tab of a service has such an id.
+fn saved_row(at: usize, tab: SavedTab) -> TabRow {
+    let mut row = TabRow::new(saved_id(at));
+    (row.url, row.title) = (tab.url, tab.title);
+    row
+}
+
+fn saved_id(at: usize) -> Tab {
+    Tab(format!("saved-{at}"))
+}
+
+/// Opens the tabs of the last workspace again, without their pages. By id
+/// what each was, in the order of the list.
+async fn reopen(
+    session: &mut Session,
+    last: SavedTabs,
+) -> Result<Vec<(Tab, SavedTab)>, ActionError> {
+    let mut open: Vec<(Tab, SavedTab)> = Vec::with_capacity(last.tabs.len());
+    for saved in last.tabs {
+        act(session, &TabCommand::Open(None)).await?;
+        let row = session.frame().active().map(|row| row.tab.clone());
+        open.extend(row.map(|tab| (tab, saved)));
+    }
+    if let Some((tab, _)) = open.get(last.shown) {
+        act(session, &TabCommand::Select(tab.clone())).await?;
+    }
+    Ok(open)
+}
+
+/// `command` for the tab that opened for one of the list on disk.
+fn for_open(command: TabCommand, open: &[Tab]) -> TabCommand {
+    let of = |tab: Tab| {
+        let at = (0..open.len()).find(|at| saved_id(*at) == tab);
+        at.map_or(tab, |at| open[at].clone())
+    };
+    match command {
+        TabCommand::Select(tab) => TabCommand::Select(of(tab)),
+        TabCommand::Close(tab) => TabCommand::Close(of(tab)),
+        command => command,
+    }
+}
+
 async fn run(
     person: &Endpoint,
+    last: SavedTabs,
+    saver: &mut Saver,
     mut asked: mpsc::UnboundedReceiver<Ask>,
     mut news: mpsc::UnboundedReceiver<News>,
     tell: &mpsc::UnboundedSender<Told>,
@@ -716,19 +892,52 @@ async fn run(
     // Where each tab last set out for.
     let mut started = HashMap::new();
     let mut empty = EmptyTabs::default();
+    let open = reopen(&mut session, last).await?;
+    let ids: Vec<Tab> = open.iter().map(|(tab, _)| tab.clone()).collect();
+    let mut unloaded: HashMap<_, _> = open
+        .into_iter()
+        .map(|(tab, saved)| (tab.0, saved))
+        .collect();
+    let mut told_unloaded = 0;
     loop {
-        let frame = readable(session.frame(), &started);
+        let frame = session.frame();
+        unloaded.retain(|id, _| {
+            let row = frame.tabs().iter().find(|row| row.tab.0 == *id);
+            row.is_some_and(|row| row.url == "about:blank")
+        });
+        if told_unloaded != unloaded.len() {
+            told_unloaded = unloaded.len();
+            let urls = unloaded
+                .iter()
+                .map(|(id, tab)| (id.clone(), tab.url.clone()));
+            tell.send(Told::Unloaded(urls.collect())).ok();
+        }
+        let frame = readable(frame, &started, &unloaded);
+        saver.note(&frame, &started);
         if frame != shown {
             shown.clone_from(&frame);
             tell.send(Told::Changed(Box::new(frame))).ok();
         }
         tokio::select! {
+            () = saver.due() => match saver.gone() {
+                // The service hears of a browser's end from the next call that
+                // needs it, and says so in an event.
+                Some(tab) => match session.tabs.requests().tab_info(&tab).await {
+                    Ok(_) | Err(Error::Service(_)) => {}
+                    Err(error) => return Err(error.into()),
+                },
+                None => saver.write(),
+            },
             ask = asked.recv() => match ask {
                 None => return Ok(()),
                 Some(Ask::Discover) => session.refresh_dev_servers(),
                 Some(Ask::Tab(command)) => {
+                    let command = for_open(command, &ids);
                     let error = refusal(act(&mut session, &command).await)?;
-                    let frame = readable(session.frame(), &started);
+                    let frame = readable(session.frame(), &started, &unloaded);
+                    if let (TabCommand::Close(tab), None) = (&command, &error) {
+                        saver.close(&tab.0, &frame, &started);
+                    }
                     tell.send(Told::Changed(Box::new(frame))).ok();
                     tell.send(Told::Answered(command, error)).ok();
                 }
@@ -755,6 +964,10 @@ async fn run(
                     Event::TabClosed { tab } => {
                         started.remove(tab);
                         empty.openers.remove(tab);
+                        saver.left(tab);
+                    }
+                    Event::BrowserExited { crashed: true } if saver.has_tabs() => {
+                        return Err(ActionError::Sdk(Error::Protocol(CRASHED.into())));
                     }
                     _ => {}
                 }
@@ -923,10 +1136,20 @@ fn is_error_page(url: &str) -> bool {
 }
 
 /// `frame` with the address the person knows for a tab whose page did not
-/// load.
-fn readable(mut frame: Frame, started: &HashMap<String, String>) -> Frame {
+/// load, or not yet since the last time.
+fn readable(
+    mut frame: Frame,
+    started: &HashMap<String, String>,
+    unloaded: &HashMap<String, SavedTab>,
+) -> Frame {
     for row in frame.tabs.tabs_mut() {
-        if is_error_page(&row.url) {
+        if let Some(saved) = unloaded
+            .get(&row.tab.0)
+            .filter(|_| row.url == "about:blank")
+        {
+            row.url.clone_from(&saved.url);
+            row.title.clone_from(&saved.title);
+        } else if is_error_page(&row.url) {
             row.url = started.get(&row.tab.0).cloned().unwrap_or_default();
             row.title = "Page did not load".into();
             row.navigation_error = Some(row.title.clone());
@@ -1182,6 +1405,20 @@ impl OwnTabs {
         self.take(Told::Changed(Box::new(frame)), cx);
     }
 
+    /// The tabs of the last workspace are open again, the second one on show.
+    pub(super) fn reopens(&mut self, tabs: &[(&str, &str)], cx: &mut Context<Self>) {
+        let urls = tabs.iter().map(|(id, url)| ((*id).into(), (*url).into()));
+        self.take(Told::Ready("w9".into(), self.endpoint.clone()), cx);
+        self.take(Told::Unloaded(urls.collect()), cx);
+        let mut frame = Frame::default();
+        for (id, url) in tabs {
+            frame.opened(Tab((*id).into()));
+            frame.tabs.tab_mut(id).unwrap().url = (*url).into();
+        }
+        assert!(frame.tabs.select(&Tab(tabs[1].0.into())));
+        self.take(Told::Changed(Box::new(frame)), cx);
+    }
+
     pub(super) fn starts(&mut self, tab: &str, url: &str, cx: &mut Context<Self>) {
         self.take(Told::Started(tab.into(), url.into()), cx);
     }
@@ -1234,7 +1471,7 @@ pub(super) mod tests {
             frame.apply(&Event::UrlChanged { tab, url });
         }
         let started = HashMap::from([("t1".to_owned(), "https://nowhere.test/".to_owned())]);
-        let frame = readable(frame, &started);
+        let frame = readable(frame, &started, &HashMap::new());
         let shown = |at: usize| {
             (
                 frame.tabs()[at].url.as_str(),
@@ -1315,6 +1552,7 @@ pub(super) mod tests {
     mod live {
         use std::future::Future;
         use std::io::{BufRead as _, BufReader};
+        use std::sync::atomic::AtomicUsize;
         use std::sync::mpsc::{Receiver, channel};
 
         use clast_browser_kit::tab_control::sdk::Watched;
@@ -1339,7 +1577,7 @@ pub(super) mod tests {
                 let service = endpoint.clone();
                 let (answers, answered) = mpsc::unbounded_channel();
                 let running =
-                    tokio::spawn(async move { serve(service, asked, answered, &tell).await });
+                    tokio::spawn(async move { serve(service, None, asked, answered, &tell).await });
                 let Some(Told::Ready(id, endpoint)) = told.recv().await else {
                     panic!("no workspace");
                 };
@@ -1364,7 +1602,7 @@ pub(super) mod tests {
                             assert_eq!(error, None);
                             return frame.expect("the tabs before the answer");
                         }
-                        Told::Started(..) => {}
+                        Told::Started(..) | Told::Unloaded(_) => {}
                         Told::File(news) => panic!("{news:?}"),
                         Told::Ready(..) => panic!("another workspace"),
                         Told::Ended(why) => panic!("{why}"),
@@ -1524,6 +1762,169 @@ pub(super) mod tests {
             assert!(is_listed(&endpoint, &id).await, "the service still has it");
             end_leftover(endpoint.clone()).await;
             assert!(!is_listed(&endpoint, &id).await);
+        }
+
+        /// Three tabs with pages, the second one on show, once they are on
+        /// disk. The number of requests for a page since.
+        async fn three_tabs(worker: &mut Worker, dir: &Path) -> (Vec<String>, Arc<AtomicUsize>) {
+            let requests = Arc::<AtomicUsize>::default();
+            let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let base = format!("http://{}", server.local_addr().unwrap());
+            let count = requests.clone();
+            std::thread::spawn(move || {
+                for stream in server.incoming() {
+                    let mut stream = stream.unwrap();
+                    let mut line = String::new();
+                    BufReader::new(&stream).read_line(&mut line).ok();
+                    let path = line.split(' ').nth(1).unwrap_or_default().to_owned();
+                    if path.starts_with("/page") {
+                        count.fetch_add(1, Ordering::Relaxed);
+                    }
+                    let page = format!("<title>{path}</title>");
+                    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close";
+                    let length = page.len();
+                    write!(stream, "{head}\r\nContent-Length: {length}\r\n\r\n{page}").ok();
+                }
+            });
+            let urls: Vec<_> = (1..=3).map(|at| format!("{base}/page{at}")).collect();
+            let mut tabs = Vec::new();
+            for url in &urls {
+                let frame = worker.act(TabCommand::Open(None)).await;
+                let tab = frame.active().unwrap().tab.clone();
+                let go = TabCommand::Load(tab.clone(), Load::Address(url.clone()));
+                worker.act(go).await;
+                tabs.push(tab);
+            }
+            worker.act(TabCommand::Select(tabs[1].clone())).await;
+            saved(dir, |saved| {
+                let titled = saved.tabs.iter().all(|tab| tab.title.starts_with("/page"));
+                saved.tabs.len() == 3 && titled && saved.shown == 1
+            })
+            .await;
+            requests.store(0, Ordering::Relaxed);
+            (urls, requests)
+        }
+
+        /// Waits until the list on disk is as `like` says.
+        async fn saved(dir: &Path, like: impl Fn(&SavedTabs) -> bool) {
+            let is_so = async {
+                while !like(&SavedTabs::read(dir)) {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            };
+            let waited = timeout(Duration::from_secs(20), is_so).await;
+            waited.unwrap_or_else(|_| panic!("{:?}", SavedTabs::read(dir)));
+        }
+
+        /// The addresses of the tabs that a new worker has before anyone asks
+        /// it for one, and which of them is on show.
+        async fn reopened(worker: &mut Worker) -> (Frame, Vec<String>, usize) {
+            let told = async {
+                let mut unloaded = 0;
+                loop {
+                    match worker.told.recv().await.expect("the worker") {
+                        Told::Unloaded(urls) => unloaded = urls.len(),
+                        Told::Changed(frame) => return (*frame, unloaded),
+                        Told::Ended(why) => panic!("{why}"),
+                        _ => {}
+                    }
+                }
+            };
+            let (frame, unloaded) = timeout(Duration::from_secs(30), told).await.unwrap();
+            let urls: Vec<_> = frame.tabs().iter().map(|row| row.url.clone()).collect();
+            assert_eq!(unloaded, urls.len());
+            let active = frame.active().unwrap().tab.clone();
+            let shown = frame.tabs().iter().position(|row| row.tab == active);
+            (frame, urls, shown.unwrap())
+        }
+
+        #[tokio::test]
+        async fn the_next_app_has_the_tabs_of_the_last_one_and_loads_none_unseen() {
+            let (_daemon, endpoint) = daemon::start().await;
+            let dir = endpoint.state_dir.clone().unwrap();
+            let mut worker = Worker::start(&endpoint).await;
+            let (mut urls, requests) = three_tabs(&mut worker, &dir).await;
+            for crashed in [false, true] {
+                if crashed {
+                    worker.running.abort();
+                    worker.running.await.unwrap_err();
+                } else {
+                    drop(worker.told);
+                    worker.running.await.unwrap().unwrap();
+                }
+                worker = Worker::start(&endpoint).await;
+                let (frame, open, shown) = reopened(&mut worker).await;
+                assert_eq!((&open, shown), (&urls, 1), "crashed: {crashed}");
+                assert!(frame.tabs()[2].title.starts_with("/page"));
+                assert_eq!(requests.load(Ordering::Relaxed), 0);
+            }
+
+            // Its row can still be that of the list on disk.
+            worker.act(TabCommand::Close(saved_id(0))).await;
+            assert_eq!(SavedTabs::read(&dir).tabs.len(), 2, "at once");
+            worker.running.abort();
+            worker.running.await.unwrap_err();
+            urls.remove(0);
+            let mut worker = Worker::start(&endpoint).await;
+            let (frame, open, shown) = reopened(&mut worker).await;
+            assert_eq!((&open, shown), (&urls, 0));
+            let tab = frame.active().unwrap().tab.clone();
+            let go = TabCommand::Load(tab, Load::Address(urls[0].clone()));
+            worker.act(go).await;
+            let loaded = async {
+                loop {
+                    if let Some(Told::Unloaded(urls)) = worker.told.recv().await {
+                        return urls.into_values().collect::<Vec<_>>();
+                    }
+                }
+            };
+            let left = timeout(Duration::from_secs(10), loaded).await.unwrap();
+            assert_eq!(left, urls[1..]);
+            assert_eq!(requests.load(Ordering::Relaxed), 1);
+        }
+
+        #[tokio::test]
+        async fn the_tabs_outlast_a_service_that_stops() {
+            let (mut daemon, endpoint) = daemon::start().await;
+            let dir = endpoint.state_dir.clone().unwrap();
+            let mut worker = Worker::start(&endpoint).await;
+            let (urls, requests) = three_tabs(&mut worker, &dir).await;
+            let state = std::mem::replace(&mut daemon.1, tempfile::tempdir().unwrap());
+            // It ends Chromium in order, which closes every tab.
+            drop(daemon);
+            let ran = timeout(Duration::from_secs(20), worker.running).await;
+            assert!(ran.unwrap().unwrap().is_err());
+            assert_eq!(SavedTabs::read(&dir).tabs.len(), 3);
+            let (_daemon, endpoint) = daemon::start_in(daemon::build_daemon(), state).await;
+            let mut worker = Worker::start(&endpoint).await;
+            let (_, open, shown) = reopened(&mut worker).await;
+            assert_eq!((open, shown), (urls, 1));
+            assert_eq!(requests.load(Ordering::Relaxed), 0);
+        }
+
+        #[tokio::test]
+        async fn the_tabs_outlast_a_browser_that_ends() {
+            let (_daemon, endpoint) = daemon::start().await;
+            let dir = endpoint.state_dir.clone().unwrap();
+            for signal in ["-TERM", "-KILL"] {
+                std::fs::remove_file(dir.join("your-tabs.json")).ok();
+                let mut worker = Worker::start(&endpoint).await;
+                let (urls, _) = three_tabs(&mut worker, &dir).await;
+                let browser = format!("user-data-dir={}/your-tabs", dir.display());
+                let mut kill = std::process::Command::new("pkill");
+                let killed = kill.args([signal, "-f", "--", &browser]).status();
+                assert!(killed.unwrap().success(), "no browser");
+                if signal == "-KILL" {
+                    // No tab closed, so the next call finds out.
+                    worker.asks.send(Ask::Tab(TabCommand::Open(None))).unwrap();
+                }
+                let ran = timeout(Duration::from_secs(20), worker.running).await;
+                let why = ran.expect("the end of the tabs").unwrap().unwrap_err();
+                assert_eq!(why, CRASHED, "{signal}");
+                let saved = SavedTabs::read(&dir);
+                let saved: Vec<_> = saved.tabs.into_iter().map(|tab| tab.url).collect();
+                assert_eq!(saved, urls, "{signal}");
+            }
         }
 
         #[tokio::test]

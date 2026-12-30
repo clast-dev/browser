@@ -45,7 +45,7 @@ use crate::{TabCommand, TabRow};
 /// A narrower window has a rail for a sidebar.
 pub(super) const NARROW_BELOW: f32 = 640.;
 /// Longer page titles are cut in the window's title.
-const MAX_TITLE: usize = 80;
+pub(super) const MAX_TITLE: usize = 80;
 /// An address of an agent's tab that is longer shows cut off, and an edit of
 /// it starts empty.
 const MAX_ADDRESS: usize = 2048;
@@ -309,10 +309,12 @@ impl BrowserWindow {
             Showing::Home => true,
             Showing::Agent(_) => false,
             Showing::Own => {
-                self.wanted.is_none()
+                let own = self.own.read(cx);
+                // A closed tab opens behind it.
+                (self.wanted.as_ref()).is_none_or(|tab| own.is_saved(tab))
                     && (self.expecting
                         || self.shown.is_none()
-                        || self.own.read(cx).starts_blank() && self.leaving == Leaving::No)
+                        || own.starts_blank() && self.leaving == Leaving::No)
             }
         }
     }
@@ -470,7 +472,7 @@ impl BrowserWindow {
         let Target::OwnTab(tab) = target else {
             return false;
         };
-        let mut tabs = self.own.read(cx).frame().tabs().iter();
+        let mut tabs = self.own.read(cx).rows().iter();
         !tabs.any(|row| row.tab == *tab)
     }
 
@@ -572,7 +574,7 @@ impl BrowserWindow {
             let comes = own.error().is_none()
                 && !self.expecting
                 && active.is_none_or(|row| row.tab != *wanted)
-                && own.frame().tabs().iter().any(|row| row.tab == *wanted);
+                && own.rows().iter().any(|row| row.tab == *wanted);
             if comes {
                 cx.notify();
                 return;
@@ -774,6 +776,13 @@ impl BrowserWindow {
             self.focus_page(window, cx);
             return;
         }
+        // Its tab has nothing to reload yet.
+        let own = self.own.read(cx);
+        let unloaded = self.shown.as_ref().and_then(|tab| own.unloaded(tab));
+        let input = match (input, unloaded) {
+            (DriveInput::Reload, Some(url)) => DriveInput::Navigate { url: url.into() },
+            (input, _) => input,
+        };
         self.send_page(input, window, cx);
         self.focus_page(window, cx);
         self.at_home = self.shows_home(cx);
@@ -874,6 +883,9 @@ impl BrowserWindow {
             self.focus_page(window, cx);
             return;
         }
+        if self.own.read(cx).is_saved(tab) {
+            self.wanted = Some(tab.clone());
+        }
         let select = TabCommand::Select(tab.clone());
         self.own.update(cx, |own, cx| own.control(select, cx));
     }
@@ -890,6 +902,10 @@ impl BrowserWindow {
                 let target = Target::Tab(page.link.clone().into(), tab);
                 self.go_to(target, window, cx);
             }
+            return;
+        }
+        if let Some(tab) = self.own.read(cx).saved_on_show().cloned() {
+            self.go_to(Target::OwnTab(tab), window, cx);
             return;
         }
         if matches!(self.showing, Showing::Home) {
@@ -1385,13 +1401,13 @@ impl BrowserWindow {
     fn sync_sidebar(&self, narrow: bool, window: Pixels, cx: &mut Context<Self>) {
         let own = self.own.read(cx);
         let shown = self.wanted.as_ref().or(self.shown.as_ref());
-        let rows = own.frame().tabs().iter().map(|row| {
+        let rows = own.rows().iter().map(|row| {
             let active = !self.expecting && shown == Some(&row.tab);
             TabItem {
                 // The person has all of these, always.
                 held: false,
                 asks: self.files.read(cx).asks(&row.tab),
-                ..TabItem::of_window(row, None, false, active)
+                ..TabItem::of_window(row, None, own.sleeps(&row.tab), active)
             }
         });
         let rows = rows.collect();
@@ -1638,6 +1654,7 @@ mod tests {
     use super::super::files::News;
     use super::super::leave::CLOSED_MEANWHILE;
     use super::super::own::tests::Asked;
+    use super::super::saved_tabs::{SavedTab, SavedTabs};
     use super::super::screens::Screen;
     use super::super::session_tabs::SessionTab;
     use super::super::tests::{asked, empty_page, frame};
@@ -2360,6 +2377,104 @@ mod tests {
             own.read_with(window.cx, |own, _| own.first_address.clone()),
             None
         );
+    }
+
+    /// `urls` were open when the service stopped, the first one on show.
+    fn stopped<'a>(cx: &'a mut TestAppContext, urls: &[&str]) -> (Opened<'a>, Entity<OwnTabs>) {
+        let window = open(cx, urls);
+        let saved = SavedTabs {
+            tabs: (urls.iter())
+                .map(|url| SavedTab {
+                    url: (*url).into(),
+                    title: String::new(),
+                })
+                .collect(),
+            shown: 0,
+        };
+        saved.write(window.state.path()).unwrap();
+        let own = window.view.read_with(window.cx, |view, _| view.own.clone());
+        own.update(window.cx, |own, cx| own.stop(cx));
+        window.cx.run_until_parked();
+        (window, own)
+    }
+
+    fn row_urls(own: &Entity<OwnTabs>, window: &mut Opened) -> Vec<String> {
+        own.read_with(window.cx, |own, _| {
+            own.rows().iter().map(|row| row.url.clone()).collect()
+        })
+    }
+
+    #[gpui::test]
+    fn tabs_from_the_last_time_open_once_one_is_chosen(cx: &mut TestAppContext) {
+        let (mut window, own) = stopped(cx, &[ONE, TWO]);
+        assert_eq!(row_urls(&own, &mut window), [ONE, TWO]);
+        assert!(window.shows_home() && !window.has_page());
+        let started = |window: &mut Opened| own.read_with(window.cx, |own, _| own.is_started());
+        assert!(!started(&mut window), "nothing starts by itself");
+        // The row under the pointer is that of the second tab.
+        let row = window.cx.debug_bounds("tab-label").unwrap().center();
+        window.cx.simulate_click(row, Modifiers::none());
+        window.cx.run_until_parked();
+        assert!(started(&mut window));
+        assert!(window.shows_home(), "until they are open");
+
+        let tabs = [("t0", ONE), ("t1", TWO)];
+        own.update(window.cx, |own, cx| own.reopens(&tabs, cx));
+        window.cx.run_until_parked();
+        assert!(!window.shows_home() && window.page_has_keys());
+        assert_eq!((window.address(), window.loads()), (TWO.into(), 1));
+        let sleeps = |window: &mut Opened, id: &str| {
+            own.read_with(window.cx, |own, _| own.sleeps(&Tab(id.into())))
+        };
+        assert!(sleeps(&mut window, "t0") && !sleeps(&mut window, "t1"));
+
+        // A reload before there is a page goes to its address.
+        let mut sent = window.page_commands();
+        window.cx.simulate_keystrokes("f5");
+        assert_eq!(sent_to(&mut sent), [navigate(TWO)]);
+
+        let select = |window: &mut Opened, id: &str| {
+            window.change(|frame| assert!(frame.tabs.select(&Tab(id.into()))));
+        };
+        select(&mut window, "t0");
+        assert_eq!((window.address(), window.loads()), (ONE.into(), 1));
+        assert!(!sleeps(&mut window, "t0"));
+    }
+
+    #[gpui::test]
+    fn ctrl_tab_goes_to_the_tab_shown_last_time(cx: &mut TestAppContext) {
+        let (window, own) = stopped(cx, &[ONE, TWO]);
+        window.cx.simulate_keystrokes("ctrl-tab");
+        assert!(own.read_with(window.cx, |own, _| own.is_started()));
+        let wanted = (window.view).read_with(window.cx, |view, _| view.wanted.clone());
+        let last = own.read_with(window.cx, |own, _| own.saved_on_show().cloned());
+        assert!(wanted.is_some() && wanted == last);
+    }
+
+    #[gpui::test]
+    fn a_new_tab_opens_beside_those_from_the_last_time(cx: &mut TestAppContext) {
+        let (mut window, own) = stopped(cx, &[ONE, TWO]);
+        window.cx.simulate_keystrokes("ctrl-t");
+        assert!(own.read_with(window.cx, |own, _| own.is_started() && own.is_opening()));
+        let tabs = [("t0", ONE), ("t1", TWO)];
+        own.update(window.cx, |own, cx| own.reopens(&tabs, cx));
+        window.cx.run_until_parked();
+        assert!(window.shows_home() && !window.has_page(), "for the new one");
+        window.open_arrives("t2");
+        assert!(window.shows_home());
+        assert!(own.read_with(window.cx, |own, _| own.sleeps(&Tab("t1".into()))));
+    }
+
+    #[gpui::test]
+    fn a_tab_from_the_last_time_closes_without_a_start(cx: &mut TestAppContext) {
+        let (mut window, own) = stopped(cx, &[ONE, TWO]);
+        let first = own.read_with(window.cx, |own, _| own.saved_on_show().cloned());
+        (window.view).update_in(window.cx, |view, window, cx| {
+            view.close_tab(&first.unwrap(), window, cx);
+        });
+        assert_eq!(row_urls(&own, &mut window), [TWO]);
+        assert_eq!(SavedTabs::read(window.state.path()).tabs.len(), 1);
+        assert!(!own.read_with(window.cx, |own, _| own.is_started()));
     }
 
     #[gpui::test]

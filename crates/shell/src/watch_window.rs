@@ -44,6 +44,7 @@ mod leave;
 mod notes;
 mod own;
 mod popup;
+mod saved_tabs;
 mod screens;
 #[cfg(all(test, target_os = "linux"))]
 mod servers_tests;
