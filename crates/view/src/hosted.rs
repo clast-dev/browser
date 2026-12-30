@@ -84,7 +84,11 @@ struct TabQueue {
 impl TabQueue {
     fn push(&mut self, work: ViewWork) {
         let work = match work {
-            ViewWork::Call(call) if matches!(call.call, HostOp::CloseTab) && !call.expired() => {
+            ViewWork::Call(call)
+                if matches!(call.call, HostOp::CloseTab)
+                    && !call.expired()
+                    && !self.pending.iter().any(opens) =>
+            {
                 if let Some(close) = self.close.take() {
                     match close.send(call) {
                         Ok(()) => return,
@@ -110,17 +114,26 @@ impl TabQueue {
     }
 
     /// Takes out the close that waits, for the load or open that starts now.
+    /// One behind an open is for the view that the open makes.
     fn waiting_close(&mut self) -> Option<HostCall> {
         let closes = |work: &ViewWork| match work {
             ViewWork::Call(call) => matches!(call.call, HostOp::CloseTab) && !call.expired(),
             _ => false,
         };
-        let at = self.pending.iter().position(closes)?;
+        let mut waiting = self.pending.iter();
+        let at = waiting.position(|work| closes(work) || opens(work))?;
+        if opens(&self.pending[at]) {
+            return None;
+        }
         match self.pending.remove(at)? {
             ViewWork::Call(call) => Some(call),
             _ => None,
         }
     }
+}
+
+fn opens(work: &ViewWork) -> bool {
+    matches!(work, ViewWork::Call(call) if matches!(call.call, HostOp::OpenTab { .. }))
 }
 
 /// The close of a tab, for a call that can take as long as a page loads. It
@@ -2315,6 +2328,46 @@ mod tests {
             .await
             .expect("Stop blocked publication of the completed load")
             .unwrap();
+    }
+
+    #[test]
+    fn a_close_ends_the_load_that_runs_but_not_ahead_of_an_open() {
+        let call = |id, remaining_ms, call| {
+            ViewWork::Call(HostCall {
+                id,
+                tab: "t1".into(),
+                revision: None,
+                deadline_unix_ms: u64::MAX,
+                remaining_ms,
+                received: std::time::Instant::now(),
+                deadline_mono_ms: None,
+                grant: None,
+                call,
+            })
+        };
+        let loading = || {
+            let (ends, comes) = oneshot::channel();
+            let queue = TabQueue {
+                close: Some(ends),
+                ..TabQueue::default()
+            };
+            (queue, comes)
+        };
+        let (mut queue, mut comes) = loading();
+        queue.push(call(1, 0, HostOp::CloseTab));
+        assert!(comes.try_recv().is_err(), "it came too late");
+        queue.push(call(2, 60_000, HostOp::Console));
+        queue.push(call(3, 60_000, HostOp::CloseTab));
+        assert_eq!(comes.try_recv().unwrap().id, 3);
+
+        // The open would make a view after the tab closed.
+        let (mut queue, mut comes) = loading();
+        queue.push(call(1, 60_000, HostOp::OpenTab { url: None }));
+        queue.push(call(2, 60_000, HostOp::CloseTab));
+        assert!(comes.try_recv().is_err(), "it went ahead of the open");
+        assert!(queue.waiting_close().is_none());
+        queue.pending.pop_front();
+        assert_eq!(queue.waiting_close().unwrap().id, 2);
     }
 
     #[test]

@@ -1101,7 +1101,13 @@ impl Shared {
             return false;
         };
         // Sent beside the open it ends, and whoever holds the tab.
-        st.send_at_once(close.id).waiter = Waiter::Cleanup;
+        let close = st.send_at_once(close.id);
+        close.waiter = Waiter::Cleanup;
+        // Never too late for the host: nobody asks again, and its loss takes
+        // the view along.
+        if let Some(call) = &mut close.outgoing {
+            call.expires += Duration::from_secs(24 * 60 * 60);
+        }
         true
     }
 
@@ -1992,7 +1998,8 @@ impl Shared {
     /// stop waits here until the host is done with the tab's earlier calls,
     /// and the tab's later calls wait behind it. The close of an open that was
     /// cut off, or that gives a tab its lost view, waits for nothing: it ends
-    /// the call the others wait for.
+    /// the call the others wait for. So does each close at a host that ends
+    /// loads for it.
     fn take_due(&self, waiting: &mut VecDeque<u64>, generation: u64) -> Option<OutgoingCall> {
         let mut st = self.lock();
         let st = &mut *st;
@@ -2009,7 +2016,9 @@ impl Shared {
             };
             let unopened = || (st.tabs.iter()).any(|(id, tab)| id.0 == call.tab && tab.unopened);
             let ends_open = matches!(call.call, wire::HostOp::CloseTab)
-                && (pending.is_some_and(|p| matches!(p.waiter, Waiter::Cleanup)) || unopened());
+                && (host.close_ends_load
+                    || pending.is_some_and(|p| matches!(p.waiter, Waiter::Cleanup))
+                    || unopened());
             if let Some(running) = &host.running
                 && !ends_open
                 && (busy.contains(&*call.tab)
@@ -3868,7 +3877,7 @@ mod tests {
     /// #867: such a host ends the open for the close.
     #[tokio::test]
     async fn an_open_cut_off_at_a_host_whose_close_ends_it_has_its_tab_closed() {
-        let ctx = Arc::new(HostedContext::new(Timing::default()));
+        let ctx = Arc::new(HostedContext::new(timing(300, 5_000)));
         let names = ["open", "close_ends_load"].map(String::from);
         let mut host = ctx.attach("webkit", &names).unwrap();
         let opening = tokio::spawn({
@@ -3879,6 +3888,8 @@ mod tests {
         opening.abort();
         assert!(opening.await.unwrap_err().is_cancelled());
         assert!(ctx.list_tabs().await.unwrap().is_empty());
+        // The writer was at another line for longer than calls may take.
+        tokio::time::sleep(Duration::from_millis(400)).await;
         let (close, op) = written(&mut host).await.expect("no close came");
         assert_eq!(op, wire::HostOp::CloseTab);
         host.reply(close, 0, done());

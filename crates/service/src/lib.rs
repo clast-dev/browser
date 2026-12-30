@@ -5231,8 +5231,9 @@ impl Service {
         let failed = match ran.failed {
             Some((step, failure)) => {
                 let mut error = self.failed(Some(&shown), failure).await;
-                // The tab was there when the workflow began.
-                if error.code == ErrorCode::UnknownTab {
+                if error.code == ErrorCode::UnknownTab
+                    && lock(&entry.tabs).reason(&client).is_some()
+                {
                     error.message = held::TAB_CLOSED.into();
                 }
                 Some(FailedStep { step, error })
