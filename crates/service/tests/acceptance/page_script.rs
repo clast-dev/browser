@@ -503,6 +503,7 @@ async fn page_script_in_flight_is_interrupted_by_takeover() {
     assert_eq!(stopped.code(), Some(ErrorCode::UnderHumanControl));
     // A pick stops a script too, and has no hand-back.
     assert!(!stopped.to_string().contains("handed_back"), "{stopped}");
+    assert!(stopped.to_string().contains("run in part"), "{stopped}");
     host.browser().hand_back(&tab).await.unwrap();
     assert_eq!(
         agent

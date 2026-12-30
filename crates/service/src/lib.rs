@@ -931,8 +931,9 @@ impl<C> WorkspaceEntry<C> {
     /// Fails under the tab's gate when another connection holds the tab, or
     /// had it while the running call waited.
     fn check_lease(&self, conn: u64, tab: &str) -> Result<(), ErrorBody> {
-        self.leases.check(conn, tab)?;
-        clast_browser_engine::may_start().map_err(error)
+        // First: it notes on the receipt that the call did not start.
+        clast_browser_engine::may_start().map_err(error)?;
+        self.leases.check(conn, tab)
     }
 
     /// Fails when `conn`'s input to `tab` is refused before dispatch: a

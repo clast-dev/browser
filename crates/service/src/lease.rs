@@ -225,8 +225,9 @@ pub(crate) fn interrupted(tab: &str) -> ErrorBody {
     ErrorBody {
         code: ErrorCode::UnderHumanControl,
         message: format!(
-            "a person's takeover or pick on tab {tab} stopped this call; take \
-             a new snapshot before you send it again"
+            "a person's takeover or pick on tab {tab} stopped this call, which \
+             may have run in part; take a new snapshot and check what it did \
+             before you send it again"
         ),
     }
 }
