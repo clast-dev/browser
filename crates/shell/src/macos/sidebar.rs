@@ -322,7 +322,9 @@ impl Shell {
         };
         match action {
             TabAction::Select => {
-                self.control(&kind, TabCommand::Select(tab.clone()), window, cx);
+                if self.control(&kind, TabCommand::Select(tab.clone()), window, cx) {
+                    self.leave_history(window, cx);
+                }
             }
             TabAction::Close(click) => {
                 if kind == Kind::Window {
