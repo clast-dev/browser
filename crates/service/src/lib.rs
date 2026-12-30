@@ -2102,14 +2102,6 @@ impl Service {
         tab: &str,
     ) -> Result<Watching<Ctx<DynContext>>, ErrorBody> {
         let entry = self.find_session(session).await?;
-        entry.has_browser()?;
-        // Without a host now, the first frame waits for one below.
-        if entry.hosted.is_some() && !self.caps(&entry).contains(&Capability::Drive) {
-            return Err(err(
-                ErrorCode::Unsupported,
-                "a hosted session's tabs are already visible in its app",
-            ));
-        }
         entry.watchers.fetch_add(1, Ordering::Relaxed);
         let mut watching = Watching {
             entry,
@@ -2125,6 +2117,14 @@ impl Service {
         // A Firefox that dies here is known to be gone only a moment later.
         let no_host = || self.declares(&watching.entry).is_err();
         let first = loop {
+            // Asked again after each wait: another host can have come.
+            let entry = &watching.entry;
+            if entry.hosted.is_some() && !self.caps(entry).contains(&Capability::Drive) {
+                return Err(err(
+                    ErrorCode::Unsupported,
+                    "a hosted session's tabs are already visible in its app",
+                ));
+            }
             match self.watch_frame(&watching, conn).await {
                 Err(e)
                     if e.code == ErrorCode::Engine
