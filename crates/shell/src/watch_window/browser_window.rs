@@ -102,6 +102,9 @@ pub(super) struct BrowserWindow {
     /// The address of the agent's tab that the field has, and whether the
     /// person can change it.
     agent_address: Option<(String, bool)>,
+    /// F6 went from the address to a card, and what was typed for an agent's
+    /// page waits for the way back.
+    address_waits: bool,
     /// Why what the person entered went nowhere.
     error: Option<SharedString>,
     /// The text that error is about.
@@ -190,9 +193,10 @@ impl BrowserWindow {
                 if !window.is_window_active() {
                     return;
                 }
+                view.address_waits = view.agent().is_some() && view.card_has_keys(window, cx);
                 match view.agent() {
-                    Some(_) => view.restore_address(window, cx),
-                    None => (view.address).update(cx, |address, cx| address.settle(window, cx)),
+                    Some(_) if !view.address_waits => view.restore_address(window, cx),
+                    _ => (view.address).update(cx, |address, cx| address.settle(window, cx)),
                 }
             }),
             cx.observe_in(&input, window, |view, _, window, cx| {
@@ -224,6 +228,9 @@ impl BrowserWindow {
             // What had the keys is gone, as a button after its last use. They
             // stay as near as they can.
             cx.on_focus_lost(window, |view, window, cx| {
+                if view.leave_card(window, cx) {
+                    return;
+                }
                 let near = window.focus_lost_restore_target(cx);
                 match near.filter(|near| *near != view.focus) {
                     Some(near) => near.focus(window, cx),
@@ -260,6 +267,7 @@ impl BrowserWindow {
             leaving: Leaving::No,
             at_home: true,
             agent_address: None,
+            address_waits: false,
             error: None,
             refused: SharedString::default(),
             area: Rc::default(),
@@ -1294,26 +1302,44 @@ impl BrowserWindow {
         if event.keystroke.key != "f6" || event.keystroke.modifiers.modified() {
             return false;
         }
-        let files = match &self.showing {
-            Showing::Home => None,
-            Showing::Own => Some(self.files.clone()),
-            Showing::Agent(page) => page.read(cx).files_card(cx),
-        };
-        let Some(files) = files.filter(|files| files.read(cx).has_card()) else {
+        let card = |files: &&Entity<Files>| files.read(cx).has_card();
+        let Some(files) = self.cards(cx).iter().find(card).cloned() else {
             return false;
         };
         if event.is_held {
             return true;
         }
-        if !files.read(cx).has_keys(window) {
+        if !self.card_has_keys(window, cx) {
             if let Some(page) = self.typed_page().cloned() {
                 page.update(cx, |page, cx| page.lend_keys(cx));
             }
             files.update(cx, |files, cx| files.take_keys(window, cx));
-        } else if !files.update(cx, |files, cx| files.give_back(window, cx)) {
+        } else if !self.leave_card(window, cx) {
             self.focus_page(window, cx);
         }
         true
+    }
+
+    /// Whose questions the window can show a card of.
+    fn cards<'a>(&'a self, cx: &'a gpui::App) -> &'a [Entity<Files>] {
+        match &self.showing {
+            Showing::Home => &[],
+            Showing::Own => std::slice::from_ref(&self.files),
+            Showing::Agent(page) => &page.read(cx).files,
+        }
+    }
+
+    fn card_has_keys(&self, window: &Window, cx: &gpui::App) -> bool {
+        let mut cards = self.cards(cx).iter();
+        cards.any(|files| files.read(cx).has_keys(window))
+    }
+
+    /// Gives the keys back to what had them before F6. `false` if the card does
+    /// not have them from there.
+    fn leave_card(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let cards = self.cards(cx).to_vec();
+        let mut cards = cards.iter();
+        cards.any(|files| files.update(cx, |files, cx| files.give_back(window, cx)))
     }
 
     fn key_in_page(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -1621,6 +1647,12 @@ impl Render for BrowserWindow {
         let narrow = width < theme::ui(NARROW_BELOW);
         let sidebar = PageSidebar::width(narrow);
         self.draw_composition(window, cx);
+        if self.address_waits && !self.card_has_keys(window, cx) {
+            self.address_waits = false;
+            if self.agent().is_some() && !self.address.read(cx).has_focus(window, cx) {
+                self.restore_address(window, cx);
+            }
+        }
         if let Some(page) = self.agent() {
             let link = &page.read(cx).link;
             let server = link.server.as_ref().map(|on| on.id);
@@ -2967,6 +2999,12 @@ mod tests {
         fn card_has_keys(&mut self, files: &Entity<Files>) -> bool {
             files.update_in(self.cx, |files, window, _| files.has_keys(window))
         }
+
+        fn address_has_keys(&mut self) -> bool {
+            self.view.update_in(self.cx, |view, window, cx| {
+                view.address.read(cx).has_focus(window, cx)
+            })
+        }
     }
 
     /// The keys the page was sent.
@@ -3048,7 +3086,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn an_answer_leaves_what_the_person_types_in_the_address(cx: &mut TestAppContext) {
+    fn the_address_has_the_keys_again_after_a_card(cx: &mut TestAppContext) {
         let mut window = open(cx, &[ONE]);
         window.activate();
         let files = window
@@ -3056,15 +3094,103 @@ mod tests {
             .read_with(window.cx, |view, _| view.files.clone());
         let (answers, mut answered) = mpsc::unbounded_channel();
         files.update(window.cx, |files, _| files.answer_to(answers));
-        window.hear(&files, asks_to_save(1, "t0"));
         window.enter("two");
+
+        window.hear(&files, asks_to_save(1, "t0"));
         press_keys(window.cx, "f6 enter");
         assert_eq!(answered.try_recv(), Ok((1, AppAnswer::Refuse)));
+        assert!(window.address_has_keys(), "after an answer");
+
+        window.hear(&files, asks_to_save(2, "t0"));
+        press_keys(window.cx, "f6");
+        assert!(window.card_has_keys(&files));
+        let end = AppRequestEnd::Timeout;
+        window.hear(&files, News::Ended { request: 2, end });
+        assert!(
+            window.address_has_keys(),
+            "after a question nobody answered"
+        );
+
+        window.hear(&files, asks_to_save(3, "t0"));
+        press_keys(window.cx, "f6 tab enter");
+        assert!(window.address_has_keys(), "the system's dialog is up");
+        window.cx.simulate_new_path_selection(|_| None);
+        window.cx.run_until_parked();
+        assert!(window.address_has_keys(), "after it");
         assert_eq!(window.address(), "two");
-        let typing = window.view.update_in(window.cx, |view, window, cx| {
-            view.address.read(cx).has_focus(window, cx)
-        });
-        assert!(typing);
+        assert!(answered.try_recv().is_err());
+    }
+
+    #[gpui::test]
+    fn keys_alone_open_the_dialog_for_a_file_field(cx: &mut TestAppContext) {
+        let mut window = open(cx, &[ONE, TWO]);
+        window.activate();
+        own_page(&mut window);
+        let files = window
+            .view
+            .read_with(window.cx, |view, _| view.files.clone());
+        let want = AppWant::Files { multiple: false };
+        let news = News::Asked {
+            request: 1,
+            tab: Tab("t1".into()),
+            origin: TWO.into(),
+            want,
+            by_person: true,
+        };
+        window.hear(&files, news);
+        assert!(!window.cx.did_prompt_for_paths(), "it is another tab's");
+        press_keys(window.cx, "f6 tab enter");
+        assert!(window.cx.did_prompt_for_paths());
+    }
+
+    #[gpui::test]
+    fn a_key_held_since_the_page_had_it_is_no_answer(cx: &mut TestAppContext) {
+        let mut window = open(cx, &[ONE]);
+        window.activate();
+        own_page(&mut window);
+        let files = window
+            .view
+            .read_with(window.cx, |view, _| view.files.clone());
+        let (answers, mut answered) = mpsc::unbounded_channel();
+        files.update(window.cx, |files, _| files.answer_to(answers));
+        window.hear(&files, asks_to_save(1, "t0"));
+        press_keys(window.cx, "f6");
+        for key in ["enter", "space"] {
+            window.cx.simulate_event(KeyDownEvent {
+                keystroke: stroke(key),
+                is_held: true,
+                prefer_character_input: false,
+            });
+            window.cx.simulate_event(KeyUpEvent {
+                keystroke: stroke(key),
+            });
+            assert!(answered.try_recv().is_err(), "{key}");
+        }
+        press_keys(window.cx, "space");
+        assert_eq!(answered.try_recv(), Ok((1, AppAnswer::Refuse)));
+    }
+
+    #[gpui::test]
+    fn an_address_typed_for_an_agents_tab_waits_for_a_card(cx: &mut TestAppContext) {
+        let mut window = open(cx, &[ONE]);
+        window.activate();
+        let page = window.watch("t1");
+        let _line = window.drive(&page, "http://agent.test/");
+        let files = page.read_with(window.cx, |page, _| page.files[0].clone());
+        window.hear(&files, asks_to_save(1, "t1"));
+        window.enter("two");
+        press_keys(window.cx, "f6");
+        assert!(window.card_has_keys(&files));
+        assert_eq!(window.address(), "two");
+        press_keys(window.cx, "f6");
+        assert!(window.address_has_keys());
+        assert_eq!(window.address(), "two");
+
+        // To the page it goes no more than after any other way there.
+        press_keys(window.cx, "f6");
+        page.update_in(window.cx, |page, window, cx| page.focus.focus(window, cx));
+        window.cx.run_until_parked();
+        assert_eq!(window.address(), "http://agent.test/");
     }
 
     #[gpui::test]

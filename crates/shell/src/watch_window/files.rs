@@ -386,10 +386,9 @@ pub(super) struct Files {
     /// The focus of the card's buttons, from the first one on. Another item
     /// gets others: a key for one never presses a button of the next.
     stops: [FocusHandle; 3],
-    /// What had the keys before F6 gave them to the card.
-    came_from: Option<FocusHandle>,
-    /// How high the card can be, as last drawn.
-    room: Pixels,
+    /// What had the keys before F6 gave them to the card, and the buttons that
+    /// got them.
+    came_from: Option<(FocusHandle, [FocusHandle; 3])>,
 }
 
 fn new_stops(cx: &App) -> [FocusHandle; 3] {
@@ -413,7 +412,6 @@ impl Files {
             pressed: None,
             stops: new_stops(cx),
             came_from: None,
-            room: Pixels::MAX,
         }
     }
 
@@ -462,22 +460,26 @@ impl Files {
         self.front().is_some()
     }
 
-    /// Whether one of the card's buttons has the keys.
+    /// Whether one of the card's buttons has the keys, or had them until its
+    /// question went.
     pub fn has_keys(&self, window: &Window) -> bool {
-        self.stops.iter().any(|stop| stop.is_focused(window))
+        let before = self.came_from.iter().flat_map(|(_, stops)| stops);
+        (self.stops.iter().chain(before)).any(|stop| stop.is_focused(window))
     }
 
     /// Gives the keys to the card's first button.
     pub fn take_keys(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.came_from = window.focused(cx);
+        let before = window.focused(cx);
+        self.came_from = before.map(|before| (before, self.stops.clone()));
         self.stops[0].focus(window, cx);
     }
 
     /// Gives the keys back to what had them before [`Self::take_keys`]. `false`
     /// if the card does not have them from there.
     pub fn give_back(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let before = self.came_from.take().filter(|_| self.has_keys(window));
-        if let Some(before) = &before {
+        let has_keys = self.has_keys(window);
+        let before = self.came_from.take().filter(|_| has_keys);
+        if let Some((before, _)) = &before {
             before.focus(window, cx);
         }
         before.is_some()
@@ -923,7 +925,6 @@ impl Files {
         chosen: Option<Option<T>>,
         cx: &mut Context<Self>,
     ) -> Option<T> {
-        cx.emit(Answered);
         cx.notify();
         let at = self.at(id)?;
         match (&self.items[at].state, chosen) {
@@ -1029,14 +1030,16 @@ impl Render for Files {
             .items_start()
             .text_color(theme::FG)
             .text_size(theme::ui(theme::TEXT_SM));
-        let files = cx.entity();
+        // How high the card can be, as last drawn.
+        let room = window.use_keyed_state("file-room", cx, |_, _| Pixels::MAX);
+        let low = *room.read(cx) < theme::ui(LOW_BELOW);
         let measured = canvas(
             move |bounds, window, cx| {
-                let room = bounds.size.height;
-                if files.read(cx).room != room {
+                let height = bounds.size.height;
+                if *room.read(cx) != height {
                     window.defer(cx, move |_, cx| {
-                        files.update(cx, |files, cx| {
-                            files.room = room;
+                        room.update(cx, |room, cx| {
+                            *room = height;
                             cx.notify();
                         });
                     });
@@ -1072,8 +1075,7 @@ impl Render for Files {
             true => "F6 to go back",
             false => "F6 to answer",
         };
-        let low = question && self.room < theme::ui(LOW_BELOW);
-        let icon = match low {
+        let icon = match question && low {
             true => div()
                 .debug_selector(|| "file-keys".into())
                 .flex_none()
@@ -1133,6 +1135,12 @@ impl Render for Files {
             .role(Role::Alert)
             .aria_label(label)
             .occlude()
+            // One held since the page had the keys is no answer.
+            .capture_key_down(|event, _, cx| {
+                if event.is_held && matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                    cx.stop_propagation();
+                }
+            })
             .capture_any_mouse_down(cx.listener(|files, _, _, cx| {
                 files.pressed = Some(cx.background_executor().now());
             }))
