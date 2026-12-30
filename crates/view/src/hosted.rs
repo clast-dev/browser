@@ -77,11 +77,27 @@ struct TabQueue {
     pending: VecDeque<ViewWork>,
     /// Stop and its traffic point can run while a load is held.
     during_load: Option<mpsc::UnboundedSender<HostCall>>,
+    /// The tab's close ends a load or open under way ([`Close`]).
+    close: Option<oneshot::Sender<HostCall>>,
 }
 
 impl TabQueue {
     fn push(&mut self, work: ViewWork) {
         let work = match work {
+            ViewWork::Call(call)
+                if matches!(call.call, HostOp::CloseTab)
+                    && !call.expired()
+                    && !self.pending.iter().any(opens) =>
+            {
+                if let Some(close) = self.close.take() {
+                    match close.send(call) {
+                        Ok(()) => return,
+                        Err(call) => ViewWork::Call(call),
+                    }
+                } else {
+                    ViewWork::Call(call)
+                }
+            }
             ViewWork::Call(call) if matches!(call.call, HostOp::Stop | HostOp::TrafficPoint) => {
                 if let Some(during_load) = &self.during_load {
                     match during_load.send(call) {
@@ -95,6 +111,73 @@ impl TabQueue {
             work => work,
         };
         self.pending.push_back(work);
+    }
+
+    /// Takes out the close that waits, for the load or open that starts now.
+    /// One behind an open is for the view that the open makes.
+    fn waiting_close(&mut self) -> Option<HostCall> {
+        let closes = |work: &ViewWork| match work {
+            ViewWork::Call(call) => matches!(call.call, HostOp::CloseTab) && !call.expired(),
+            _ => false,
+        };
+        let mut waiting = self.pending.iter();
+        let at = waiting.position(|work| closes(work) || opens(work))?;
+        if opens(&self.pending[at]) {
+            return None;
+        }
+        match self.pending.remove(at)? {
+            ViewWork::Call(call) => Some(call),
+            _ => None,
+        }
+    }
+}
+
+fn opens(work: &ViewWork) -> bool {
+    matches!(work, ViewWork::Call(call) if matches!(call.call, HostOp::OpenTab { .. }))
+}
+
+/// The close of a tab, for a call that can take as long as a page loads. It
+/// ends that call: a server that never answers would hold it up otherwise.
+#[derive(Default)]
+struct Close {
+    comes: Option<oneshot::Receiver<HostCall>>,
+    /// The close that ended the call, still to be answered.
+    came: Option<HostCall>,
+}
+
+impl Close {
+    /// Runs `load` until the close comes.
+    async fn ends<T>(
+        &mut self,
+        load: impl Future<Output = clast_browser_engine::Result<T>>,
+    ) -> clast_browser_engine::Result<T> {
+        tokio::select! {
+            biased;
+            () = self.comes() => Err(EngineError::NavigationFailed("load stopped".into())),
+            loaded = load => loaded,
+        }
+    }
+
+    async fn comes(&mut self) {
+        if let Some(comes) = &mut self.comes {
+            let call = comes.await;
+            self.comes = None;
+            if let Ok(call) = call {
+                self.came = Some(call);
+                return;
+            }
+        }
+        std::future::pending().await
+    }
+
+    /// The close that nothing answered yet. None can come after this.
+    fn unanswered(mut self) -> Option<HostCall> {
+        let comes = self.comes.as_mut();
+        self.came.take().or_else(|| {
+            let comes = comes?;
+            comes.close();
+            comes.try_recv().ok()
+        })
     }
 }
 
@@ -649,21 +732,18 @@ impl HostedViews {
                     result?;
                     let queue = queues.get_mut(&tab).unwrap();
                     if let Some(work) = queue.pending.pop_front() {
-                        queue.during_load = self.start(&mut running, &sender, tab, work);
+                        self.start(&mut running, &sender, queue, work);
                     } else {
                         queues.remove(&tab);
                     }
                     continue;
                 }
             };
-            let tab = work.tab().to_owned();
-            match queues.entry(tab.clone()) {
+            match queues.entry(work.tab().to_owned()) {
                 Entry::Occupied(mut queue) => queue.get_mut().push(work),
                 Entry::Vacant(queue) => {
-                    queue.insert(TabQueue {
-                        during_load: self.start(&mut running, &sender, tab, work),
-                        ..TabQueue::default()
-                    });
+                    let queue = queue.insert(TabQueue::default());
+                    self.start(&mut running, &sender, queue, work);
                 }
             }
         }
@@ -673,13 +753,16 @@ impl HostedViews {
         self: &Arc<Self>,
         running: &mut JoinSet<(String, clast_browser_sdk::Result<()>)>,
         sender: &HostSender,
-        tab: String,
+        queue: &mut TabQueue,
         work: ViewWork,
-    ) -> Option<mpsc::UnboundedSender<HostCall>> {
-        let is_loading = match &work {
-            ViewWork::Call(call) => is_load(&call.call),
-            ViewWork::Navigate(_) => true,
-            ViewWork::Sleep(_) => false,
+    ) {
+        let (is_loading, opens) = match &work {
+            ViewWork::Call(call) => (
+                is_load(&call.call),
+                matches!(call.call, HostOp::OpenTab { .. } | HostOp::Wake),
+            ),
+            ViewWork::Navigate(_) => (true, false),
+            ViewWork::Sleep(_) => (false, false),
         };
         let (during_load, requests) = if is_loading {
             let (calls, requests) = mpsc::unbounded_channel();
@@ -687,40 +770,68 @@ impl HostedViews {
         } else {
             (None, None)
         };
+        queue.during_load = during_load;
+        queue.close = None;
+        let mut close = Close::default();
+        if is_loading || opens {
+            let (ends, comes) = oneshot::channel();
+            close.comes = Some(comes);
+            match queue.waiting_close() {
+                Some(call) => drop(ends.send(call)),
+                None => queue.close = Some(ends),
+            }
+        }
+        let tab = work.tab().to_owned();
         let views = self.clone();
         let sender = sender.clone();
         running.spawn(async move {
-            let answer = |call: HostCall| {
-                let views = &views;
-                let sender = &sender;
-                async move {
-                    match call.call {
-                        // Cleanup can outlive the service's wait. The tab
-                        // queue keeps it ahead of any later set on this layer.
-                        HostOp::ClearOverlay { .. } => views.answer(call, sender).await,
-                        _ if call.expired() => Ok(()),
-                        HostOp::Stop => views.answer_stop(call, sender).await,
-                        _ => views.answer(call, sender).await,
-                    }
-                }
-            };
             let run = async {
                 match work {
-                    ViewWork::Call(call) => answer(call).await,
+                    ViewWork::Call(call) => views.answer_due(call, &sender, &mut close).await,
                     ViewWork::Sleep(request) => views.sleep(request, &sender).await,
                     ViewWork::Navigate(request) => {
-                        views.navigate(request).await;
+                        views.navigate(request, &mut close).await;
                         Ok(())
                     }
                 }
             };
+            let beside = |call: HostCall| {
+                let (views, sender) = (&views, &sender);
+                async move { (views.answer_due(call, sender, &mut Close::default())).await }
+            };
             let result = match requests {
-                Some(requests) => finish_load(run, requests, answer).await,
+                Some(requests) => finish_load(run, requests, beside).await,
                 None => run.await,
+            };
+            let result = match (result, close.unanswered()) {
+                (Ok(()), Some(call)) => beside(call).await,
+                (result, _) => result,
             };
             (tab, result)
         });
-        during_load
+    }
+
+    /// Answers `call`, unless the service stopped waiting for it.
+    async fn answer_due(
+        &self,
+        call: HostCall,
+        sender: &HostSender,
+        close: &mut Close,
+    ) -> clast_browser_sdk::Result<()> {
+        match call.call {
+            // Cleanup can outlive the service's wait. The tab queue keeps it
+            // ahead of any later set on this layer.
+            HostOp::ClearOverlay { .. } => self.answer(call, sender, close).await,
+            // The service keeps a close that it sent until this answer.
+            HostOp::CloseTab if call.expired() => {
+                let late = EngineError::HostUnavailable("the call expired before it ran".into());
+                sender.reply(call.id, 0, Err(error_body(late))).await
+            }
+            _ if call.expired() => Ok(()),
+            HostOp::Stop => self.answer_stop(call, sender).await,
+            HostOp::CloseTab => self.answer_close(call, sender).await,
+            _ => self.answer(call, sender, close).await,
+        }
     }
 
     async fn navigate(
@@ -730,6 +841,7 @@ impl HostedViews {
             action,
             mut reply,
         }: NavigateRequest,
+        close: &mut Close,
     ) {
         // Unarmed until its baseline is known: no commit takes it yet.
         self.person_navigations
@@ -786,6 +898,7 @@ impl HostedViews {
         let result = tokio::select! {
             biased;
             _ = reply.closed() => Err(Error::Disconnected),
+            () = close.comes() => Err(Error::NoView(tab.clone())),
             result = navigate => result,
         };
         if !matches!(result, Ok(true)) {
@@ -818,6 +931,41 @@ impl HostedViews {
         .await;
         self.flush_updates(sender).await?;
         sender.reply(call.id, 0, result.map_err(error_body)).await
+    }
+
+    /// A tab without a view, as one whose open its close ended, has nothing
+    /// to close.
+    async fn answer_close(
+        &self,
+        call: HostCall,
+        sender: &HostSender,
+    ) -> clast_browser_sdk::Result<()> {
+        let tab = self.tab(&call.tab);
+        let closed = match tab.as_ref().and_then(|tab| tab.page.as_ref()) {
+            Some(page) => {
+                let closed = self.context.close_tab(page).await;
+                closed.map(|()| self.page_closed(page))
+            }
+            None => Ok(()),
+        };
+        let mut delivery = self.delivery.lock().await;
+        self.drain_updates(&mut delivery.updates, sender).await?;
+        // What the closed page told last still names its tab.
+        self.drain_picks(&mut delivery, sender).await?;
+        let (revision, outcome) = match closed {
+            Ok(()) => {
+                self.forget(&call.tab);
+                let revision = tab.map_or(0, |tab| tab.info.revision);
+                (revision, Ok(HostResult::Done))
+            }
+            Err(error) => {
+                let error = error_body(error);
+                self.actions.record(&call.tab, &call.call, Some(error.code));
+                (0, Err(error))
+            }
+        };
+        drop(delivery);
+        sender.reply(call.id, revision, outcome).await
     }
 
     async fn relay_picker_event(
@@ -898,9 +1046,22 @@ impl HostedViews {
             .then(|| error_body(EngineError::DialogOpened(dialog))))
     }
 
-    async fn answer(&self, call: HostCall, sender: &HostSender) -> clast_browser_sdk::Result<()> {
+    async fn answer(
+        &self,
+        call: HostCall,
+        sender: &HostSender,
+        close: &mut Close,
+    ) -> clast_browser_sdk::Result<()> {
         let previous = self.tab(&call.tab);
-        let mut result = self.run(&call, previous.as_ref()).await;
+        let mut result = self.run(&call, previous.as_ref(), close).await;
+        if let Some(close) = close.came.take() {
+            // Answered first: the service takes why the tab closed from the
+            // first answer that says so.
+            self.answer_close(close, sender).await?;
+            if self.tab(&call.tab).is_none() {
+                result = Err(EngineError::UnknownTab(call.tab.clone()));
+            }
+        }
         let mut ready = None;
         if let Ok(answer) = &mut result
             && let Some(state) = &mut answer.state
@@ -1154,6 +1315,7 @@ impl HostedViews {
         &self,
         call: &HostCall,
         tab: Option<&HostedTab>,
+        close: &mut Close,
     ) -> clast_browser_engine::Result<Answer> {
         let ctx = &self.context;
         // Before the call first waits: a cursor cleared while it runs, at
@@ -1161,7 +1323,7 @@ impl HostedViews {
         let mark = self.cursor.mark(&call.tab).of(call.grant.as_deref());
         if let HostOp::OpenTab { url } = &call.call {
             return Ok(Answer::live(
-                self.open(url.as_deref(), 0).await?,
+                self.open(url.as_deref(), 0, close).await?,
                 HostResult::Done,
             ));
         }
@@ -1193,22 +1355,12 @@ impl HostedViews {
             });
         }
         let tab = tab.ok_or_else(|| EngineError::UnknownTab(call.tab.clone()))?;
-        if matches!(&call.call, HostOp::CloseTab) {
-            if let Some(page) = &tab.page {
-                ctx.close_tab(page).await?;
-                self.page_closed(page);
-            }
-            return Ok(Answer {
-                state: None,
-                outcome: HostResult::Done,
-                revision: tab.info.revision,
-            });
-        }
         if matches!(&call.call, HostOp::Wake) {
             if tab.page.is_some() {
                 return Ok(Answer::live(tab.clone(), HostResult::Done));
             }
-            let mut awake = self.open(Some(&tab.info.url), tab.info.revision).await?;
+            let (url, base) = (Some(&*tab.info.url), tab.info.revision);
+            let mut awake = self.open(url, base, close).await?;
             awake.logged = tab.logged.clone();
             awake.passwords = tab.passwords.clone();
             if let Some(page) = &awake.page {
@@ -1363,10 +1515,22 @@ impl HostedViews {
         }
         let mut captured = None;
         let outcome = match &call.call {
-            HostOp::Navigate { url } => ctx.navigate(page, url).await.map(|()| HostResult::Done)?,
-            HostOp::Back => ctx.back(page).await.map(|()| HostResult::Done)?,
-            HostOp::Forward => ctx.forward(page).await.map(|()| HostResult::Done)?,
-            HostOp::Reload => ctx.reload(page).await.map(|()| HostResult::Done)?,
+            HostOp::Navigate { url } => {
+                close.ends(ctx.navigate(page, url)).await?;
+                HostResult::Done
+            }
+            HostOp::Back => {
+                close.ends(ctx.back(page)).await?;
+                HostResult::Done
+            }
+            HostOp::Forward => {
+                close.ends(ctx.forward(page)).await?;
+                HostResult::Done
+            }
+            HostOp::Reload => {
+                close.ends(ctx.reload(page)).await?;
+                HostResult::Done
+            }
             HostOp::Snapshot {
                 root,
                 show_revealed_passwords,
@@ -1708,8 +1872,13 @@ impl HostedViews {
         Some(at)
     }
 
-    async fn open(&self, url: Option<&str>, base: u64) -> clast_browser_engine::Result<HostedTab> {
-        let page = self.context.open_tab(url).await?;
+    async fn open(
+        &self,
+        url: Option<&str>,
+        base: u64,
+        close: &mut Close,
+    ) -> clast_browser_engine::Result<HostedTab> {
+        let page = close.ends(self.context.open_tab(url)).await?;
         let TabMetadata {
             sequence,
             mut info,
@@ -2159,6 +2328,46 @@ mod tests {
             .await
             .expect("Stop blocked publication of the completed load")
             .unwrap();
+    }
+
+    #[test]
+    fn a_close_ends_the_load_that_runs_but_not_ahead_of_an_open() {
+        let call = |id, remaining_ms, call| {
+            ViewWork::Call(HostCall {
+                id,
+                tab: "t1".into(),
+                revision: None,
+                deadline_unix_ms: u64::MAX,
+                remaining_ms,
+                received: std::time::Instant::now(),
+                deadline_mono_ms: None,
+                grant: None,
+                call,
+            })
+        };
+        let loading = || {
+            let (ends, comes) = oneshot::channel();
+            let queue = TabQueue {
+                close: Some(ends),
+                ..TabQueue::default()
+            };
+            (queue, comes)
+        };
+        let (mut queue, mut comes) = loading();
+        queue.push(call(1, 0, HostOp::CloseTab));
+        assert!(comes.try_recv().is_err(), "it came too late");
+        queue.push(call(2, 60_000, HostOp::Console));
+        queue.push(call(3, 60_000, HostOp::CloseTab));
+        assert_eq!(comes.try_recv().unwrap().id, 3);
+
+        // The open would make a view after the tab closed.
+        let (mut queue, mut comes) = loading();
+        queue.push(call(1, 60_000, HostOp::OpenTab { url: None }));
+        queue.push(call(2, 60_000, HostOp::CloseTab));
+        assert!(comes.try_recv().is_err(), "it went ahead of the open");
+        assert!(queue.waiting_close().is_none());
+        queue.pending.pop_front();
+        assert_eq!(queue.waiting_close().unwrap().id, 2);
     }
 
     #[test]

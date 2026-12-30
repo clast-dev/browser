@@ -41,7 +41,7 @@ const MAX_FRAGMENT_BYTES: usize = 64 << 10;
 const MAX_SCHEMA_BYTES: usize = 64 << 10;
 const READ_TIME: Duration = Duration::from_secs(5);
 const FINISH_TIME: Duration = Duration::from_millis(300);
-const SHORT_READ: Duration = Duration::from_millis(300);
+pub(super) const SHORT_READ: Duration = Duration::from_millis(300);
 
 #[derive(Default)]
 pub(crate) struct Observations {

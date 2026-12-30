@@ -4808,7 +4808,17 @@ impl Service {
                     .await;
                 }
                 if agent || action.is_some() {
-                    let point = context.traffic_point(&TabId(raw.clone())).await.ok();
+                    let raw = TabId(raw.clone());
+                    let point = context.traffic_point(&raw);
+                    // A tab that is still opening says it only then, and a
+                    // close must not wait for that.
+                    let point = match kind {
+                        "close" => tokio::time::timeout(site_brief::SHORT_READ, point)
+                            .await
+                            .ok()
+                            .and_then(Result::ok),
+                        _ => point.await.ok(),
+                    };
                     if let (Some(action), Some(point)) = (action, point) {
                         ws.receipts.starts(action, tab.clone(), point);
                     }
@@ -5219,10 +5229,15 @@ impl Service {
         }
         let shown = Shown::new(entry, ws, epoch, &tab.0, hides);
         let failed = match ran.failed {
-            Some((step, failure)) => Some(FailedStep {
-                step,
-                error: self.failed(Some(&shown), failure).await,
-            }),
+            Some((step, failure)) => {
+                let mut error = self.failed(Some(&shown), failure).await;
+                if error.code == ErrorCode::UnknownTab
+                    && lock(&entry.tabs).reason(&client).is_some()
+                {
+                    error.message = held::TAB_CLOSED.into();
+                }
+                Some(FailedStep { step, error })
+            }
             None => None,
         };
         let skipped = ran

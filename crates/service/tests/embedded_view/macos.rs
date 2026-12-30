@@ -501,6 +501,16 @@ pub(super) fn run() {
         &runtime,
         sdk_stop_interrupts_a_hosted_load(&daemon, &token, &mut clients),
     );
+    drive(
+        &runtime,
+        a_close_ends_a_load_that_hangs(&daemon, &token, &host, &mut clients),
+    );
+    println!("a_close_ends_a_load_that_hangs passed");
+    drive(
+        &runtime,
+        an_open_cut_off_by_its_client_leaves_no_hosted_tab(&daemon, &token, &mut clients),
+    );
+    println!("an_open_cut_off_by_its_client_leaves_no_hosted_tab passed");
     // Use the picker fixture's window setup so the synthesized first click
     // reaches WebKit even when this test app is not active.
     let input_window = test_window(mtm, NSWindowStyleMask::Borderless);
@@ -547,7 +557,7 @@ fn sleep_captures_the_page_after_a_held_tab_navigates(
         let (navigation, still) = tokio::join!(
             host.navigate_view(&tab, ViewNavigation::Address(url.clone())),
             async {
-                let mut stream = accept_held_request(listener).await;
+                let mut stream = accept_held_request(&listener).await;
                 let sleep = host.sleep(&tab);
                 tokio::pin!(sleep);
                 assert!(
@@ -2061,17 +2071,154 @@ async fn hold_navigation(
     tokio::task::JoinHandle<clast_browser_sdk::Result<()>>,
 ) {
     let navigating_tab = tab.clone();
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}/slow", listener.local_addr().unwrap());
+    let (listener, url) = slow_page().await;
     let mut navigator = Client::connect(daemon.socket(), token).await.unwrap();
     let navigation = tokio::spawn(async move { navigator.navigate(&navigating_tab, &url).await });
-    let stream = tokio::time::timeout(Duration::from_secs(4), accept_held_request(listener))
-        .await
-        .expect("tab A did not send its held HTTP request");
-    (stream, navigation)
+    (held_request(&listener, "tab A").await, navigation)
 }
 
-async fn accept_held_request(listener: TcpListener) -> BufReader<tokio::net::TcpStream> {
+async fn slow_page() -> (TcpListener, String) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/slow", listener.local_addr().unwrap());
+    (listener, url)
+}
+
+async fn held_request(listener: &TcpListener, of: &str) -> BufReader<tokio::net::TcpStream> {
+    tokio::time::timeout(Duration::from_secs(4), accept_held_request(listener))
+        .await
+        .unwrap_or_else(|_| panic!("{of} did not send its held HTTP request"))
+}
+
+/// Closes a tab whose load `held` never answers. The page's connection ends
+/// too, so WebKit let the page go.
+async fn close_during_a_load(
+    clients: &mut Clients,
+    tab: &Tab,
+    mut held: BufReader<tokio::net::TcpStream>,
+) {
+    let limit = Duration::from_secs(4);
+    clients.agent.set_action(new_action_id());
+    let closed = tokio::time::timeout(limit, clients.agent.close_tab(tab)).await;
+    closed.expect("the close waited for the load").unwrap();
+    let ended = tokio::time::timeout(limit, held.read_line(&mut String::new())).await;
+    assert!(ended.is_ok(), "the page still loads");
+}
+
+fn closed_meanwhile<T: std::fmt::Debug>(result: clast_browser_sdk::Result<T>) {
+    let error = result.unwrap_err();
+    assert_eq!(error.code(), Some(ErrorCode::TabClosed), "{error}");
+}
+
+async fn listed(clients: &mut Clients) -> Vec<Tab> {
+    let tabs = clients.app.list_tabs().await.unwrap();
+    tabs.into_iter().map(|tab| tab.tab).collect()
+}
+
+/// A tab's close ends the load it has under way, whoever started it, and goes
+/// before the calls that wait for the load.
+async fn a_close_ends_a_load_that_hangs(
+    daemon: &Daemon,
+    token: &str,
+    host: &AppKitHost,
+    clients: &mut Clients,
+) {
+    let tab = clients.app.open_tab(Some(FIRST)).await.unwrap();
+    let (held, navigation) = hold_navigation(daemon, token, &tab).await;
+    let mut peer = Client::connect(daemon.socket(), token).await.unwrap();
+    let (_, waiting) = tokio::join!(close_during_a_load(clients, &tab, held), async {
+        peer.snapshot(&tab).await
+    });
+    closed_meanwhile(navigation.await.unwrap());
+    closed_meanwhile(waiting);
+
+    // The step of a workflow.
+    let tab = clients.app.open_tab(Some(FIRST)).await.unwrap();
+    let (listener, url) = slow_page().await;
+    let steps = serde_json::json!([{ "step": "navigate", "url": url }]);
+    let steps: Vec<Step> = serde_json::from_value(steps).unwrap();
+    let (report, ()) = tokio::join!(peer.automation().workflow(&tab, steps), async {
+        let held = held_request(&listener, "the workflow").await;
+        close_during_a_load(clients, &tab, held).await;
+    });
+    let failed = report.unwrap().failed.unwrap();
+    assert_eq!(failed.error.message, "the tab closed during the call");
+
+    // The person's own load.
+    let (listener, url) = slow_page().await;
+    let tab = clients.app.open_tab(Some(FIRST)).await.unwrap();
+    let (loaded, ()) = tokio::join!(
+        host.navigate_view(&tab, ViewNavigation::Address(url.clone())),
+        async {
+            let held = held_request(&listener, "the person's load").await;
+            close_during_a_load(clients, &tab, held).await;
+        }
+    );
+    loaded.unwrap_err();
+
+    // A new tab, which another client finds in the list.
+    let before = listed(clients).await;
+    let (listener, url) = slow_page().await;
+    let (opened, ()) = tokio::join!(peer.open_tab(Some(&url)), async {
+        let held = held_request(&listener, "the new tab").await;
+        let mut tabs = listed(clients).await;
+        tabs.retain(|tab| !before.contains(tab));
+        close_during_a_load(clients, &tabs[0], held).await;
+    });
+    let error = opened.unwrap_err().to_string();
+    assert!(error.contains("the tab closed during the load"), "{error}");
+
+    // The load that wakes a sleeping tab.
+    let (listener, url) = slow_page().await;
+    let (tab, ()) = tokio::join!(clients.app.open_tab(Some(&url)), async {
+        let mut page = held_request(&listener, "the tab that will sleep").await;
+        let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nSlow";
+        page.get_mut().write_all(answer).await.unwrap();
+    });
+    let tab = tab.unwrap();
+    host.sleep(&tab).await.unwrap();
+    // A call from before the service knows is refused instead of waking it.
+    eventually(async {
+        while clients.agent.usage().await.unwrap().unloaded_tabs != 1 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    let (woken, ()) = tokio::join!(peer.snapshot(&tab), async {
+        let held = held_request(&listener, "the tab that wakes").await;
+        close_during_a_load(clients, &tab, held).await;
+    });
+    closed_meanwhile(woken);
+    assert_eq!(listed(clients).await, before);
+}
+
+/// An open cut off while its page loads leaves no tab: nobody got its id.
+async fn an_open_cut_off_by_its_client_leaves_no_hosted_tab(
+    daemon: &Daemon,
+    token: &str,
+    clients: &mut Clients,
+) {
+    let before = listed(clients).await;
+    for cancels in [true, false] {
+        let (listener, url) = slow_page().await;
+        // Only protocol 4 can cancel a call. Protocol 3 hangs up.
+        let agent = match cancels {
+            true => Client::connect_negotiated(daemon.socket(), token).await,
+            false => Client::connect(daemon.socket(), token).await,
+        };
+        let mut agent = agent.unwrap();
+        let mut held = tokio::select! {
+            held = held_request(&listener, "the open") => held,
+            opened = agent.open_tab(Some(&url)) => panic!("loaded: {opened:?}"),
+        };
+        let _agent = cancels.then_some(agent);
+        let ended = async { held.read_line(&mut String::new()).await };
+        let ended = tokio::time::timeout(Duration::from_secs(4), ended).await;
+        assert!(ended.is_ok(), "still loads (cancels: {cancels})");
+        assert_eq!(listed(clients).await, before, "cancels: {cancels}");
+    }
+}
+
+async fn accept_held_request(listener: &TcpListener) -> BufReader<tokio::net::TcpStream> {
     // WebKit can open an idle TCP connection before sending the actual
     // request on another one. Hold the connection that sends the request.
     let mut connections = tokio::task::JoinSet::new();
