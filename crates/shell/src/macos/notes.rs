@@ -11,7 +11,7 @@ use gpui_kit_assets::IconName;
 use super::popup::Corner;
 use super::share::ShareCommand;
 use super::sidebar_hint::{self, Place, hinted};
-use super::{Shell, focus_chrome, sidebar, theme};
+use super::{Shell, focus_chrome, theme, toolbar};
 use crate::ui::notes::{HandoverTarget, HandoverWay, NotesEvent, NotesFacts, NotesView, Unsent};
 use crate::ui::viewer::Captures;
 use crate::{Action, Frame, NotesAction, PickerState, TabCommand};
@@ -213,7 +213,7 @@ impl Shell {
         };
         let button = Button::new("pick-element")
             .ghost()
-            .size(theme::ui(sidebar::TOOLBAR_BUTTON))
+            .size(theme::ui(toolbar::BUTTON))
             .icon(IconName::SquareMousePointer)
             .selected(picking)
             .accessibility_label(picker_label)
@@ -287,7 +287,7 @@ impl Shell {
         };
         let button = Button::new("toggle-notes")
             .ghost()
-            .size(theme::ui(sidebar::TOOLBAR_BUTTON))
+            .size(theme::ui(toolbar::BUTTON))
             .icon(IconName::StickyNote)
             .selected(self.notes_visible)
             .accessibility_label(label)

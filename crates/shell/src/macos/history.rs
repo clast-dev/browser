@@ -2,9 +2,9 @@
 //! in the toolbar and over the page, and its commands to the service.
 
 use clast_browser_sdk::HistoryEntry;
-use gpui::{AnyElement, Context, Entity, Subscription, Window, div, prelude::*, px};
+use gpui::{AnyElement, Context, Entity, Subscription, Window, div, prelude::*};
 
-use super::{Command, Shell, Update, sidebar, theme};
+use super::{Command, Shell, Update, theme};
 use crate::history::{self, Change};
 use crate::sessions::unix_ms;
 use crate::ui::history::{Back, HistoryEvent, HistoryView};
@@ -145,18 +145,8 @@ impl Shell {
             view.ready = ready;
             view.toolbar(false, cx).into_any_element()
         });
-        self.window_drag_area("history-toolbar", cx)
-            .h(theme::ui(sidebar::TOOLBAR_HEIGHT))
-            .flex()
-            .items_center()
+        self.toolbar_strip("history-toolbar", cx)
             .gap(theme::ui(8.))
-            .pl(px(10.
-                + (sidebar::TRAFFIC_LIGHTS_END - self.sidebar_width())
-                    .max(0.)))
-            .pr(theme::ui(12.))
-            .border_b_1()
-            .border_color(theme::LINE)
-            .child(self.sidebar_button(cx))
             .child(toolbar)
             .into_any_element()
     }

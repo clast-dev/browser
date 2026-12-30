@@ -16,6 +16,7 @@ use super::session_list::{NO_ANSWER, failure};
 use crate::history::{Change, change};
 use crate::ui::history::{self, HistoryEvent, HistoryView};
 use crate::ui::theme;
+use crate::ui::toolbar::strip;
 
 actions!(history_screen, [CloseHistory]);
 
@@ -160,18 +161,7 @@ impl Render for HistoryScreen {
                 }
             }))
             .on_key_up(cx.listener(|host, _, _, _| host.held = false))
-            .child(
-                div()
-                    .flex_none()
-                    .min_h(theme::ui(44.))
-                    .px(theme::ui(12.))
-                    .py(theme::ui(6.))
-                    .flex()
-                    .items_center()
-                    .border_b_1()
-                    .border_color(theme::LINE)
-                    .child(toolbar),
-            )
+            .child(strip(div()).py(theme::ui(6.)).child(toolbar))
             .children(self.error.clone().map(|error| {
                 div()
                     .flex_none()

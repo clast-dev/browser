@@ -13,7 +13,7 @@ use gpui_kit_assets::IconName;
 
 use super::sidebar_hint::{Place, hinted};
 use super::theme;
-use super::{Shell, sidebar};
+use super::{Shell, toolbar};
 
 /// How often the open log looks for new actions. The host sends no event
 /// per action: a pointer drag is many, and each would wake the window.
@@ -44,7 +44,7 @@ impl Shell {
         };
         let button = Button::new("toggle-activity")
             .ghost()
-            .size(theme::ui(sidebar::TOOLBAR_BUTTON))
+            .size(theme::ui(toolbar::BUTTON))
             .icon(IconName::Activity)
             .selected(self.activity.visible)
             .accessibility_label(label)

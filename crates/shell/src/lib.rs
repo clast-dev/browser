@@ -37,11 +37,10 @@ pub use macos::{
 };
 pub mod status;
 pub mod suggest;
-// The Linux and Windows window takes the screens over one by one.
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 #[allow(
     dead_code,
-    reason = "until #542 each window draws only some screens, and Sessions in its own layout"
+    reason = "each window leaves out what only the other one draws, such as its sidebar's layout"
 )]
 mod ui;
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]

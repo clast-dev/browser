@@ -18,7 +18,7 @@ use super::control::Kind;
 use super::page_slot::chrome_view;
 use super::share::ShareCommand;
 use super::sidebar_hint::{self, Place, hinted};
-use super::{Shell, popup, theme};
+use super::{Shell, popup, theme, toolbar};
 use crate::ui::sidebar::{OpenScreen, Sections, SidebarView};
 use crate::ui::tabs::{
     HintPlace, TabAction, TabItem, TabKind, TabTarget, TabsEvent, TabsFacts, TabsView,
@@ -36,11 +36,8 @@ const LEAST_CONTENT_WIDTH: f32 = 360.;
 /// The band at the sidebar's edge that resizes it.
 const RESIZE_HANDLE: f32 = 6.;
 pub(super) const RAIL_WIDTH: f32 = 52.;
-/// The header's height, which also holds the traffic lights in the sidebar.
-pub(super) const TOOLBAR_HEIGHT: f32 = 44.;
 /// Where the traffic lights end, measured from the window's leading edge.
 pub(super) const TRAFFIC_LIGHTS_END: f32 = 76.;
-pub(super) const TOOLBAR_BUTTON: f32 = 28.;
 
 impl Shell {
     pub(super) fn new_sidebar(window: &Window, cx: &mut Context<Self>) -> SidebarView {
@@ -143,7 +140,7 @@ impl Shell {
         };
         let button = Button::new("toggle-sidebar")
             .ghost()
-            .size(theme::ui(TOOLBAR_BUTTON))
+            .size(theme::ui(toolbar::BUTTON))
             .icon(if self.sidebar_collapsed {
                 IconName::PanelLeftOpen
             } else {
@@ -164,7 +161,7 @@ impl Shell {
         let tab = tab.map(|tab| tab.tab.clone());
         let button = Button::new("tab-control")
             .ghost()
-            .size(theme::ui(TOOLBAR_BUTTON))
+            .size(theme::ui(toolbar::BUTTON))
             .icon(IconName::Hand)
             .selected(held)
             .accessibility_label(label)
@@ -213,7 +210,7 @@ impl Shell {
             // The traffic lights sit in this strip; it also moves the window.
             title: self
                 .window_drag_area("sidebar-titlebar", cx)
-                .h(theme::ui(TOOLBAR_HEIGHT)),
+                .h(theme::ui(toolbar::HEIGHT)),
             resize: (!self.sidebar_collapsed).then(|| self.resize_handle(cx).into_any_element()),
             update: self.update_button(cx),
             hint: Rc::new(move |text, face, window, cx| {
@@ -447,6 +444,20 @@ impl Shell {
                 }
             },
         );
+    }
+
+    /// The strip over the page or a screen, beside the traffic lights where
+    /// the sidebar is narrower than they are.
+    pub(super) fn toolbar_strip(
+        &self,
+        id: &'static str,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let beside = (TRAFFIC_LIGHTS_END - self.sidebar_width()).max(0.);
+        toolbar::strip(self.window_drag_area(id, cx))
+            .h(theme::ui(toolbar::HEIGHT))
+            .pl(gpui::px(10. + beside))
+            .child(self.sidebar_button(cx))
     }
 
     /// An empty strip of chrome that moves the window, as a title bar would.

@@ -183,7 +183,7 @@ impl Render for Hint {
                     };
                     bounds.origin.x = x.max(px(0.));
                     if matches!(place, Place::Toolbar) {
-                        bounds.origin.y = theme::ui(super::sidebar::TOOLBAR_HEIGHT) + px(4.);
+                        bounds.origin.y = theme::ui(crate::ui::toolbar::HEIGHT) + px(4.);
                     }
                     card.setFrame(slot_frame(bounds, chrome.bounds(), chrome.isFlipped()));
                     if chrome.subviews().lastObject().as_deref() != Some(&*card) {

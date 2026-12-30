@@ -31,8 +31,6 @@ pub(crate) const WIDTH: f32 = 200.;
 pub(crate) const RAIL: f32 = 52.;
 /// The list beside the rail, where the window has the room.
 const PANEL: f32 = 260.;
-/// The height of the line at the top, in line with the window's toolbar.
-const TOP: f32 = 44.;
 /// The height of the name over this computer's sessions.
 const HEADING: f32 = 28.;
 
@@ -1001,7 +999,7 @@ impl Render for PageSidebar {
                 div()
                     .debug_selector(|| "home-entry".into())
                     .flex_none()
-                    .h(theme::ui(TOP))
+                    .h(theme::ui(super::toolbar::HEIGHT))
                     .px(theme::ui(6.))
                     .flex()
                     .items_center()

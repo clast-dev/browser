@@ -21,12 +21,10 @@ use super::{Pending, WatchWindow, hint, suggestions};
 use crate::suggest::Suggestion;
 use crate::ui::address::AddressFacts;
 use crate::ui::theme;
+use crate::ui::toolbar::{BUTTON, GAP, HEIGHT, Travel};
 
-const TOOLBAR: f32 = 44.;
 /// The row for what concerns an agent's tab alone.
 const CONTROLS: f32 = 34.;
-const BUTTON: f32 = 28.;
-const GAP: f32 = 4.;
 /// A toolbar narrower than this has the word beside the address left out, and
 /// the suggestions under its buttons too.
 const SHORT_BELOW: f32 = 480.;
@@ -83,7 +81,7 @@ impl BrowserWindow {
             .border_color(theme::LINE)
             .when(address, |toolbar| {
                 toolbar.child(
-                    row(TOOLBAR)
+                    row(HEIGHT)
                         .children(self.history_buttons(cx))
                         .child(self.address_field(room, one_row && agent.is_some(), window, cx))
                         .children(beside),
@@ -93,24 +91,18 @@ impl BrowserWindow {
     }
 
     fn history_buttons(&self, cx: &mut Context<Self>) -> [Div; 3] {
-        let last = match self.loads(cx) {
-            true => ("Stop", IconName::Square, DriveInput::Stop),
-            false => ("Reload", IconName::RefreshCw, DriveInput::Reload),
-        };
-        [
-            ("Back", IconName::ArrowLeft, DriveInput::Back),
-            ("Forward", IconName::ArrowRight, DriveInput::Forward),
-            last,
-        ]
-        .map(|(label, icon, input)| {
+        Travel::all(self.loads(cx)).map(|travel| {
+            let input = match travel {
+                Travel::Back => DriveInput::Back,
+                Travel::Forward => DriveInput::Forward,
+                Travel::Reload => DriveInput::Reload,
+                Travel::Stop => DriveInput::Stop,
+            };
+            let label = travel.label();
             let id = self.id_here(label, cx);
-            let button = Button::new(id.clone())
-                .ghost()
-                .icon(icon)
-                .size(theme::ui(BUTTON))
-                .accessibility_label(label)
+            let button = travel
+                .button(id.clone(), self.can_go(&input, cx))
                 .tooltip(label)
-                .disabled(!self.can_go(&input, cx))
                 .on_click(cx.listener(move |view, _, window, cx| {
                     // Another tab can be on show since the last drawing.
                     if view.id_here(label, cx) == id {
