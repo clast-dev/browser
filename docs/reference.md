@@ -1333,9 +1333,12 @@ workers keep the browser's own, as tabs share them. The client hints agree
 the model is empty. There is no other user agent to choose.
 
 A tab the page opens starts without these overrides. They last until the tab
-closes, also when it unloads and loads again. Check `workspace_capabilities`
-for `emulate_device`; other engines return `unsupported`. Journal events record
-the call, but `journal save` cannot replay it yet.
+closes, also when it unloads and loads again. A page that crashes before or
+during the call leaves the tab with the touch input and the user agent it had.
+In rare cases a call for both has changed only the user agent by then, and its
+error says so. Check `workspace_capabilities` for `emulate_device`; other
+engines return `unsupported`. Journal events record the call, but
+`journal save` cannot replay it yet.
 
 ## Offline and slow connections
 
