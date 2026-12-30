@@ -50,6 +50,9 @@ const OFFER: Offer = Offer {
         Target::Login,
         // Half of them choose between engines.
         Target::Prefixes,
+        // The service refuses to start with it: Windows reports no memory.
+        #[cfg(windows)]
+        Target::Key(Key::MaxMemory),
         #[cfg(windows)]
         Target::AgentApps,
         #[cfg(windows)]

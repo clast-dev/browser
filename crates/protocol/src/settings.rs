@@ -16,6 +16,8 @@
 //! engine = "automatic"        # new workspaces only: chromium, webkit or firefox
 //! settle_after = "60m"        # a session no agent is connected to settles
 //! keep_settled = "24h"        # a settled mcp_auto session ends; 1h to 30d
+//! max_active = 8              # no new session past that many; or "off"
+//! max_memory = "4GiB"         # no new session above that memory in use; or "off"
 //! update_agents = "on"        # or "off": the app updates connected agents
 //!
 //! [journal]
@@ -77,6 +79,8 @@ pub enum Key {
     MaxLoaded,
     SettleAfter,
     KeepSettled,
+    MaxSessions,
+    MaxMemory,
     ScanPorts,
     PortRange,
     ServiceExitIdleAfter,
@@ -99,13 +103,15 @@ pub enum Key {
 }
 
 impl Key {
-    pub const ALL: [Key; 25] = [
+    pub const ALL: [Key; 27] = [
         Key::FreezeAfter,
         Key::UnloadIdleAfter,
         Key::EngineSleepAfter,
         Key::MaxLoaded,
         Key::SettleAfter,
         Key::KeepSettled,
+        Key::MaxSessions,
+        Key::MaxMemory,
         Key::ScanPorts,
         Key::PortRange,
         Key::ServiceExitIdleAfter,
@@ -136,6 +142,8 @@ impl Key {
             Key::MaxLoaded => "tabs.max_loaded",
             Key::SettleAfter => "sessions.settle_after",
             Key::KeepSettled => "sessions.keep_settled",
+            Key::MaxSessions => "sessions.max_active",
+            Key::MaxMemory => "sessions.max_memory",
             Key::ScanPorts => "newtab.scan_ports",
             Key::PortRange => "newtab.port_range",
             Key::ServiceExitIdleAfter => "service.exit_idle_after",
@@ -167,6 +175,8 @@ impl Key {
             Key::MaxLoaded => "--max-loaded-tabs",
             Key::SettleAfter => "--session-settle-after",
             Key::KeepSettled => "--session-keep-settled",
+            Key::MaxSessions => "--max-sessions",
+            Key::MaxMemory => "--max-memory",
             Key::ScanPorts => "--scan-ports",
             Key::PortRange => "--port-range",
             Key::ServiceExitIdleAfter => "--service-exit-idle-after",
@@ -198,6 +208,8 @@ impl Key {
             Key::MaxLoaded => "CLAST_BROWSER_MAX_LOADED_TABS",
             Key::SettleAfter => "CLAST_BROWSER_SESSION_SETTLE_AFTER",
             Key::KeepSettled => "CLAST_BROWSER_SESSION_KEEP_SETTLED",
+            Key::MaxSessions => "CLAST_BROWSER_MAX_SESSIONS",
+            Key::MaxMemory => "CLAST_BROWSER_MAX_MEMORY",
             Key::ScanPorts => "CLAST_BROWSER_SCAN_PORTS",
             Key::PortRange => "CLAST_BROWSER_PORT_RANGE",
             Key::ServiceExitIdleAfter => "CLAST_BROWSER_SERVICE_EXIT_IDLE_AFTER",
@@ -225,7 +237,7 @@ impl Key {
             Key::FreezeAfter => "60s",
             Key::UnloadIdleAfter => "10m",
             Key::EngineSleepAfter => "2m",
-            Key::MaxLoaded => "off",
+            Key::MaxLoaded | Key::MaxSessions | Key::MaxMemory => "off",
             Key::SettleAfter => "60m",
             Key::KeepSettled => "24h",
             Key::ScanPorts
@@ -267,7 +279,13 @@ impl Key {
                 }
                 _ => Err(format!("wants a time from 1h to 30d; got {text:?}")),
             },
-            Key::MaxLoaded => parse_count(text).map(Parsed::Count),
+            Key::MaxLoaded | Key::MaxSessions => parse_count(text).map(Parsed::Count),
+            Key::MaxMemory if text == "off" => Ok(Parsed::Memory(None)),
+            Key::MaxMemory => parse_bytes(text)
+                .map(|bytes| Parsed::Memory(Some(bytes)))
+                .map_err(|_| {
+                    format!("wants a size in bytes, KiB, MiB or GiB, or off; got {text:?}")
+                }),
             Key::WatchFps => parse_fps(text, WATCH_FPS_MAX),
             Key::DriveFps => parse_fps(text, DRIVE_FPS_MAX),
             Key::ScanPorts
@@ -357,6 +375,8 @@ pub enum Parsed {
     Count(Option<usize>),
     Switch(bool),
     Bytes(u64),
+    /// Bytes; `None`: no limit.
+    Memory(Option<u64>),
     /// Checked; the setting's own text is the value ([`parse_ports`] reads
     /// a port list's).
     Text,
@@ -748,6 +768,73 @@ mod tests {
     fn a_file_with_a_retired_key_still_loads() {
         let file = File::parse("[tabs]\nexit_idle_after = '30m'\nmax_loaded = 2\n").unwrap();
         assert_eq!(file.get(Key::MaxLoaded), Some("2"));
+    }
+
+    #[test]
+    fn session_limits_take_a_number_or_a_size_or_off() {
+        let file = File::parse("[sessions]\nmax_active = 2\nmax_memory = '4GiB'\n").unwrap();
+        for (key, flag, env, expected, source) in [
+            (
+                Key::MaxSessions,
+                Some("4"),
+                Some("3"),
+                Parsed::Count(Some(4)),
+                Source::Flag,
+            ),
+            (
+                Key::MaxSessions,
+                None,
+                Some("3"),
+                Parsed::Count(Some(3)),
+                Source::Env,
+            ),
+            (
+                Key::MaxSessions,
+                None,
+                None,
+                Parsed::Count(Some(2)),
+                Source::File,
+            ),
+            (
+                Key::MaxMemory,
+                Some("off"),
+                Some("1GiB"),
+                Parsed::Memory(None),
+                Source::Flag,
+            ),
+            (
+                Key::MaxMemory,
+                None,
+                Some("1GiB"),
+                Parsed::Memory(Some(1 << 30)),
+                Source::Env,
+            ),
+            (
+                Key::MaxMemory,
+                None,
+                None,
+                Parsed::Memory(Some(4 << 30)),
+                Source::File,
+            ),
+        ] {
+            let (setting, parsed) = resolve(key, flag, env, &file).unwrap();
+            assert_eq!((setting.source, parsed), (source, expected), "{key:?}");
+        }
+        for (key, unlimited) in [
+            (Key::MaxSessions, Parsed::Count(None)),
+            (Key::MaxMemory, Parsed::Memory(None)),
+        ] {
+            assert_eq!(key.parse(key.default_text()), Ok(unlimited));
+            for bad in ["0", "-1", "many", ""] {
+                assert!(key.parse(bad).is_err(), "{key:?} {bad:?}");
+            }
+        }
+        let bad = File::parse("[sessions]\nmax_memory = 'much'\n").unwrap_err();
+        assert_eq!(bad.key, "sessions.max_memory");
+        assert_eq!(
+            bad.reason,
+            "wants a size in bytes, KiB, MiB or GiB, or off; got \"much\""
+        );
     }
 
     #[test]
