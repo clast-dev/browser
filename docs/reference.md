@@ -1194,7 +1194,8 @@ In MCP, pass the tab and at least one of `color_scheme` (`dark`, `light`,
 `default`) or `reduced_motion` (`reduce`, `no-preference`, `default`). Omitting
 a feature keeps its current setting. `default` follows the browser's
 underlying preference for that feature. Check `workspace_capabilities` for
-`emulate_media`. Other engines return `unsupported`.
+`emulate_media`. Other engines return `unsupported`. If the page crashes and
+the call answers `page_crashed`, the tab keeps the preferences it had.
 
 The override reaches the page and its frames, a cross-site frame included.
 `matchMedia` answers the new value at once; the page's `change` listeners run
@@ -1875,8 +1876,9 @@ insertion's `beforeinput` says `insertText`, not `insertFromPaste`. A page
 whose handler replaces the document gets no text, and the call fails
 (`stale_ref` with a ref). Pasting where nothing is editable inserts nothing
 and still succeeds, as in a browser. A ref in a frame sends the event to the
-field there. Without a ref, a focused frame of another origin gets the text and
-no event. Chromium and hosted WebKit implement both; the visible shell declares
+field there. Without a ref, or with one to the frame itself, a focused frame of
+another origin gets the text, and neither it nor the page around it gets an
+event. Chromium and hosted WebKit implement both; the visible shell declares
 them because it declares every operation its WebKit engine implements. On
 hosted WebKit, `paste` with a ref also needs the element visible and
 uncovered, as `click` does. Neither is a workflow step yet.

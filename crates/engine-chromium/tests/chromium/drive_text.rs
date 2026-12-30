@@ -19,7 +19,7 @@ const PAGE: &str = r#"<!doctype html><meta charset=utf-8><style>iframe{height:60
 <canvas id=context tabindex=0 width=9 height=9></canvas>
 <input id=readonly readonly><input id=date type=date><input id=check type=checkbox>
 <button id=button>Go</button><div id=open></div><div id=closed></div><script>
-const at = id => document.getElementById(id);
+let at = id => document.getElementById(id);
 const inside = {};
 for (const mode of ['open', 'closed']) {
   const root = at(mode).attachShadow({ mode });
@@ -335,6 +335,118 @@ async fn a_paste_does_not_reach_a_document_that_came_after_it() {
     // The document that is there now takes the next one.
     drive(&context, &tab, paste).await;
     assert_eq!(run(&context, &tab, field).await, "pasted");
+}
+
+/// #1224: a page hears of no paste into a frame of another origin, also not
+/// one in a closed shadow root, where its scripts find only the host.
+async fn a_page_hears_of_its_own_pastes_only(isolate_sites: bool) {
+    let (_chromium, context, tab) = open(isolate_sites).await;
+    let built = run(
+        &context,
+        &tab,
+        "globalThis.heard = [];
+         globalThis.listen = of => of.addEventListener('paste',
+             e => heard.push(e.clipboardData.getData('text/plain')), true);
+         listen(window);
+         const loads = [];
+         const add = (id, frame, root) => {
+             frame.id = frame.title = id;
+             frame.draggable = true;
+             loads.push(new Promise(done => frame.onload = done));
+             frame[frame.tagName === 'IFRAME' ? 'src' : 'data'] = at('other').src;
+             inside[id] = root.appendChild(frame);
+         };
+         for (const mode of ['open', 'closed']) for (const tag of ['iframe', 'object']) {
+             const host = document.body.appendChild(document.createElement('div'));
+             add(`${mode}-${tag}`, document.createElement(tag), host.attachShadow({ mode }));
+         }
+         // In a closed shadow root below frames of the page's own origin.
+         for (const depth of [1, 9]) {
+             let doc = document;
+             for (let i = 0; i < depth; i++) {
+                 doc = doc.body.appendChild(doc.createElement('iframe')).contentDocument;
+                 listen(doc.defaultView);
+             }
+             const host = doc.body.appendChild(doc.createElement('div'));
+             add(`below-${depth}`, doc.createElement('iframe'), host.attachShadow({ mode: 'closed' }));
+         }
+         at('other').title = 'other';
+         at('other').draggable = true;
+         at = id => inside[id] ?? document.getElementById(id);
+         Promise.all(loads).then(() => loads.length)",
+    )
+    .await;
+    assert_eq!(built, 6);
+    let heard = "heard.splice(0).join()";
+    let places = [
+        "other",
+        "open-iframe",
+        "open-object",
+        "closed-iframe",
+        "closed-object",
+        "below-1",
+        "below-9",
+    ];
+    for place in places {
+        ask(&context, &tab, place, "text").await;
+        // The page hears of the focus of an isolated frame a moment later.
+        let focused = format!(
+            "new Promise(done => {{ const frame = at('{place}'); const look = () =>
+                 frame.getRootNode().activeElement === frame ? done() : setTimeout(look, 5);
+             look(); }})"
+        );
+        run(&context, &tab, &focused).await;
+        drive(&context, &tab, DriveInput::Paste("a".into())).await;
+        context.paste(&tab, None, "b").await.unwrap();
+        let state = ask(&context, &tab, place, "").await;
+        assert_eq!(state["text"], "ab", "{place}: {state}");
+        assert_eq!(run(&context, &tab, heard).await, "", "{place}");
+    }
+    for field in ["text", "open", "closed"] {
+        ask(&context, &tab, "page", field).await;
+        context.paste(&tab, None, "own").await.unwrap();
+        let state = ask(&context, &tab, "page", "").await;
+        assert_eq!(state[field], "own", "{field}: {state}");
+        assert_eq!(run(&context, &tab, heard).await, "own", "{field}");
+    }
+    // A busy page is slow to tell where the focus is.
+    let busy = "new Promise(done => { globalThis.busy = setInterval(() => { done();
+                    for (const end = Date.now() + 100; Date.now() < end;); }, 1) })";
+    ask(&context, &tab, "below-1", "area").await;
+    run(&context, &tab, busy).await;
+    context.paste(&tab, None, "late").await.unwrap();
+    run(&context, &tab, "clearInterval(busy)").await;
+    let state = ask(&context, &tab, "below-1", "").await;
+    assert_eq!(state["area"], "late", "{state}");
+    assert_eq!(run(&context, &tab, heard).await, "", "busy");
+    // A frame of the page's own origin hears of its paste all the same.
+    let own = "void listen(at('same').contentWindow)";
+    run(&context, &tab, own).await;
+    ask(&context, &tab, "same", "area").await;
+    run(&context, &tab, busy).await;
+    context.paste(&tab, None, "late").await.unwrap();
+    run(&context, &tab, "clearInterval(busy)").await;
+    assert_eq!(run(&context, &tab, heard).await, "late", "busy");
+    // A ref to the frame itself is for what the frame shows. One in a closed
+    // shadow root has none.
+    let text = context.snapshot(&tab).await.unwrap().text;
+    for place in &places[..3] {
+        let line = text.lines().find(|l| l.contains(&format!("\"{place}\"")));
+        let frame = line.and_then(|l| l.split_once("[ref=")?.1.split_once(']'));
+        let (frame, _) = frame.unwrap_or_else(|| panic!("{place}: {text}"));
+        context.paste(&tab, Some(frame), "ref").await.unwrap();
+        assert_eq!(run(&context, &tab, heard).await, "", "{place} by ref");
+    }
+}
+
+#[tokio::test]
+async fn a_page_hears_of_no_paste_into_a_frame_of_another_origin() {
+    a_page_hears_of_its_own_pastes_only(false).await;
+}
+
+#[tokio::test]
+async fn a_page_hears_of_no_paste_into_an_isolated_frame() {
+    a_page_hears_of_its_own_pastes_only(true).await;
 }
 
 #[tokio::test]
