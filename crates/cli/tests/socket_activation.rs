@@ -498,10 +498,13 @@ async fn an_installed_service_that_cannot_start_is_named_and_not_started_without
     std::fs::remove_file(&program).unwrap();
     names_the_program("is missing");
 
-    // Once it is back, a connection is enough.
-    put_program(&program, &works);
-    let status = ask(connect(&socket), json!({ "type": "status" })).await;
-    assert_eq!(status["type"], "status", "{status}");
+    // Once it is back, a connection is enough. launchd sometimes never starts
+    // a program again that was missing (#1255).
+    if cfg!(target_os = "linux") {
+        put_program(&program, &works);
+        let status = ask(connect(&socket), json!({ "type": "status" })).await;
+        assert_eq!(status["type"], "status", "{status}");
+    }
 }
 
 /// systemd drops a connection that waits when the service ends (#1253).
