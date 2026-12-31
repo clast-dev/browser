@@ -325,6 +325,34 @@ async fn an_unusable_binary_leaves_the_running_service() {
     }
 }
 
+/// #841: these read as errors of the socket and named no file.
+#[tokio::test]
+async fn a_file_that_starting_cannot_write_is_named() {
+    let dir = StateDir::new("cb841");
+    let daemon = script(dir.path(), "echo 1.0.0");
+    let endpoint = endpoint(dir.path());
+    let refused = async |file: &str| match endpoint.ensure_service_with(&daemon).await {
+        Err(e @ Error::File { .. }) => {
+            let path = dir.path().join(file);
+            let reason = std::fs::write(&path, "").unwrap_err();
+            assert_eq!(e.to_string(), format!("{}: {reason}", path.display()));
+        }
+        other => panic!("expected Error::File, got {other:?}"),
+    };
+    let mode = |path: &Path, mode| {
+        std::fs::set_permissions(path, PermissionsExt::from_mode(mode)).unwrap();
+    };
+
+    mode(dir.path(), 0o500);
+    refused("start.lock").await;
+    mode(dir.path(), 0o700);
+
+    let log = dir.path().join("service.log");
+    std::fs::write(&log, "").unwrap();
+    mode(&log, 0o400);
+    refused("service.log").await;
+}
+
 /// Another client is starting the service, so this one needs no binary.
 #[tokio::test]
 async fn a_client_without_a_binary_uses_the_service_another_one_starts() {

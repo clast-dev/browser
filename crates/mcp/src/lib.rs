@@ -2638,8 +2638,7 @@ fn sharing_stopped() -> Error {
 }
 
 /// `code: message`, with the service's typed code, `file` for a local file
-/// that cannot be uploaded, or `connection` for a transport or protocol
-/// failure.
+/// that cannot be used, or `connection` for a transport or protocol failure.
 fn describe(e: &Error) -> String {
     let code = e
         .code()

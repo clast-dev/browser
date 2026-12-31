@@ -355,6 +355,54 @@ fn assert_no_units_listed(files: &[std::path::PathBuf]) {
     }
 }
 
+/// #841: these read as errors of the socket and named no file.
+#[tokio::test]
+async fn a_file_that_an_install_or_uninstall_cannot_write_is_named() {
+    let dir = state_dir();
+    let state = dir.path();
+    let home = tempfile::tempdir().unwrap();
+    if manager_home(home.path()).is_none() {
+        eprintln!("skipped: no user systemd here");
+        return;
+    }
+    let mode = |path: &Path, mode| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    // What the command says after its name, once it failed.
+    let refusal = |command: &str| {
+        let out = cli(state, home.path(), &[command]);
+        assert!(!out.status.success(), "{}", text(&out));
+        let said = String::from_utf8(out.stderr).unwrap();
+        let last = said.lines().last().unwrap_or_default();
+        last.strip_prefix("clast-browser: ").unwrap().to_owned()
+    };
+
+    mode(state, 0o500);
+    let lock = state.join("start.lock");
+    let reason = std::fs::write(&lock, "").unwrap_err();
+    let said = refusal("install-service");
+    mode(state, 0o700);
+    assert_eq!(said, format!("{}: {reason}", lock.display()));
+
+    let units = home.path().join(if cfg!(target_os = "macos") {
+        "Library/LaunchAgents"
+    } else {
+        ".config/systemd/user"
+    });
+    std::fs::create_dir_all(&units).unwrap();
+    mode(&units, 0o500);
+    let said = refusal("install-service");
+    let unit = Path::new(said.strip_suffix(&format!(": {reason}")).expect(&said));
+    assert_eq!(unit.parent(), Some(&*units), "{said}");
+
+    // Installed, as far as uninstalling can tell.
+    mode(&units, 0o700);
+    std::fs::write(unit, "").unwrap();
+    mode(&units, 0o500);
+    assert_eq!(refusal("uninstall-service"), said);
+    mode(&units, 0o700);
+}
+
 #[tokio::test]
 async fn a_failed_install_leaves_no_units_and_clients_start_the_service() {
     let dir = state_dir();

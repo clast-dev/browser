@@ -55,7 +55,7 @@ use clast_browser_protocol::{
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-use crate::{Error, Result};
+use crate::{Error, Result, file_error};
 
 /// The newest protocol this build knows. A service speaking a newer one
 /// comes from a newer build.
@@ -452,19 +452,21 @@ pub(crate) struct StartLock {
 
 impl StartLock {
     pub(crate) async fn take(state_dir: &Path) -> Result<Self> {
-        files::create_private_dir(state_dir)?;
+        files::create_private_dir(state_dir).map_err(|e| file_error(state_dir, e))?;
+        let path = state_dir.join("start.lock");
         let file = std::fs::OpenOptions::new()
             .create(true)
             .truncate(false)
             .write(true)
             .private()
-            .open(state_dir.join("start.lock"))?;
+            .open(&path)
+            .map_err(|e| file_error(&path, e))?;
         let deadline = Instant::now() + START_TIMEOUT * 2;
         loop {
             match file.try_lock() {
                 Ok(()) => return Ok(Self { _file: file }),
                 Err(TryLockError::WouldBlock) => {}
-                Err(TryLockError::Error(e)) => return Err(e.into()),
+                Err(TryLockError::Error(e)) => return Err(file_error(&path, e)),
             }
             if Instant::now() > deadline {
                 return Err(Error::Protocol(
@@ -716,18 +718,19 @@ fn launch(daemon: &Path, socket: &Path, state_dir: &Path) -> Result<()> {
         "--state-dir".as_ref(),
         state_dir.as_os_str(),
     ]);
+    let path = state_dir.join(LOG);
     let mut log = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .private()
-        .open(state_dir.join(LOG))?;
+        .open(&path)
+        .map_err(|e| file_error(&path, e))?;
     match managed(daemon, &args, state_dir) {
         Ok(how) => {
             let line = format!("{STARTED} {} as {how}\n", daemon.display());
-            std::io::Write::write_all(&mut log, line.as_bytes())?;
-            Ok(())
+            std::io::Write::write_all(&mut log, line.as_bytes()).map_err(|e| file_error(&path, e))
         }
-        Err(why) => detached(daemon, &args, log, &why),
+        Err(why) => detached(daemon, &args, (&path, log), &why),
     }
 }
 
@@ -859,7 +862,7 @@ pub(crate) fn run_quietly(
 fn detached(
     daemon: &Path,
     args: &[&std::ffi::OsStr],
-    mut log: std::fs::File,
+    (path, mut log): (&Path, std::fs::File),
     why: &str,
 ) -> Result<()> {
     use std::io::Write;
@@ -868,11 +871,12 @@ fn detached(
         log,
         "{STARTED} {} {how} ({why}), so it ends with {end}",
         daemon.display()
-    )?;
+    )
+    .map_err(|e| file_error(path, e))?;
     let mut cmd = std::process::Command::new(daemon);
     cmd.args(args)
         .stdin(std::process::Stdio::null())
-        .stdout(log.try_clone()?)
+        .stdout(log.try_clone().map_err(|e| file_error(path, e))?)
         .stderr(log);
     let mut child = process::spawn_detached(&mut cmd)
         .map_err(|e| Error::Protocol(format!("start {}: {e}", daemon.display())))?;

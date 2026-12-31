@@ -25,7 +25,7 @@ use clast_browser_os::files::Private as _;
 use clast_browser_protocol::{ErrorBody, ErrorCode};
 
 use crate::start::{self, Probe};
-use crate::{Error, Result};
+use crate::{Error, Result, file_error};
 
 /// The socket's entry under the plist's `Sockets`; the daemon asks launchd
 /// for it by this name.
@@ -219,12 +219,14 @@ async fn stop_installed(socket: &Path, state_dir: &Path, units: &Units) -> Resul
 /// which it shows by writing another owner token. Without a `token` no service
 /// agreed to stop, and `None` means one still holds the lock.
 async fn instance_lock(state_dir: &Path, token: Option<&str>) -> Result<Option<std::fs::File>> {
+    let path = state_dir.join("lock");
     let file = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
         .private()
-        .open(state_dir.join("lock"))?;
+        .open(&path)
+        .map_err(|e| file_error(&path, e))?;
     let wait = match token {
         Some(_) => start::START_TIMEOUT,
         None => start::PROBE_TIMEOUT,
@@ -234,7 +236,7 @@ async fn instance_lock(state_dir: &Path, token: Option<&str>) -> Result<Option<s
         match file.try_lock() {
             Ok(()) => return Ok(Some(file)),
             Err(TryLockError::WouldBlock) => {}
-            Err(TryLockError::Error(e)) => return Err(e.into()),
+            Err(TryLockError::Error(e)) => return Err(file_error(&path, e)),
         }
         let current = std::fs::read_to_string(state_dir.join("owner-token")).ok();
         if token.is_some_and(|t| current.as_deref().is_some_and(|c| c != t))
@@ -389,8 +391,12 @@ impl Units {
         }
     }
 
+    /// None when an install that failed had not written it yet.
     fn remove(&self) -> Result<Vec<PathBuf>> {
-        std::fs::remove_file(&self.plist)?;
+        if !self.installed() {
+            return Ok(Vec::new());
+        }
+        std::fs::remove_file(&self.plist).map_err(|e| file_error(&self.plist, e))?;
         Ok(vec![self.plist.clone()])
     }
 
@@ -480,7 +486,7 @@ impl Units {
         let mut removed = Vec::new();
         for file in self.files() {
             if file.exists() {
-                std::fs::remove_file(&file)?;
+                std::fs::remove_file(&file).map_err(|e| file_error(&file, e))?;
                 removed.push(file);
             }
         }
@@ -649,13 +655,13 @@ fn write_file(path: &Path, text: &str) -> Result<()> {
 
 fn write_bytes(path: &Path, text: &[u8]) -> Result<()> {
     if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
+        std::fs::create_dir_all(dir).map_err(|e| file_error(dir, e))?;
     }
     let mut partial = path.as_os_str().to_owned();
     partial.push(format!(".{}.tmp", std::process::id()));
-    std::fs::write(&partial, text)?;
-    std::fs::rename(&partial, path)?;
-    Ok(())
+    std::fs::write(&partial, text)
+        .and_then(|()| std::fs::rename(&partial, path))
+        .map_err(|e| file_error(path, e))
 }
 
 #[cfg(test)]

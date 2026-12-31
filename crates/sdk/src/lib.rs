@@ -255,7 +255,8 @@ pub enum Error {
     #[error("socket: {0}")]
     Io(#[from] std::io::Error),
     /// This process cannot use a local file, such as one to upload that is
-    /// missing, unreadable, not a regular file or too large. The connection
+    /// missing, unreadable, not a regular file or too large, or one that
+    /// starting or installing the service has to write. An open connection
     /// still works.
     #[error("{}: {source}", .path.display())]
     File {

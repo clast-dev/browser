@@ -351,6 +351,24 @@ async fn a_missing_daemon_is_named_without_a_token() {
     assert!(err.contains("CLAST_BROWSERD"), "{err}");
 }
 
+/// #841: so does one that cannot write what starting the service needs.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_unwritable_state_directory_is_named_without_a_token() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = state_dir();
+    let mode = |mode| std::fs::set_permissions(dir.path(), PermissionsExt::from_mode(mode));
+    mode(0o500).unwrap();
+    let lock = dir.path().join("start.lock");
+    let reason = std::fs::write(&lock, "").unwrap_err();
+    let out = run(dir.path(), &dir.path().join("clast-browser"), &["tabs"]).await;
+    mode(0o700).unwrap();
+    assert!(!out.status.success(), "{}", text(&out));
+    let err = String::from_utf8_lossy(&out.stderr);
+    let named = format!("clast-browser: {}: {reason}", lock.display());
+    assert_eq!(err.lines().last(), Some(&*named), "{err}");
+}
+
 /// #518: a service that exits closes its socket first and holds its locks
 /// until its browsers are closed. A service started before that exits at once.
 #[tokio::test]
