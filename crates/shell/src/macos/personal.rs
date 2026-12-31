@@ -8,6 +8,7 @@ pub(super) use self::files::Answers;
 use self::share::{Access, Command as ShareCommand, Relays, ShareReply, Shared};
 use super::*;
 use crate::search_engines::Engines;
+use crate::sessions::SessionKey;
 use crate::{PERSONAL_COPIED, share_notice, share_text};
 use clast_browser_sdk::TabAgent;
 use clast_browser_sdk::settings::{File, Key};
@@ -727,7 +728,7 @@ impl Shell {
     pub(super) fn annotate_personal(
         &mut self,
         tab: Tab,
-        known: oneshot::Sender<String>,
+        known: oneshot::Sender<SessionKey>,
         cx: &mut Context<Self>,
     ) -> bool {
         self.send_personal(Request::Share(tab, ShareCommand::Annotate(known)), cx)

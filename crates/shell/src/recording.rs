@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use clast_browser_os::files::Private as _;
 #[cfg(target_os = "macos")]
 use clast_browser_sdk::{Area, Client};
-use clast_browser_sdk::{Endpoint, Error, ErrorCode, Tab};
+use clast_browser_sdk::{Error, ErrorCode, LocalEndpoint, Tab};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::clip::Clip;
@@ -63,8 +63,8 @@ impl Recorder {
     }
 
     /// Records the element in `tab` until the person stops it, or the page
-    /// ends it.
-    pub async fn run(mut self, endpoint: &Endpoint, tab: &Tab, source: Source) {
+    /// ends it. For a watched tab, `endpoint` is for its session alone.
+    pub async fn run(mut self, endpoint: &LocalEndpoint, tab: &Tab, source: Source) {
         let mut clip = Clip::default();
         let reason = tokio::select! {
             biased;
@@ -87,7 +87,7 @@ pub(crate) enum Source {
 
 /// Adds the element to the clip several times a second. Returns why it ended.
 async fn record(
-    endpoint: &Endpoint,
+    endpoint: &LocalEndpoint,
     tab: &Tab,
     source: Source,
     progress: &mpsc::Sender<Progress>,
@@ -96,10 +96,14 @@ async fn record(
     let connection = match &source {
         Source::Watched(_) => endpoint.driver().await,
         #[cfg(target_os = "macos")]
-        Source::Own(token, ..) => Client::connect(&endpoint.socket, token).await,
+        Source::Own(token, ..) => Client::connect(&endpoint.endpoint().socket, token).await,
     };
-    let Ok(mut client) = connection else {
-        return "Browser connection lost".into();
+    let mut client = match connection {
+        Ok(client) => client,
+        Err(error) if error.code() == Some(ErrorCode::UnknownSession) => {
+            return "The session ended".into();
+        }
+        Err(_) => return "Browser connection lost".into(),
     };
     let (reference, revision) = match &source {
         Source::Watched(session) => {

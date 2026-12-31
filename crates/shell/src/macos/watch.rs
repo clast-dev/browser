@@ -24,7 +24,7 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 use block2::RcBlock;
-use clast_browser_sdk::{AnyEndpoint, DriveInput, Endpoint, Popup, Tab};
+use clast_browser_sdk::{AnyEndpoint, DriveInput, Endpoint, LocalEndpoint, Popup, Tab};
 use clast_browser_view::personal::{TabId, service_tab};
 use gpui::{
     Bounds, Context, EntityInputHandler, FocusHandle, Pixels, Subscription, UTF16Selection, Window,
@@ -86,6 +86,8 @@ impl FrameSlot {
 /// Starts a watch, replacing the connection's earlier one.
 pub(super) struct WatchStart {
     pub(super) session: String,
+    /// When the session was made ([`Shell::session_made`]).
+    pub(super) created_ms: Option<u64>,
     pub(super) tab: Tab,
     pub(super) slot: Arc<FrameSlot>,
     /// Closes when the shell drops its [`Watching`]: the stream stops
@@ -154,16 +156,18 @@ impl Stream {
             // Not a part of the stream: a download goes on without it.
             tokio::spawn(files.run(endpoint.clone(), updates.clone()));
         }
-        Self(tokio::spawn(start.run(endpoint.clone(), updates)))
+        let endpoint = LocalEndpoint::from(endpoint).for_session(&start.session, start.created_ms);
+        Self(tokio::spawn(start.run(endpoint, updates)))
     }
 }
 
 impl WatchStart {
-    /// Shows the tab of the service at `endpoint` and drives it, until the
-    /// person stops or the watch ends.
+    /// Shows the tab of the service at `endpoint`, which is for its session
+    /// alone, and drives it, until the person stops or the watch ends.
     pub(super) async fn run(self, endpoint: impl Into<AnyEndpoint>, updates: mpsc::Sender<Update>) {
         let Self {
             session,
+            created_ms: _,
             tab,
             slot,
             stop,
@@ -201,6 +205,8 @@ pub(super) struct Watching {
     pub(super) notes: WatchedNotes,
     pub(super) personal: bool,
     pub(super) session: String,
+    /// As in [`WatchStart`].
+    pub(super) created_ms: Option<u64>,
     pub(super) tab: Tab,
     pub(super) banner: String,
     /// Of a dialog that a personal tab's agent has yet to answer.
@@ -230,6 +236,7 @@ impl Watching {
         let (drive, inputs) = mpsc::unbounded_channel();
         let start = WatchStart {
             session: String::new(),
+            created_ms: None,
             tab: tab.clone(),
             slot: slot.clone(),
             stop: stopped,
@@ -242,6 +249,7 @@ impl Watching {
                 notes: WatchedNotes::on(service_tab(&TabId(tab.0.clone()))),
                 personal: true,
                 session: String::new(),
+                created_ms: None,
                 tab,
                 banner: "Chromium · Personal · Separate sign-ins. WebKit tools unavailable.".into(),
                 waiting: None,
@@ -887,7 +895,8 @@ impl Shell {
             self.keep_unfinished_note(cx);
             self.watching = None;
             let files = answers.filter(WatchedFiles::runs).or_else(|| {
-                let (files, start) = FilesStart::new(session.clone());
+                let made = self.session_made(&session, cx);
+                let (files, start) = FilesStart::new(session.clone(), made);
                 self.send(start, cx).then_some(files)
             });
             let mut showing = Showing::new(session, tab, banner, host, cx);
@@ -958,15 +967,21 @@ impl Shell {
         let slot = Arc::new(FrameSlot::default());
         let (stop, stopped) = oneshot::channel();
         let (drive, inputs) = mpsc::unbounded_channel();
+        let created_ms = match on {
+            Some(on) => Some(on.session.created_ms),
+            None => self.session_made(&session, cx),
+        };
         // Another tab of the same session leaves its open questions alone.
         let same = |w: &&Watching| w.server.is_none() && on.is_none() && w.session == session;
         let before = self.watching.as_ref().filter(same);
         let runs = before.is_some_and(|w| w.files.as_ref().is_some_and(WatchedFiles::runs));
         // Nobody here answers for the files of a server's page.
         let answers = !runs && on.is_none();
-        let (files, start_files) = answers.then(|| FilesStart::new(session.clone())).unzip();
+        let files = || FilesStart::new(session.clone(), created_ms);
+        let (files, start_files) = answers.then(files).unzip();
         let start = WatchStart {
             session: session.clone(),
+            created_ms,
             tab: tab.clone(),
             slot: slot.clone(),
             stop: stopped,
@@ -995,6 +1010,7 @@ impl Shell {
                 },
                 personal: false,
                 session,
+                created_ms,
                 tab,
                 banner,
                 waiting: None,
@@ -1257,5 +1273,85 @@ impl Shell {
     /// Where the watch view sends the person's input.
     pub(super) fn watch_drive(&self) -> Option<&mpsc::UnboundedSender<DriveCommand>> {
         self.watching.as_ref().map(|w| &w.drive)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use gpui::TestAppContext;
+
+    use super::*;
+    use crate::macos::Restarted;
+    use crate::watched_notes::Done;
+
+    /// The service restarts before anything of the watch connects.
+    #[gpui::test]
+    fn a_watch_never_reaches_a_session_that_got_the_id_since(cx: &mut TestAppContext) {
+        cx.update(gpui_component::init);
+        let mut restarted = Restarted::new();
+        let (actions, mut commands) = mpsc::channel(8);
+        let window = cx.add_window(|window, cx| {
+            let (_, updates) = mpsc::channel(1);
+            Shell::new(window, cx, actions, updates, None)
+        });
+        let (session, tab) = (restarted.before.id.clone(), restarted.tab.clone());
+        let listed = vec![restarted.before.clone()];
+        window
+            .update(cx, |shell, window, cx| {
+                shell.connected = true;
+                shell.update(Update::Sessions(Some(listed)), window, cx);
+                shell.watch_tab(session, tab, "Watching".into(), cx);
+                assert!(shell.start_watched_notes(cx));
+                // As with a click while it connects.
+                let drive = shell.watch_drive().unwrap();
+                let click = DriveInput::Click {
+                    x: 20.,
+                    y: 20.,
+                    count: 1,
+                    extend: false,
+                };
+                drive.send(DriveCommand::Input(click)).unwrap();
+            })
+            .unwrap();
+        let Ok(Command::Watch(mut watch)) = commands.try_recv() else {
+            panic!("no watch");
+        };
+        let Ok(Command::WatchNotes(notes)) = commands.try_recv() else {
+            panic!("no notes");
+        };
+        let files = watch.files.take().expect("the window answers for files");
+        let (updates, mut told) = mpsc::channel(8);
+        let endpoint = restarted.endpoint.clone();
+        let within = Duration::from_secs(5);
+        restarted.runtime.block_on(async {
+            let answers = files.run(endpoint.clone(), updates.clone());
+            let answers = tokio::time::timeout(within, answers);
+            answers.await.expect("nobody is there to answer for");
+
+            let _stream = Stream::start(&endpoint, watch, updates.clone());
+            let ended = async {
+                loop {
+                    match told.recv().await {
+                        Some(Update::Watch(_, WatchUpdate::Ended(why))) => break why,
+                        Some(Update::Watch(_, WatchUpdate::DriveFailed(_))) => {}
+                        _ => panic!("it shows or drives the tab"),
+                    }
+                }
+            };
+            let ended = tokio::time::timeout(within, ended).await;
+            assert_eq!(ended.unwrap(), "The watched session ended.");
+
+            notes.run(&endpoint, updates);
+            match tokio::time::timeout(within, told.recv()).await {
+                Ok(Some(Update::WatchNotes(_, update))) => {
+                    assert_eq!(update.done, Done::Ended);
+                    assert!(update.error.unwrap().contains("ended"));
+                }
+                _ => panic!("the notes go on"),
+            }
+        });
+        restarted.is_untouched();
     }
 }

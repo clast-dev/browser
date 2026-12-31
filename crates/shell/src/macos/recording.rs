@@ -1,6 +1,7 @@
 //! Element recording in the Mac window: the buttons that start one, on the
 //! window's own page or in a watched tab, and the shared bar.
 
+use clast_browser_sdk::LocalEndpoint;
 use gpui::Subscription;
 
 use super::*;
@@ -16,8 +17,20 @@ pub(super) struct Request {
 enum Target {
     /// The element picked on the window's own page, and the page's revision.
     Own(String, u64),
-    /// The one the person picks in the watched tab of this session.
-    Watched(String),
+    /// The one the person picks in the watched tab of this session, and when
+    /// that was made ([`Shell::session_made`]).
+    Watched(String, Option<u64>),
+}
+
+impl Target {
+    /// `endpoint`, for the watched session alone if it is about one.
+    fn of(&self, endpoint: &Endpoint) -> LocalEndpoint {
+        let endpoint = LocalEndpoint::from(endpoint);
+        match self {
+            Self::Watched(session, made) => endpoint.for_session(session, *made),
+            Self::Own(..) => endpoint,
+        }
+    }
 }
 
 impl Request {
@@ -32,8 +45,9 @@ impl Request {
             target,
             recorder,
         } = self;
+        let endpoint = target.of(endpoint);
         let (source, own) = match target {
-            Target::Watched(session) => (Source::Watched(session), None),
+            Target::Watched(session, _) => (Source::Watched(session), None),
             Target::Own(reference, revision) => {
                 if let Err(error) = session.pause_annotation(&tab).await {
                     return recorder.refuse(error.to_string()).await;
@@ -42,7 +56,6 @@ impl Request {
                 (Source::Own(token, reference, revision), Some(done))
             }
         };
-        let endpoint = endpoint.clone();
         tokio::spawn(async move {
             recorder.run(&endpoint, &tab, source).await;
             if let Some(done) = own {
@@ -167,7 +180,7 @@ impl Shell {
             .disabled(watch.driving || self.annotating_watched() || self.recording.is_open(cx))
             .on_click(cx.listener(|shell, _, _, cx| {
                 if let Some(watch) = &shell.watching {
-                    let target = Target::Watched(watch.session.clone());
+                    let target = Target::Watched(watch.session.clone(), watch.created_ms);
                     shell.begin_clip(watch.tab.clone(), target, cx);
                 }
             }));
@@ -178,7 +191,7 @@ impl Shell {
         if self.recording.is_open(cx) {
             return;
         }
-        let watched = matches!(target, Target::Watched(_));
+        let watched = matches!(target, Target::Watched(..));
         let (recorder, feed) = recording::channel();
         let request = Request {
             tab,
@@ -192,5 +205,34 @@ impl Shell {
         self.recording
             .view
             .update(cx, |view, cx| view.begin(watched, feed, cx));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::recording::Progress;
+
+    #[test]
+    fn a_recording_never_picks_in_a_session_that_got_the_id_since() {
+        let mut restarted = Restarted::new();
+        let (recorder, mut feed) = recording::channel();
+        let before = restarted.before.clone();
+        let target = Target::Watched(before.id.clone(), Some(before.created_ms));
+        let endpoint = target.of(&restarted.endpoint);
+        let recording = recorder.run(&endpoint, &restarted.tab, Source::Watched(before.id));
+        let ended = restarted.runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(5), recording)
+                .await
+                .expect("no pick waits");
+            feed.progress.recv().await
+        });
+        match ended {
+            Some(Progress::Done(clip, why)) => {
+                assert_eq!((clip.len(), why.as_str()), (0, "The session ended"));
+            }
+            _ => panic!("the pick started"),
+        }
+        restarted.is_untouched();
     }
 }

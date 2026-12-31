@@ -938,6 +938,7 @@ mod tests {
             let (_drive, drive) = mpsc::unbounded_channel();
             let start = WatchStart {
                 session: before.id.clone(),
+                created_ms: Some(before.created_ms),
                 tab: machine.tab.clone(),
                 slot: Arc::default(),
                 stop,

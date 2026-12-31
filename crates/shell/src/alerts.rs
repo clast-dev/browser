@@ -14,18 +14,13 @@ use crate::status::reason;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Alert {
     pub session: String,
-    /// `None` for a session of this computer.
-    pub server: Option<OnServer>,
+    /// When the session was made, if known. A service that starts anew gives
+    /// the ids to other sessions, which only their time tells apart.
+    pub created_ms: Option<u64>,
+    /// The server's name; `None` for a session of this computer.
+    pub server: Option<String>,
     pub about: About,
     pub text: String,
-}
-
-/// Where a session is that is not of this computer. A service that starts
-/// anew gives the ids to other sessions, which only their time tells apart.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct OnServer {
-    pub name: String,
-    pub created_ms: u64,
 }
 
 /// What each server in the list says: its sessions, or `None` while it does
@@ -52,20 +47,21 @@ pub enum About {
 
 impl Alert {
     pub fn id(&self) -> String {
+        let session = match self.created_ms {
+            Some(made) => format!("{}@{made}", self.session),
+            None => self.session.clone(),
+        };
         match &self.about {
             About::Request { request, .. } => match &self.server {
-                Some(on) => format!(
-                    "{SERVER}{}/{}@{}/{request}",
-                    on.name, self.session, on.created_ms
-                ),
-                None => format!("{}/{request}", self.session),
+                Some(server) => format!("{SERVER}{server}/{session}/{request}"),
+                None => format!("{session}/{request}"),
             },
-            About::VisibleTab(tab) => format!("visible/{}/{tab}", self.session),
+            About::VisibleTab(tab) => format!("visible/{session}/{tab}"),
             About::Join { id, own_space, .. } => {
                 let kind = if *own_space { "space" } else { "join" };
-                format!("{kind}/{}/{id}", self.session)
+                format!("{kind}/{session}/{id}")
             }
-            About::Signin(request) => format!("signin/{}/{request}", self.session),
+            About::Signin(request) => format!("signin/{session}/{request}"),
         }
     }
 
@@ -75,7 +71,7 @@ impl Alert {
     }
 
     pub fn join(
-        session: String,
+        (session, created_ms): (String, Option<u64>),
         (id, own_space): (u64, bool),
         name: &str,
         project: Option<String>,
@@ -87,6 +83,7 @@ impl Alert {
         };
         Self {
             session,
+            created_ms,
             server: None,
             about: About::Join {
                 id,
@@ -97,18 +94,26 @@ impl Alert {
         }
     }
 
+    /// Opening it shows the window's prompt, never the session, so its time
+    /// does not matter.
     pub fn signin(session: String, request: u64, text: String) -> Self {
         Self {
             session,
+            created_ms: None,
             server: None,
             about: About::Signin(request),
             text,
         }
     }
 
-    pub fn visible_tab(session: String, tab: String, name: &str) -> Self {
+    pub fn visible_tab(
+        (session, created_ms): (String, Option<u64>),
+        tab: String,
+        name: &str,
+    ) -> Self {
         Self {
             session,
+            created_ms,
             server: None,
             about: About::VisibleTab(tab),
             text: format!("{name} opened a visible tab"),
@@ -295,8 +300,9 @@ impl Alerts {
             stays
         });
         self.held.retain(|held| {
-            let on = held.server.as_ref().map(|on| on.name.as_str());
-            !matches!(held.about, About::Request { .. }) || on != server || listed(&held.id())
+            !matches!(held.about, About::Request { .. })
+                || held.server.as_deref() != server
+                || listed(&held.id())
         });
         for alert in open {
             let on = server.map(str::to_owned);
@@ -370,10 +376,8 @@ pub fn requests<'a>(
         }
         session.human_requests.iter().map(move |request| Alert {
             session: session.id.clone(),
-            server: server.map(|server| OnServer {
-                name: server.to_owned(),
-                created_ms: session.created_ms,
-            }),
+            created_ms: Some(session.created_ms),
+            server: server.map(str::to_owned),
             about: About::Request {
                 tab: request.tab.clone(),
                 request: request.request.clone(),
@@ -417,22 +421,31 @@ pub fn server_of(id: &str) -> Option<&str> {
     id.strip_prefix(SERVER)?.rsplitn(3, '/').nth(2)
 }
 
+/// The session a notification names, and when it was made. One from before the
+/// app wrote the time has none.
+pub type Named<'a> = (&'a str, Option<u64>);
+
 /// Convert a notification's identifier to the session and tab or request
 /// it names on this computer. Keep existing request identifiers readable.
-pub fn notification_target(id: &str) -> Option<(&str, Target)> {
-    if let Some(visible) = id.strip_prefix("visible/") {
+pub fn notification_target(id: &str) -> Option<(Named<'_>, Target)> {
+    let (session, target) = if let Some(visible) = id.strip_prefix("visible/") {
         let (session, tab) = visible.rsplit_once('/')?;
-        Some((session, Target::Tab(tab.to_owned())))
+        (session, Target::Tab(tab.to_owned()))
     } else if let Some(join) = id.strip_prefix("join/") {
-        join_target(join, false)
+        join_target(join, false)?
     } else if let Some(signin) = id.strip_prefix("signin/") {
-        Some((signin.rsplit_once('/')?.0, Target::Signin))
+        (signin.rsplit_once('/')?.0, Target::Signin)
     } else if let Some(space) = id.strip_prefix("space/") {
-        join_target(space, true)
+        join_target(space, true)?
     } else {
         let (session, request) = id.rsplit_once('/')?;
-        Some((session, Target::Request(request.to_owned())))
-    }
+        (session, Target::Request(request.to_owned()))
+    };
+    let named = match session.rsplit_once('@') {
+        Some((session, made)) => (session, Some(made.parse().ok()?)),
+        None => (session, None),
+    };
+    Some((named, target))
 }
 
 fn join_target(join: &str, own_space: bool) -> Option<(&str, Target)> {
@@ -543,6 +556,7 @@ mod tests {
             steps,
             [Step::Notify(Alert {
                 session: "w1".into(),
+                created_ms: Some(0),
                 server: None,
                 about: About::Request {
                     tab: "t1".into(),
@@ -554,7 +568,7 @@ mod tests {
         assert_eq!(alerts.update(&listed), []);
         assert_eq!(alerts.update(&listed), []);
         let second = [session("w1", "headless", &[("t1", "h1"), ("t2", "h2")])];
-        assert_eq!(notified(&alerts.update(&second)), ["w1/h2"]);
+        assert_eq!(notified(&alerts.update(&second)), ["w1@0/h2"]);
     }
 
     #[test]
@@ -575,10 +589,10 @@ mod tests {
         assert_eq!(notified(&steps), [two]);
         assert_eq!(alerts.update_servers(&servers(asks(), None)), []);
         assert_eq!([one, two].map(server_of), [Some("me@one"), Some("/two/x")]);
-        assert_eq!(server_of("w1/h1"), None);
+        assert_eq!(server_of("w1@0/h1"), None);
 
         // What ends on one, or here, ends nothing on another.
-        assert_eq!(alerts.update(&[]), [Step::Withdraw("w1/h1".into())]);
+        assert_eq!(alerts.update(&[]), [Step::Withdraw("w1@0/h1".into())]);
         let steps = alerts.update_servers(&servers(Some(Vec::new()), asks()));
         assert_eq!(steps, [Step::Withdraw(one.into())]);
         // A server that started anew gives the ids to other sessions.
@@ -602,7 +616,7 @@ mod tests {
             session("w1", "headless", &[("t1", "h1")]),
             session("w2", "headless", &[("t1", "h1")]),
         ];
-        assert_eq!(notified(&alerts.update(&listed)), ["w1/h1", "w2/h1"]);
+        assert_eq!(notified(&alerts.update(&listed)), ["w1@0/h1", "w2@0/h1"]);
     }
 
     #[test]
@@ -610,8 +624,19 @@ mod tests {
         let mut alerts = Alerts::new(Permission::Granted);
         alerts.update(&[session("w1", "headless", &[("t1", "h1")])]);
         let none = [session("w1", "headless", &[])];
-        assert_eq!(alerts.update(&none), [Step::Withdraw("w1/h1".into())]);
+        assert_eq!(alerts.update(&none), [Step::Withdraw("w1@0/h1".into())]);
         assert_eq!(alerts.update(&none), []);
+    }
+
+    #[test]
+    fn a_session_that_got_the_id_after_a_restart_alerts_anew() {
+        let mut alerts = Alerts::new(Permission::Granted);
+        let mut listed = [session("w1", "headless", &[("t1", "h1")])];
+        alerts.update(&listed);
+        listed[0].created_ms = 7;
+        let steps = alerts.update(&listed);
+        assert_eq!(steps[0], Step::Withdraw("w1@0/h1".into()));
+        assert_eq!(notified(&steps), ["w1@7/h1"]);
     }
 
     #[test]
@@ -625,7 +650,7 @@ mod tests {
         assert_eq!(alerts.update(&renamed), []);
         assert_eq!(
             notified(&alerts.set_permission(Permission::Granted)),
-            ["w1/h1"]
+            ["w1@0/h1"]
         );
         assert_eq!(alerts.update(&listed), []);
     }
@@ -636,10 +661,10 @@ mod tests {
         let listed = [session("w1", "headless", &[("t1", "h1")])];
         assert_eq!(alerts.update(&listed), [Step::Ask]);
         let steps = alerts.set_permission(Permission::Unavailable("denied".into()));
-        assert!(matches!(&steps[..], [Step::Banner(alert)] if alert.id() == "w1/h1"));
+        assert!(matches!(&steps[..], [Step::Banner(alert)] if alert.id() == "w1@0/h1"));
         let more = [session("w1", "headless", &[("t1", "h1"), ("t2", "h2")])];
         assert!(
-            matches!(&alerts.update(&more)[..], [Step::Banner(alert)] if alert.id() == "w1/h2")
+            matches!(&alerts.update(&more)[..], [Step::Banner(alert)] if alert.id() == "w1@0/h2")
         );
     }
 
@@ -710,40 +735,43 @@ mod tests {
         assert_eq!(alert.id(), "signin/w1/7");
         assert_eq!(
             notification_target(&alert.id()),
-            Some(("w1", Target::Signin))
+            Some((("w1", None), Target::Signin))
         );
     }
 
     #[test]
     fn a_join_that_ends_before_the_permission_answer_is_never_shown() {
         let mut alerts = Alerts::default();
-        let join = |id| Alert::join("w1".into(), (id, false), "Example agent", None);
+        let join = |id| Alert::join(("w1".into(), Some(5)), (id, false), "Example agent", None);
         assert_eq!(alerts.deliver(join(1)), [Step::Ask]);
         assert_eq!(alerts.deliver(join(2)), []);
         assert_eq!(alerts.update(&[]), [], "no session lists a join");
         assert_eq!(
             alerts.withdraw(join(1).id()),
-            Step::Withdraw("join/w1/1".into())
+            Step::Withdraw("join/w1@5/1".into())
         );
         assert_eq!(
             alerts.set_permission(Permission::Granted),
             [Step::Notify(join(2))]
         );
-        let space = Alert::join("w1".into(), (2, true), "Example agent", None);
+        let space = Alert::join(("w1".into(), Some(5)), (2, true), "Example agent", None);
         assert_eq!(
             space.text,
             "Example agent wants its own space in this browser"
         );
         for (alert, own_space) in [(join(2), false), (space, true)] {
             let target = Target::Join { id: 2, own_space };
-            assert_eq!(notification_target(&alert.id()), Some(("w1", target)));
+            assert_eq!(
+                notification_target(&alert.id()),
+                Some((("w1", Some(5)), target))
+            );
         }
     }
 
     #[test]
     fn visible_tab_alert_survives_request_polling_and_targets_the_tab() {
         let mut alerts = Alerts::default();
-        let alert = Alert::visible_tab("w1".into(), "t1".into(), "Example agent");
+        let alert = Alert::visible_tab(("w1".into(), Some(5)), "t1".into(), "Example agent");
         assert_eq!(alert.text, "Example agent opened a visible tab");
         assert_eq!(alerts.deliver(alert.clone()), [Step::Ask]);
         assert!(alerts.update(&[]).is_empty());
@@ -753,12 +781,11 @@ mod tests {
         );
         assert_eq!(
             notification_target(&alert.id()),
-            Some(("w1", Target::Tab("t1".into())))
+            Some((("w1", Some(5)), Target::Tab("t1".into())))
         );
-        assert_eq!(
-            notification_target("w1/h1"),
-            Some(("w1", Target::Request("h1".into())))
-        );
+        let request = |made| Some((("w1", made), Target::Request("h1".into())));
+        assert_eq!(notification_target("w1@5/h1"), request(Some(5)));
+        assert_eq!(notification_target("w1/h1"), request(None), "an older app");
         let mut dev = Alerts::new(Permission::Unavailable("no bundle id".into()));
         assert_eq!(dev.deliver(alert.clone()), [Step::Banner(alert)]);
     }

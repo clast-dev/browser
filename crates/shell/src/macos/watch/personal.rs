@@ -677,6 +677,7 @@ mod tests {
         let (updates, mut received) = mpsc::channel(16);
         let start = WatchStart {
             session: String::new(),
+            created_ms: None,
             tab: clast_browser_sdk::Tab(tab.0.clone()),
             slot: slot.clone(),
             stop: stopped,

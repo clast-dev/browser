@@ -1393,7 +1393,7 @@ impl WatchWindow {
 
     /// Records the element the person picks next in the page.
     fn record(&mut self, cx: &mut Context<Self>) {
-        let Some(endpoint) = self.link.here().map(LocalEndpoint::endpoint).cloned() else {
+        let Some(endpoint) = self.link.here().cloned() else {
             return;
         };
         if !self.can_pick(cx) || self.annotating() {
