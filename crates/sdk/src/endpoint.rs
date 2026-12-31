@@ -222,16 +222,6 @@ impl Endpoint {
             .is_some_and(|(dir, socket)| crate::unit::installed_daemon(&socket, &dir).is_some())
     }
 
-    /// Why the units from [`Endpoint::install_service`] cannot start the
-    /// service: their `clast-browser` is missing or does not run
-    /// ([`crate::Error::Binary`]). `None` when it does, or without units.
-    /// For a connection that ended without an answer.
-    pub async fn installed_service_problem(&self) -> Option<crate::Error> {
-        let state_dir = std::path::absolute(self.state_dir.as_deref()?).ok()?;
-        let socket = std::path::absolute(&self.socket).ok()?;
-        crate::unit::broken(&socket, &state_dir).await
-    }
-
     /// Stops the running service and waits until it is gone, so that
     /// [`Endpoint::ensure_service`] starts a fresh one: how an app restarts
     /// the service to apply startup settings. The workspace of this
@@ -553,8 +543,16 @@ impl Endpoint {
         let state_dir = self.state_dir.as_deref().ok_or_else(no_state_dir)?;
         let owner = owner_token(state_dir).await?;
         match Client::connect(&self.socket, &owner).await {
-            Err(e) if !matches!(e, Error::Rejected(_)) => {
-                Err(self.installed_service_problem().await.unwrap_or(e))
+            Err(e) if crate::unit::unanswered(&e) => {
+                let (socket, state_dir) = (
+                    std::path::absolute(&self.socket)?,
+                    std::path::absolute(state_dir)?,
+                );
+                let broken = match crate::unit::installed_daemon(&socket, &state_dir) {
+                    Some(program) => crate::unit::broken(&program).await,
+                    None => None,
+                };
+                Err(broken.unwrap_or(e))
             }
             connected => connected,
         }

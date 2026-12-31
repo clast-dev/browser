@@ -546,7 +546,7 @@ async fn a_client_that_connects_while_an_installed_service_ends_gets_the_next_on
     std::thread::scope(|threads| {
         let client = threads.spawn(|| cli(state, &home, &["sessions", "list"]));
         let deadline = Instant::now() + Duration::from_secs(20);
-        while open() == 1 {
+        while open() < 2 {
             assert!(Instant::now() < deadline, "the client did not connect");
             std::thread::sleep(Duration::from_millis(10));
         }

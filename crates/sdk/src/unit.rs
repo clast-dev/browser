@@ -265,11 +265,10 @@ pub(crate) fn installed_daemon(socket: &Path, state_dir: &Path) -> Option<PathBu
     Some(daemon.into())
 }
 
-/// What keeps the service manager from starting the service: the program of
-/// the installed units is missing or does not run. `None` without units.
-pub(crate) async fn broken(socket: &Path, state_dir: &Path) -> Option<Error> {
-    let program = installed_daemon(socket, state_dir)?;
-    let why = match start::resolve(&program) {
+/// Why the service manager cannot start `program`, the one of the installed
+/// units: it is missing or does not run.
+pub(crate) async fn broken(program: &Path) -> Option<Error> {
+    let why = match start::resolve(program) {
         None => "is missing".to_owned(),
         Some(program) => start::unusable(&program).await?,
     };
@@ -279,23 +278,28 @@ pub(crate) async fn broken(socket: &Path, state_dir: &Path) -> Option<Error> {
     )))
 }
 
+/// Whether `error` says that the service gave no answer.
+pub(crate) fn unanswered(error: &Error) -> bool {
+    matches!(error, Error::Protocol(_)) || start::cut_off(error)
+}
+
 /// Why the installed service gave no answer, when `error` says that it did
 /// not. Any other `error` stays.
 pub(crate) async fn explain(error: Error, socket: &Path, state_dir: &Path) -> Error {
-    if !matches!(error, Error::Protocol(_)) && !start::cut_off(&error) {
+    if !unanswered(&error) {
         return error;
     }
-    let units = Units::new(state_dir, socket).ok();
-    let Some(units) = units.filter(|_| installed_daemon(socket, state_dir).is_some()) else {
+    let Some(program) = installed_daemon(socket, state_dir) else {
         return error;
     };
-    match broken(socket, state_dir).await {
-        Some(broken) => broken,
-        None => Error::Protocol(format!(
+    match (broken(&program).await, Units::new(state_dir, socket)) {
+        (Some(broken), _) => broken,
+        (None, Ok(units)) => Error::Protocol(format!(
             "the browser service of {} does not answer ({error}); see {}",
             units.describe(),
             units.logs(state_dir),
         )),
+        (None, Err(_)) => error,
     }
 }
 

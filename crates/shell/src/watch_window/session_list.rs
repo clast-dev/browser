@@ -144,14 +144,6 @@ async fn serve_sessions(
             }
         };
         slow = false;
-        let listing = match listing {
-            // Installed, it cannot start: say so, not that it went away.
-            Err(why) => Err(match endpoint.installed_service_problem().await {
-                Some(problem) => problem.to_string(),
-                None => why,
-            }),
-            listed => listed,
-        };
         let listed = Some((connection, listing));
         // While there is no list, the number says nothing.
         let same = match (&last, &listed) {

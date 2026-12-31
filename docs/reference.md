@@ -132,7 +132,7 @@ state dir>` (`systemd-run --user`), so ending the agent's scope or process
   workspace and still holds its grant, refuses it (`service_busy`, naming
   them).
 - The service exits on its own after `service.exit_idle_after` (default
-  30 minutes, `off` never) with no session and no connection.
+  30 minutes, `off` never) with no session and no connected client.
 - A service that is told to stop, by a client, SIGTERM or Ctrl-C, waits about
   15 seconds at most for its browsers, however many sessions it has. It closes
   them at the same time: running downloads get up to 5 seconds to clean up,

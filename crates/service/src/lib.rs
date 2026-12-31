@@ -329,7 +329,9 @@ pub struct Service {
     me: std::sync::Weak<Self>,
     dev_servers: dev_servers::Discovery,
     /// Open connections of any kind, for [`Service::exit_when_unused`].
-    clients: Arc<Clients>,
+    clients: Arc<std::sync::atomic::AtomicUsize>,
+    /// When a client last asked for the status.
+    asked: std::sync::Mutex<Option<Instant>>,
     /// Set by an accepted [`ClientMessage::Stop`].
     stop: tokio::sync::Notify,
     /// What [`ClientMessage::Status`] reports as the build.
@@ -1495,6 +1497,7 @@ impl Service {
             end_grace: std::sync::Mutex::new(sessions::END_GRACE),
             me: me.clone(),
             clients: Arc::default(),
+            asked: std::sync::Mutex::default(),
             stop: tokio::sync::Notify::new(),
             build: std::sync::Mutex::new(BUILD_ID.to_owned()),
             drive: tokio::sync::watch::Sender::new(None),
@@ -1734,25 +1737,23 @@ impl Service {
     /// Resolves once the service has held no session and had no open
     /// connection for `idle`; the daemon then exits. Settled sessions count
     /// as sessions, settled spaces do not ([`session_ids`]). Checks every
-    /// quarter of `idle`, at least every minute.
+    /// quarter of `idle`, at least every minute. It stays for
+    /// [`AFTER_STATUS`] after it told a client its status.
     pub async fn exit_when_unused(self: Arc<Self>, idle: Duration) {
         let mut tick = tokio::time::interval(check_period(idle));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut since = Instant::now();
-        let mut seen = 0;
         loop {
             tick.tick().await;
             let sessions = self.session_ids().await;
             // Read last: a client can connect during the wait above, and an
             // exit now would close its connection.
-            let clients = self.clients.open.load(std::sync::atomic::Ordering::Relaxed);
-            // One that came and went since the last check is about to connect
-            // again: a client asks for the status first (#1253).
-            let connections = self.clients.ever.load(std::sync::atomic::Ordering::Relaxed);
-            let came = std::mem::replace(&mut seen, connections) != connections;
-            if clients > 0 || came || !sessions.is_empty() {
+            let clients = self.clients.load(std::sync::atomic::Ordering::Relaxed);
+            if clients > 0 || !sessions.is_empty() {
                 since = Instant::now();
-            } else if since.elapsed() >= idle {
+            } else if since.elapsed() >= idle
+                && lock(&self.asked).is_none_or(|asked| asked.elapsed() >= AFTER_STATUS)
+            {
                 return;
             }
         }
@@ -2803,6 +2804,7 @@ impl Service {
                     build: lock(&self.build).clone(),
                     sessions,
                 };
+                *lock(&self.asked) = Some(Instant::now());
                 send(&mut write, &status).await?;
                 return write.shutdown().await;
             }
@@ -10513,34 +10515,23 @@ fn ends_watch(code: ErrorCode) -> bool {
     )
 }
 
-/// The connections to the service.
-#[derive(Default)]
-struct Clients {
-    open: std::sync::atomic::AtomicUsize,
-    /// With the closed ones.
-    ever: std::sync::atomic::AtomicUsize,
-}
+/// How long the service does not exit after it answered a status request: the
+/// client connects next, and an exit in between would fail that (#1253).
+const AFTER_STATUS: Duration = Duration::from_secs(2);
 
 /// Counts one open connection while it lives.
-struct Connected(Arc<Clients>);
+struct Connected(Arc<std::sync::atomic::AtomicUsize>);
 
 impl Connected {
-    fn count(clients: &Arc<Clients>) -> Self {
-        clients
-            .ever
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        clients
-            .open
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    fn count(clients: &Arc<std::sync::atomic::AtomicUsize>) -> Self {
+        clients.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Self(clients.clone())
     }
 }
 
 impl Drop for Connected {
     fn drop(&mut self) {
-        self.0
-            .open
-            .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -12749,29 +12740,6 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(10), unused)
             .await
             .expect("the service exits once the client is gone");
-    }
-
-    /// #1253: a client asks for the status and then connects again. An exit
-    /// in between would drop the second connection.
-    #[tokio::test]
-    async fn a_client_that_came_and_went_between_two_checks_keeps_the_service() {
-        use super::{Connected, Service};
-        use clast_browser_engine_fake::FakeEngine;
-        use std::time::{Duration, Instant};
-
-        let files = tempfile::tempdir().unwrap();
-        let (service, _) = Service::new(FakeEngine, files.path().to_path_buf());
-        let idle = Duration::from_millis(200);
-        let grants = service.grants.write().await;
-        let mut unused = std::pin::pin!(service.clone().exit_when_unused(idle));
-        // The check waits for the grants until the service was unused for long
-        // enough.
-        assert!(tokio::time::timeout(idle * 2, &mut unused).await.is_err());
-        drop(Connected::count(&service.clients));
-        let gone = Instant::now();
-        drop(grants);
-        unused.await;
-        assert!(gone.elapsed() >= idle, "{:?}", gone.elapsed());
     }
 
     #[tokio::test]

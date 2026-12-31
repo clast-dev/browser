@@ -225,7 +225,7 @@ impl Pause {
 /// [`probe`], asked again while a service that is exiting cuts it off
 /// (#769). The next try finds no service, or the one that took its place.
 /// None does when `installed`, the program that the service manager starts,
-/// is gone or does not run.
+/// is gone or does not run; that is the error then.
 async fn probe_past_exit(socket: &Path, installed: Option<&Path>) -> Result<Probe> {
     let deadline = Instant::now() + PROBE_TIMEOUT;
     let mut pause = Pause::new();
@@ -236,15 +236,12 @@ async fn probe_past_exit(socket: &Path, installed: Option<&Path>) -> Result<Prob
         if !probe.as_ref().is_err_and(cut_off) || Instant::now() > deadline {
             return probe;
         }
-        if let Some(program) = installed {
-            let broken = match resolve(program) {
-                None => true,
-                // Once is what a service that exits does.
-                Some(program) => tries == 2 && unusable(&program).await.is_some(),
-            };
-            if broken {
-                return probe;
-            }
+        // Cut off once is what a service that exits does.
+        if let Some(program) = installed
+            && (tries == 2 || resolve(program).is_none())
+            && let Some(broken) = crate::unit::broken(program).await
+        {
+            return Err(broken);
         }
         pause.after(&probe).await;
     }
