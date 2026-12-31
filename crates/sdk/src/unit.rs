@@ -108,9 +108,10 @@ pub(crate) async fn install(
 async fn load_and_check(units: &Units, socket: &Path, state_dir: &Path) -> Result<()> {
     blocking(units, Units::load).await?;
     let deadline = std::time::Instant::now() + start::START_TIMEOUT;
+    let mut pause = start::Pause::new();
     loop {
         let probe = start::probe(socket).await;
-        match probe {
+        match &probe {
             Ok(Probe::Running(status)) if status.speaks_ours() => return Ok(()),
             Ok(Probe::Running(status)) => {
                 return Err(Error::Protocol(format!(
@@ -132,7 +133,7 @@ async fn load_and_check(units: &Units, socket: &Path, state_dir: &Path) -> Resul
                 units.logs(state_dir),
             )));
         }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        pause.after(&probe).await;
     }
 }
 
@@ -262,6 +263,40 @@ pub(crate) fn installed_daemon(socket: &Path, state_dir: &Path) -> Option<PathBu
     // `install` refuses a path that is not UTF-8.
     let daemon = std::fs::read_to_string(daemon_record(state_dir, socket)).ok()?;
     Some(daemon.into())
+}
+
+/// What keeps the service manager from starting the service: the program of
+/// the installed units is missing or does not run. `None` without units.
+pub(crate) async fn broken(socket: &Path, state_dir: &Path) -> Option<Error> {
+    let program = installed_daemon(socket, state_dir)?;
+    let why = match start::resolve(&program) {
+        None => "is missing".to_owned(),
+        Some(program) => start::unusable(&program).await?,
+    };
+    Some(Error::Binary(format!(
+        "{} {why}; the installed browser service starts from this file: put it back, or run `clast-browser install-service` with another clast-browser",
+        program.display()
+    )))
+}
+
+/// Why the installed service gave no answer, when `error` says that it did
+/// not. Any other `error` stays.
+pub(crate) async fn explain(error: Error, socket: &Path, state_dir: &Path) -> Error {
+    if !matches!(error, Error::Protocol(_)) && !start::cut_off(&error) {
+        return error;
+    }
+    let units = Units::new(state_dir, socket).ok();
+    let Some(units) = units.filter(|_| installed_daemon(socket, state_dir).is_some()) else {
+        return error;
+    };
+    match broken(socket, state_dir).await {
+        Some(broken) => broken,
+        None => Error::Protocol(format!(
+            "the browser service of {} does not answer ({error}); see {}",
+            units.describe(),
+            units.logs(state_dir),
+        )),
+    }
 }
 
 /// Where install records the units' binary.
@@ -603,9 +638,12 @@ fn systemd_units(
         .iter()
         .map(|(k, v)| format!("Environment={}\n", quote(&format!("{k}={v}"))))
         .collect();
+    // FlushPending: a connection that a service left waiting when it ended
+    // would start the next one, without an end when none can start (#1253).
+    // Clients ask again.
     let socket_unit = format!(
         "[Unit]\nDescription=Clast Browser service socket for {state}\n\n\
-         [Socket]\nListenStream={}\nSocketMode=0600\nAccept=no\nRemoveOnStop=yes\n\n\
+         [Socket]\nListenStream={}\nSocketMode=0600\nAccept=no\nRemoveOnStop=yes\nFlushPending=yes\n\n\
          [Install]\nWantedBy=sockets.target\n",
         socket.to_string_lossy().replace('%', "%%"),
     );
@@ -734,6 +772,7 @@ mod tests {
         assert!(socket.contains("ListenStream=/s/100%%.sock\n"), "{socket}");
         assert!(socket.contains("Accept=no\n") && socket.contains("SocketMode=0600\n"));
         assert!(socket.contains("WantedBy=sockets.target\n"));
+        assert!(socket.contains("FlushPending=yes\n"), "{socket}");
         assert!(
             service.contains(
                 "ExecStart=\"/opt/my tools/clast-browser\" \"serve\" \"--socket\" \"/s/100%%.sock\" \"--state-dir\" \"/$$HOME\"\n"

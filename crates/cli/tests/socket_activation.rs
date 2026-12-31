@@ -193,6 +193,15 @@ fn manager_home(dir: &Path) -> Option<std::path::PathBuf> {
     user_systemd.then(|| std::env::var_os("HOME").map(Into::into))?
 }
 
+/// Uninstalls when the test ends, also when it fails midway.
+struct Uninstall<'a>(&'a Path, &'a Path);
+
+impl Drop for Uninstall<'_> {
+    fn drop(&mut self) {
+        let _ = cli(self.0, self.1, &["uninstall-service"]);
+    }
+}
+
 #[tokio::test]
 async fn installed_units_start_the_service_on_the_first_connection() {
     let dir = state_dir();
@@ -204,14 +213,7 @@ async fn installed_units_start_the_service_on_the_first_connection() {
         return;
     };
 
-    // Uninstalls should the test fail midway.
-    struct Installed<'a>(&'a Path, &'a Path);
-    impl Drop for Installed<'_> {
-        fn drop(&mut self) {
-            let _ = cli(self.0, self.1, &["uninstall-service"]);
-        }
-    }
-    let _installed = Installed(state, &home);
+    let _uninstall = Uninstall(state, &home);
     // A copy, so the test can update it in place.
     let installed = home_dir.path().join("clast-browser");
     let replace_installed = || {
@@ -432,4 +434,114 @@ async fn a_failed_install_leaves_no_units_and_clients_start_the_service() {
         .args(["-TERM", "-f", "--"])
         .arg(format!("--state-dir {}", state.display()))
         .status();
+}
+
+fn put_program(path: &Path, body: &str) {
+    let partial = path.with_extension("new");
+    std::fs::write(&partial, body).unwrap();
+    std::fs::set_permissions(&partial, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::rename(&partial, path).unwrap();
+}
+
+/// #1253: systemd started such a service about three times a second, for days.
+#[tokio::test]
+async fn an_installed_service_that_cannot_start_is_named_and_not_started_without_end() {
+    let dir = state_dir();
+    let state = dir.path();
+    let socket = state.join("browser.sock");
+    let home_dir = tempfile::tempdir().unwrap();
+    let Some(home) = manager_home(home_dir.path()) else {
+        eprintln!("skipped: no user systemd here");
+        return;
+    };
+    let _uninstall = Uninstall(state, &home);
+    let program = home_dir.path().join("clast-browser");
+    let works = format!("#!/bin/sh\nexec '{CLI}' \"$@\"\n");
+    put_program(&program, &works);
+    let out = cli_with(state, &home, &program, &["install-service"]);
+    assert!(out.status.success(), "{}", text(&out));
+    wait_for("the unused service to exit", || !serving(state)).await;
+
+    // As the npm package's script does when its binary is gone.
+    let starts = home_dir.path().join("starts");
+    let gone = home_dir.path().join("gone/clast-browser");
+    put_program(
+        &program,
+        &format!(
+            "#!/bin/sh\necho >> '{}'\nexec '{}' \"$@\"\n",
+            starts.display(),
+            gone.display()
+        ),
+    );
+    if cfg!(target_os = "linux") {
+        // systemd drops the connection once the service ended. One from
+        // before it noticed that the last service exited starts none.
+        while !starts.exists() {
+            let mut waiting = tokio::net::UnixStream::connect(&socket).await.unwrap();
+            let mut byte = [0; 1];
+            let ended = tokio::io::AsyncReadExt::read(&mut waiting, &mut byte);
+            let ended = tokio::time::timeout(Duration::from_secs(20), ended).await;
+            assert!(matches!(ended, Ok(Ok(0) | Err(_))), "{ended:?}");
+        }
+        sleep(Duration::from_secs(2)).await;
+        assert_eq!(std::fs::read_to_string(&starts).unwrap(), "\n");
+    }
+    let names_the_program = |why: &str| {
+        let out = cli(state, &home, &["sessions", "list"]);
+        assert!(!out.status.success(), "{}", text(&out));
+        let said = String::from_utf8_lossy(&out.stderr);
+        for part in [program.to_str().unwrap(), why, "install-service"] {
+            assert!(said.contains(part), "{part}: {}", text(&out));
+        }
+    };
+    names_the_program("does not run here");
+    std::fs::remove_file(&program).unwrap();
+    names_the_program("is missing");
+
+    // Once it is back, a connection is enough.
+    put_program(&program, &works);
+    let status = ask(connect(&socket), json!({ "type": "status" })).await;
+    assert_eq!(status["type"], "status", "{status}");
+}
+
+/// systemd drops a connection that waits when the service ends (#1253).
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_client_that_connects_while_an_installed_service_ends_gets_the_next_one() {
+    let dir = state_dir();
+    let state = dir.path();
+    std::fs::write(
+        state.join("settings.toml"),
+        SETTINGS.replace("\"2s\"", "\"10m\""),
+    )
+    .unwrap();
+    let home_dir = tempfile::tempdir().unwrap();
+    let Some(home) = manager_home(home_dir.path()) else {
+        eprintln!("skipped: no user systemd here");
+        return;
+    };
+    let _uninstall = Uninstall(state, &home);
+    let out = cli(state, &home, &["install-service"]);
+    assert!(out.status.success(), "{}", text(&out));
+    let token = || std::fs::read_to_string(state.join("owner-token")).unwrap();
+    let first = token();
+    let signal = |signal: &str| {
+        let sent = std::process::Command::new("pkill")
+            .args([signal, "-f", "--"])
+            .arg(format!("--state-dir {}", state.display()))
+            .status();
+        assert!(sent.unwrap().success());
+    };
+
+    // Stopped, it accepts nothing more: the client waits in the queue.
+    signal("-STOP");
+    std::thread::scope(|threads| {
+        let client = threads.spawn(|| cli(state, &home, &["sessions", "list"]));
+        std::thread::sleep(Duration::from_secs(1));
+        assert!(!client.is_finished());
+        signal("-KILL");
+        let out = client.join().unwrap();
+        assert!(out.status.success(), "{}", text(&out));
+    });
+    assert_ne!(token(), first, "a new service answered");
 }

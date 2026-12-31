@@ -191,21 +191,53 @@ pub(crate) async fn probe(socket: &Path) -> Result<Probe> {
     }
 }
 
+/// Whether the connection ended before an answer came: the service exited, or
+/// its service manager dropped the connection.
+pub(crate) fn cut_off(error: &Error) -> bool {
+    use std::io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset, UnexpectedEof};
+    matches!(error, Error::Io(e) if matches!(
+        e.kind(),
+        BrokenPipe | ConnectionAborted | ConnectionReset | UnexpectedEof
+    ))
+}
+
+/// The pauses between probes. They grow while the probes are cut off: with
+/// units installed each one starts the service again, and systemd gives up a
+/// socket that starts it 20 times within 2 s.
+pub(crate) struct Pause(Duration);
+
+impl Pause {
+    const FIRST: Duration = Duration::from_millis(25);
+
+    pub(crate) fn new() -> Self {
+        Self(Self::FIRST)
+    }
+
+    pub(crate) async fn after(&mut self, probe: &Result<Probe>) {
+        if !probe.as_ref().is_err_and(cut_off) {
+            self.0 = Self::FIRST;
+        }
+        tokio::time::sleep(self.0).await;
+        self.0 = (self.0 * 2).min(Duration::from_secs(1));
+    }
+}
+
 /// [`probe`], asked again while a service that is exiting cuts it off
 /// (#769). The next try finds no service, or the one that took its place.
-pub(crate) async fn probe_past_exit(socket: &Path) -> Result<Probe> {
-    use std::io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset, UnexpectedEof};
+/// None does when the program that the service manager starts, `installed`,
+/// is gone.
+async fn probe_past_exit(socket: &Path, installed: Option<&Path>) -> Result<Probe> {
     let deadline = Instant::now() + PROBE_TIMEOUT;
+    let mut pause = Pause::new();
     loop {
-        match probe(socket).await {
-            Err(Error::Io(e))
-                if matches!(
-                    e.kind(),
-                    BrokenPipe | ConnectionAborted | ConnectionReset | UnexpectedEof
-                ) && Instant::now() < deadline => {}
-            probe => return probe,
+        let probe = probe(socket).await;
+        if !probe.as_ref().is_err_and(cut_off)
+            || Instant::now() > deadline
+            || installed.is_some_and(|program| resolve(program).is_none())
+        {
+            return probe;
         }
-        tokio::time::sleep(Duration::from_millis(25)).await;
+        pause.after(&probe).await;
     }
 }
 
@@ -231,9 +263,6 @@ async fn round_trip(stream: Stream, message: &ClientMessage) -> Result<Option<Se
 }
 
 pub(crate) async fn ensure(socket: &Path, state_dir: &Path, daemon: &Path) -> Result<Ensured> {
-    if autostart_off() {
-        return Ok(Ensured::Off);
-    }
     // A service manager starts the daemon in another working directory.
     let (socket, state_dir) = (
         std::path::absolute(socket)?,
@@ -243,12 +272,23 @@ pub(crate) async fn ensure(socket: &Path, state_dir: &Path, daemon: &Path) -> Re
     // With units installed (#933) the manager starts their binary, never
     // the client's: compare with that one, or every call would replace it.
     let installed = crate::unit::installed_daemon(socket, state_dir);
+    let ask = async || match probe_past_exit(socket, installed.as_deref()).await {
+        Err(e) => Err(crate::unit::explain(e, socket, state_dir).await),
+        probe => probe,
+    };
+    if autostart_off() {
+        // The next connection starts an installed one all the same.
+        if installed.is_some() {
+            ask().await?;
+        }
+        return Ok(Ensured::Off);
+    }
     let build = installed
         .clone()
         .or_else(|| resolve(daemon))
         .and_then(|exe| build_of(&exe));
     let build = build.as_deref();
-    match probe_past_exit(socket).await? {
+    match ask().await? {
         Probe::Legacy => return Ok(Ensured::Running),
         Probe::Running(status) => match status.plan(build) {
             Plan::Use => return Ok(Ensured::Running),
@@ -259,7 +299,7 @@ pub(crate) async fn ensure(socket: &Path, state_dir: &Path, daemon: &Path) -> Re
     }
     let _lock = StartLock::take(state_dir).await?;
     // Someone may have started or replaced it while this call waited.
-    let restarted = match probe_past_exit(socket).await? {
+    let restarted = match ask().await? {
         Probe::Legacy => return Ok(Ensured::Running),
         Probe::Absent => false,
         Probe::Running(status) => match status.plan(build) {
@@ -281,16 +321,20 @@ pub(crate) async fn ensure(socket: &Path, state_dir: &Path, daemon: &Path) -> Re
                         return Ok(Ensured::Running);
                     }
                 }
-                if stop(socket, state_dir, None).await?.is_err() {
+                let stopped = match stop(socket, state_dir, None).await {
+                    Err(e) => return Err(crate::unit::explain(e, socket, state_dir).await),
+                    Ok(stopped) => stopped,
+                };
+                if stopped.is_err() {
                     // A session appeared after the status: keep this one
                     // if it can, as with sessions from the start.
-                    return match probe_past_exit(socket).await? {
+                    return match ask().await? {
                         Probe::Running(s) if !s.speaks_ours() => Err(outdated(&s)),
                         _ => Ok(Ensured::Running),
                     };
                 }
                 // The service manager already started the installed one.
-                if let Probe::Running(s) = probe_past_exit(socket).await? {
+                if let Probe::Running(s) = ask().await? {
                     return if s.speaks_ours() {
                         Ok(Ensured::Restarted)
                     } else {
@@ -345,6 +389,7 @@ pub(crate) async fn stop(
         Err(busy) => return Ok(Err(busy)),
     };
     let deadline = Instant::now() + START_TIMEOUT;
+    let mut pause = Pause::new();
     // A probe that races the old listener's teardown can fail mid-exchange
     // (reset, broken pipe); only a refused or missing socket means gone.
     // When a service manager holds the socket (#933) it starts a new
@@ -355,7 +400,8 @@ pub(crate) async fn stop(
             .is_ok_and(|t| t != token)
     };
     loop {
-        match probe(socket).await {
+        let probe = probe(socket).await;
+        match &probe {
             Ok(Probe::Absent) => break,
             Ok(Probe::Running(_)) if replaced().await => break,
             _ => {}
@@ -365,7 +411,7 @@ pub(crate) async fn stop(
                 "the old browser service did not exit after agreeing to stop".into(),
             ));
         }
-        tokio::time::sleep(Duration::from_millis(25)).await;
+        pause.after(&probe).await;
     }
     Ok(Ok(()))
 }
@@ -587,10 +633,18 @@ pub(crate) async fn usable(daemon: &Path) -> Result<PathBuf> {
         )));
     };
     let exe = std::path::absolute(exe)?;
-    if is_legacy(&exe) || std::env::current_exe().is_ok_and(|own| own == exe) {
-        return Ok(exe);
+    match unusable(&exe).await {
+        Some(why) => Err(Error::Binary(format!("{} {why}; {FIX}", exe.display()))),
+        None => Ok(exe),
     }
-    let mut version = tokio::process::Command::new(&exe);
+}
+
+/// Why the file `exe` cannot run the service, as [`usable`] tells.
+pub(crate) async fn unusable(exe: &Path) -> Option<String> {
+    if is_legacy(exe) || std::env::current_exe().is_ok_and(|own| own == exe) {
+        return None;
+    }
+    let mut version = tokio::process::Command::new(exe);
     version
         .arg("--version")
         .stdin(std::process::Stdio::null())
@@ -601,7 +655,7 @@ pub(crate) async fn usable(daemon: &Path) -> Result<PathBuf> {
         Ok(Ok(out)) if out.status.success() => {
             let said = String::from_utf8_lossy(&out.stdout);
             if said.split_whitespace().count() == 1 {
-                return Ok(exe);
+                return None;
             }
             "is not clast-browser".to_owned()
         }
@@ -610,7 +664,7 @@ pub(crate) async fn usable(daemon: &Path) -> Result<PathBuf> {
             // The old daemon's usage names `serve` too, which it does not take.
             let daemon = err.contains("unknown argument");
             match out.status.code() {
-                Some(2) if err.contains("clast-browser serve") && !daemon => return Ok(exe),
+                Some(2) if err.contains("clast-browser serve") && !daemon => return None,
                 Some(2) => "is too old to run the browser service".to_owned(),
                 _ => {
                     let line = err.lines().next().unwrap_or_default();
@@ -624,7 +678,7 @@ pub(crate) async fn usable(daemon: &Path) -> Result<PathBuf> {
             START_TIMEOUT.as_secs()
         ),
     };
-    Err(Error::Binary(format!("{} {why}; {FIX}", exe.display())))
+    Some(why)
 }
 
 /// The service just started from `daemon` speaks no protocol of this client.
