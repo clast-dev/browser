@@ -238,8 +238,25 @@ async fn an_unused_service_stops_when_asked_or_after_its_idle_time() {
     tokio::time::sleep(idle * 3).await;
     assert!(!exit.is_finished(), "an open connection keeps the service");
     drop(client);
-    tokio::time::timeout(Duration::from_secs(2), exit)
+    tokio::time::timeout(Duration::from_secs(10), exit)
         .await
         .expect("exits once unused")
         .unwrap();
+}
+
+/// #1253: a client asks for the status and then connects. An exit in between
+/// would fail the second connection.
+#[tokio::test]
+async fn a_service_stays_a_moment_after_it_told_its_status() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("browser.sock");
+    let listener = clast_browser_os::local::Listener::bind(&socket).unwrap();
+    let (service, _) = Service::new(FakeEngine, dir.path().join("files"));
+    tokio::spawn(service.clone().serve(listener));
+
+    let before = std::time::Instant::now();
+    let status = ask(&socket, json!({ "type": "status" })).await;
+    assert_eq!(status["type"], "status", "{status}");
+    service.exit_when_unused(Duration::from_millis(10)).await;
+    assert!(before.elapsed() >= Duration::from_secs(2));
 }

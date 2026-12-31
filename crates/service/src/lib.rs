@@ -330,6 +330,8 @@ pub struct Service {
     dev_servers: dev_servers::Discovery,
     /// Open connections of any kind, for [`Service::exit_when_unused`].
     clients: Arc<std::sync::atomic::AtomicUsize>,
+    /// When a client last asked for the status.
+    asked: std::sync::Mutex<Option<Instant>>,
     /// Set by an accepted [`ClientMessage::Stop`].
     stop: tokio::sync::Notify,
     /// What [`ClientMessage::Status`] reports as the build.
@@ -1495,6 +1497,7 @@ impl Service {
             end_grace: std::sync::Mutex::new(sessions::END_GRACE),
             me: me.clone(),
             clients: Arc::default(),
+            asked: std::sync::Mutex::default(),
             stop: tokio::sync::Notify::new(),
             build: std::sync::Mutex::new(BUILD_ID.to_owned()),
             drive: tokio::sync::watch::Sender::new(None),
@@ -1734,7 +1737,8 @@ impl Service {
     /// Resolves once the service has held no session and had no open
     /// connection for `idle`; the daemon then exits. Settled sessions count
     /// as sessions, settled spaces do not ([`session_ids`]). Checks every
-    /// quarter of `idle`, at least every minute.
+    /// quarter of `idle`, at least every minute. It stays for
+    /// [`AFTER_STATUS`] after it told a client its status.
     pub async fn exit_when_unused(self: Arc<Self>, idle: Duration) {
         let mut tick = tokio::time::interval(check_period(idle));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1747,7 +1751,9 @@ impl Service {
             let clients = self.clients.load(std::sync::atomic::Ordering::Relaxed);
             if clients > 0 || !sessions.is_empty() {
                 since = Instant::now();
-            } else if since.elapsed() >= idle {
+            } else if since.elapsed() >= idle
+                && lock(&self.asked).is_none_or(|asked| asked.elapsed() >= AFTER_STATUS)
+            {
                 return;
             }
         }
@@ -2798,6 +2804,7 @@ impl Service {
                     build: lock(&self.build).clone(),
                     sessions,
                 };
+                *lock(&self.asked) = Some(Instant::now());
                 send(&mut write, &status).await?;
                 return write.shutdown().await;
             }
@@ -10507,6 +10514,10 @@ fn ends_watch(code: ErrorCode) -> bool {
             | ErrorCode::Unauthorized
     )
 }
+
+/// How long the service does not exit after it answered a status request: the
+/// client connects next, and an exit in between would fail that (#1253).
+const AFTER_STATUS: Duration = Duration::from_secs(2);
 
 /// Counts one open connection while it lives.
 struct Connected(Arc<std::sync::atomic::AtomicUsize>);

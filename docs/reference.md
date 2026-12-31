@@ -158,6 +158,14 @@ again. No client has to start it, and clients find it already answering.
   client would start), with the state dir and socket of the environment it
   ran in, and the `CLAST_BROWSER_*` variables a started service gets.
   It prints the files it wrote, after checking a connection starts it.
+- On Linux, systemd drops the connections still waiting when the service
+  ends (`FlushPending=yes`), so a service that cannot start is started once
+  per connection. Clients connect again. This needs systemd 247 and units
+  from a current build; with older units, run `install-service` again.
+- When the installed binary is missing or does not run, clients name it. On
+  Linux, put it back, and the next connection starts the service. systemd
+  before 255 closes the socket after 20 failed starts within 2 seconds; then
+  run `install-service` again.
 - Installing over a running service stops it first; while that service
   holds sessions it refuses (`service_busy`) and names them. Reinstall
   after moving the binary.

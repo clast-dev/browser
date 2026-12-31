@@ -542,7 +542,20 @@ impl Endpoint {
     async fn owner(&self) -> Result<Client> {
         let state_dir = self.state_dir.as_deref().ok_or_else(no_state_dir)?;
         let owner = owner_token(state_dir).await?;
-        Client::connect(&self.socket, &owner).await
+        match Client::connect(&self.socket, &owner).await {
+            Err(e) if crate::unit::unanswered(&e) => {
+                let (socket, state_dir) = (
+                    std::path::absolute(&self.socket)?,
+                    std::path::absolute(state_dir)?,
+                );
+                let broken = match crate::unit::installed_daemon(&socket, &state_dir) {
+                    Some(program) => crate::unit::broken(&program).await,
+                    None => None,
+                };
+                Err(broken.unwrap_or(e))
+            }
+            connected => connected,
+        }
     }
 }
 
