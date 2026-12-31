@@ -2068,6 +2068,11 @@ impl HostedViews {
                 // Deliver cancellation while the closed native page still
                 // maps to this service tab.
                 self.drain_picks(&mut delivery, sender).await?;
+                // One that opened after the still went with the page, which
+                // reports no end of it.
+                if self.dialogs.lock().unwrap().remove(&request.tab) {
+                    sender.event(&request.tab, HostEvent::DialogClosed).await?;
+                }
                 let previous = self.tab(&request.tab);
                 self.publish_tab(sender, &request.tab, asleep, previous.as_ref())
                     .await?;

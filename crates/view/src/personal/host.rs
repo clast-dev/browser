@@ -782,7 +782,9 @@ impl Shared {
             if let Err(EngineError::DialogOpened(dialog)) = &result
                 && dialogs(page) == before
             {
-                let dialog = host_dialog(dialog.clone(), None);
+                // It is gone, so its number is none that a dialog can have: an
+                // answer to it reaches no other.
+                let dialog = host_dialog(dialog.clone(), Some(0));
                 for event in [HostEvent::DialogOpened { dialog }, HostEvent::DialogClosed] {
                     self.sender.event(&call.tab, event).await?;
                 }
