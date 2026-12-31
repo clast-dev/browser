@@ -124,13 +124,6 @@ impl Shell {
         mut list: Option<Vec<SessionInfo>>,
         cx: &mut Context<Self>,
     ) {
-        if let (Some(own), None, Some(list)) = (&self.workspace, self.workspace_made, &list)
-            && let Some(own) = list.iter().find(|session| session.id == *own)
-        {
-            // The service was too slow to say it when the window connected.
-            self.workspace_made = Some(own.created_ms);
-            self.tell_joins(cx);
-        }
         if let Some(list) = &mut list {
             // The tab has its own row.
             list.retain(|s| !self.personal.workspaces.contains(&s.id));
@@ -186,10 +179,8 @@ impl Shell {
             return;
         };
         // A restarted service can have given the id to another session.
-        let is_it = match self.workspace.as_deref() == Some(&*session) {
-            true => self.is_own_workspace((&session, made)),
-            false => (listed.iter()).any(|s| s.id == session && Some(s.created_ms) == made),
-        };
+        let is_it = self.is_own_workspace((&session, made))
+            || (listed.iter()).any(|s| s.id == session && Some(s.created_ms) == made);
         // An ended request's tab is unknown: its session's row opens.
         let tab = alerts::tab_of(listed, &session, &target).unwrap_or_default();
         let own_tab = |tab: &str| self.frame.tabs().iter().any(|t| t.tab.0 == tab);
@@ -297,10 +288,10 @@ impl Shell {
         Some(key.created_ms)
     }
 
-    /// Whether an alert is about this window's workspace, not about one that
-    /// had its id before the service restarted. Without a time nobody knows.
+    /// Whether an alert of the window is about the workspace it has now, not
+    /// about one that had the id before the service restarted.
     pub(super) fn is_own_workspace(&self, (id, made): alerts::Named<'_>) -> bool {
-        self.workspace.as_deref() == Some(id) && made.is_some() && self.workspace_made == made
+        self.workspace.as_deref() == Some(id) && made == Some(self.workspace_since)
     }
 
     /// Whether session `id` is a project's own space (#21).
@@ -456,46 +447,38 @@ mod tests {
         }
     }
 
-    /// Allow and Deny from a notification count for this workspace alone.
+    /// Also those that Allow and Deny answer from a notification.
     #[gpui::test]
-    fn an_alert_without_the_time_of_the_workspace_is_not_about_it(cx: &mut TestAppContext) {
+    fn an_alert_from_before_the_window_connected_again_is_not_about_its_workspace(
+        cx: &mut TestAppContext,
+    ) {
         cx.update(gpui_component::init);
         let (actions, _commands) = mpsc::channel(8);
         let window = cx.add_window(|window, cx| {
             let (_, updates) = mpsc::channel(1);
             Shell::new(window, cx, actions, updates, None)
         });
+        let connect = |shell: &mut Shell, window: &mut Window, cx: &mut Context<Shell>| {
+            let own = Some("w1".to_owned());
+            let ready = Update::Ready(crate::Frame::default(), None, None, own);
+            shell.update(ready, window, cx);
+            Some(shell.workspace_since)
+        };
+        let before = window.update(cx, connect).unwrap();
+        std::thread::sleep(Duration::from_millis(5));
         window
-            .update(cx, |shell, _, _| {
-                shell.workspace = Some("w1".into());
-                assert!(!shell.is_own_workspace(("w1", None)), "nobody knows");
-                shell.workspace_made = Some(5);
+            .update(cx, |shell, window, cx| {
+                assert!(shell.is_own_workspace(("w1", before)));
+                shell.disconnect(None, window, cx);
+                let now = connect(shell, window, cx);
                 for (alert, own) in [
-                    (("w1", Some(5)), true),
-                    (("w1", Some(4)), false),
+                    (("w1", now), true),
+                    (("w1", before), false),
                     (("w1", None), false),
-                    (("w2", Some(5)), false),
+                    (("w2", now), false),
                 ] {
                     assert_eq!(shell.is_own_workspace(alert), own, "{alert:?}");
                 }
-            })
-            .unwrap();
-        // The service was slow when the window connected: the list says it.
-        let mut listed = Restarted::new().before;
-        listed.id = "w1".into();
-        let made = listed.created_ms;
-        window
-            .update(cx, |shell, window, cx| {
-                shell.connected = true;
-                shell.workspace_made = None;
-                shell.update(Update::Sessions(Some(vec![listed])), window, cx);
-                assert!(shell.is_own_workspace(("w1", Some(made))));
-                // A list from before the restart still has the old one.
-                shell.workspace_made = Some(made + 1);
-                shell.frame.opened(Tab("t1".into()));
-                shell.reveal = Some(("w1".into(), Some(made), Target::Tab("t1".into())));
-                shell.try_reveal(cx);
-                assert!(shell.sessions.open, "the list, not the tab of that name");
             })
             .unwrap();
     }

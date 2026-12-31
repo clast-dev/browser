@@ -158,20 +158,17 @@ const WINDOW_TITLE: &str = "Clast Browser";
 const CONNECT_AGAIN_AFTER: Duration = Duration::from_secs(1);
 const CONNECT_AGAIN_WITHIN: Duration = Duration::from_secs(60);
 
-/// How long a window that connects waits for when its workspace was made.
-const LIST_WITHIN: Duration = Duration::from_secs(5);
-
 const INSPECT_HINT: &str = "Inspection is on for this tab. In Safari, choose Develop → Inspect Apps and Devices, then this page. No Develop menu? Turn on Safari Settings → Advanced → Show features for web developers.";
 
 enum Update {
     /// The agents' workspace token, when known, for Copy Workspace Token,
-    /// and the window's workspace id with when it was made. The connection
-    /// always sends its host; a test without views sends none.
+    /// and the window's workspace id. The connection always sends its
+    /// host; a test without views sends none.
     Ready(
         Frame,
         Option<Arc<AppKitHost>>,
         Option<String>,
-        Option<(String, Option<u64>)>,
+        Option<String>,
     ),
     Changed(Frame),
     Pairing(PairingUpdate),
@@ -423,17 +420,6 @@ async fn drive(
             | Role::Tab { workspace, .. }
             | Role::App { workspace } => Some(workspace.clone()),
             Role::Owner | Role::Pairing | Role::Unknown => None,
-        };
-        let workspace = match workspace {
-            Some(id) => {
-                // The window comes up without it when the service is slow.
-                let listed = tokio::time::timeout(LIST_WITHIN, endpoint.list_sessions()).await;
-                let listed = listed.ok().and_then(Result::ok).unwrap_or_default();
-                let own = listed.iter().find(|session| session.id == id);
-                let made = own.map(|session| session.created_ms);
-                Some((id, made))
-            }
-            None => None,
         };
         if updates
             .send(Update::Ready(
@@ -939,8 +925,9 @@ pub struct Shell {
     reveal: Option<(String, Option<u64>, crate::alerts::Target)>,
     /// The window's own workspace id, once connected.
     workspace: Option<String>,
-    /// When that was made, if the service said.
-    workspace_made: Option<u64>,
+    /// When the window got it, in Unix milliseconds. Alerts about it have this
+    /// time: a restarted service can give the next workspace the same id.
+    workspace_since: u64,
     /// The expanded sidebar's width in points.
     sidebar_width: f32,
     /// The window's content size at the last draw.
@@ -1148,7 +1135,7 @@ impl Shell {
             page_keys,
             reveal: None,
             workspace: None,
-            workspace_made: None,
+            workspace_since: 0,
             window_frame: preferences
                 .clone()
                 .map(|dir| window::Remembered::new(dir, window, cx)),
@@ -1493,7 +1480,6 @@ impl Shell {
         self.pairing.view.update(cx, |view, cx| view.disconnect(cx));
         self.agent_tabs = AgentTabs::default();
         self.workspace = None;
-        self.workspace_made = None;
         // A restarted service gives their ids to other sessions.
         self.personal.workspaces.clear();
         self.disconnect_usage(window, cx);
@@ -1830,7 +1816,7 @@ impl Shell {
             return;
         }
 
-        let workspace = (workspace, self.workspace_made);
+        let workspace = (workspace, Some(self.workspace_since));
         menu_bar::post_alert(cx, Alert::visible_tab(workspace, tab.0.clone(), name));
         if first == FirstTab::Notify || self.personal_tab().is_some() {
             return;
@@ -1880,10 +1866,8 @@ impl Shell {
                     self.page.attach(host);
                 }
                 self.workspace_token = token;
-                (self.workspace, self.workspace_made) = match workspace {
-                    Some((id, made)) => (Some(id), made),
-                    None => (None, None),
-                };
+                self.workspace = workspace;
+                self.workspace_since = sessions::unix_ms();
                 self.refresh_sessions();
                 self.reconnected(cx);
                 // A History view opened while connecting or restarting could

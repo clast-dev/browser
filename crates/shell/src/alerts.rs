@@ -14,8 +14,9 @@ use crate::status::reason;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Alert {
     pub session: String,
-    /// When the session was made, if known. A service that starts anew gives
-    /// the ids to other sessions, which only their time tells apart.
+    /// When the session was made, or when the window got its own workspace, if
+    /// the alert is about that. A service that starts anew gives the ids to
+    /// other sessions, which only their time tells apart.
     pub created_ms: Option<u64>,
     /// The server's name; `None` for a session of this computer.
     pub server: Option<String>,
@@ -421,8 +422,8 @@ pub fn server_of(id: &str) -> Option<&str> {
     id.strip_prefix(SERVER)?.rsplitn(3, '/').nth(2)
 }
 
-/// The session a notification names, and when it was made. One from before the
-/// app wrote the time has none.
+/// The session a notification names, and its time ([`Alert::created_ms`]). One
+/// from before the app wrote the time has none.
 pub type Named<'a> = (&'a str, Option<u64>);
 
 /// Convert a notification's identifier to the session and tab or request
