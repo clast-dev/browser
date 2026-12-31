@@ -1300,10 +1300,15 @@ async fn run(args: &[&str], action: Option<&str>, file: Option<&Path>) -> Result
             let joined = match endpoint.ensure_service().await {
                 Ok(_) => join::shell_token(&endpoint, "clast-browser").await?,
                 Err(e)
-                    if matches!(e, Error::Binary(_) | Error::File { .. })
+                    if matches!(e, Error::Binary(_))
                         || e.code() == Some(clast_browser_sdk::ErrorCode::ServiceOutdated) =>
                 {
                     return Err(e.into());
+                }
+                // A token alone would not help here.
+                Err(e @ Error::File { .. }) => {
+                    eprintln!("clast-browser: {e}");
+                    None
                 }
                 Err(_) => None,
             };

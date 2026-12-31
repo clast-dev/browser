@@ -65,6 +65,7 @@ pub(crate) async fn install(
     free(&socket, &state_dir, &units).await?;
     let _ = std::fs::remove_file(&socket);
     let written: Vec<PathBuf> = files.iter().map(|(path, _)| path.clone()).collect();
+    let mut loading = false;
     let publish = async {
         write_bytes(
             &daemon_record(&state_dir, &socket),
@@ -73,6 +74,7 @@ pub(crate) async fn install(
         for (path, text) in &files {
             write_file(path, text)?;
         }
+        loading = true;
         load_and_check(&units, &socket, &state_dir).await
     };
     if let Err(e) = publish.await {
@@ -81,8 +83,9 @@ pub(crate) async fn install(
         // themselves: remove them.
         // Stopped like an uninstall, so a session a client opened on the new
         // service meanwhile is kept. Units still loaded keep their files
-        // and socket, so a later uninstall finds them.
-        if let Err(unload) = stop_installed(&socket, &state_dir, &units).await {
+        // and socket, so a later uninstall finds them. Files that could not
+        // be written loaded nothing.
+        if loading && let Err(unload) = stop_installed(&socket, &state_dir, &units).await {
             return Err(Error::Protocol(format!(
                 "{e}; and removing the new units failed: {unload}"
             )));
@@ -141,7 +144,7 @@ pub(crate) async fn uninstall(socket: &Path, state_dir: &Path) -> Result<Vec<Pat
         std::path::absolute(state_dir)?,
     );
     let units = Units::new(&state_dir, &socket)?;
-    if !units.installed() {
+    if !units.installed()? {
         return Ok(Vec::new());
     }
     let _lock = start::StartLock::take(&state_dir).await?;
@@ -155,7 +158,7 @@ pub(crate) async fn uninstall(socket: &Path, state_dir: &Path) -> Result<Vec<Pat
 /// Leaves the socket path free for the service manager: unloads installed
 /// units and stops a service a client started, unless it holds sessions.
 async fn free(socket: &Path, state_dir: &Path, units: &Units) -> Result<()> {
-    if units.installed() {
+    if units.installed()? {
         stop_installed(socket, state_dir, units).await?;
     }
     match start::probe(socket).await? {
@@ -253,7 +256,7 @@ async fn instance_lock(state_dir: &Path, token: Option<&str>) -> Result<Option<s
 /// not with the binary they would start themselves: the manager only ever
 /// starts this one.
 pub(crate) fn installed_daemon(socket: &Path, state_dir: &Path) -> Option<PathBuf> {
-    if !Units::new(state_dir, socket).ok()?.installed() {
+    if !Units::new(state_dir, socket).ok()?.installed().ok()? {
         return None;
     }
     // `install` refuses a path that is not UTF-8.
@@ -349,8 +352,8 @@ impl Units {
         format!("gui/{}", unsafe { libc::getuid() })
     }
 
-    fn installed(&self) -> bool {
-        self.plist.exists()
+    fn installed(&self) -> Result<bool> {
+        exists(&self.plist)
     }
 
     /// Each unit file and its text.
@@ -393,7 +396,7 @@ impl Units {
 
     /// None when an install that failed had not written it yet.
     fn remove(&self) -> Result<Vec<PathBuf>> {
-        if !self.installed() {
+        if !self.installed()? {
             return Ok(Vec::new());
         }
         std::fs::remove_file(&self.plist).map_err(|e| file_error(&self.plist, e))?;
@@ -436,8 +439,9 @@ impl Units {
         ]
     }
 
-    fn installed(&self) -> bool {
-        self.files().iter().any(|f| f.exists())
+    fn installed(&self) -> Result<bool> {
+        let [socket, service] = self.files();
+        Ok(exists(&socket)? || exists(&service)?)
     }
 
     /// Each unit file and its text.
@@ -485,7 +489,7 @@ impl Units {
     fn remove(&self) -> Result<Vec<PathBuf>> {
         let mut removed = Vec::new();
         for file in self.files() {
-            if file.exists() {
+            if exists(&file)? {
                 std::fs::remove_file(&file).map_err(|e| file_error(&file, e))?;
                 removed.push(file);
             }
@@ -620,8 +624,8 @@ impl Units {
     fn new(_: &Path, _: &Path) -> Result<Self> {
         Err(Error::Protocol("no service manager on this OS".into()))
     }
-    fn installed(&self) -> bool {
-        false
+    fn installed(&self) -> Result<bool> {
+        Ok(false)
     }
     fn render(
         &self,
@@ -646,6 +650,12 @@ impl Units {
     fn logs(&self, _: &Path) -> String {
         String::new()
     }
+}
+
+/// Fails for a file in a folder that this user cannot search: it may be there.
+#[cfg(unix)]
+fn exists(path: &Path) -> Result<bool> {
+    path.try_exists().map_err(|e| file_error(path, e))
 }
 
 /// Writes `text` to `path` in one rename.

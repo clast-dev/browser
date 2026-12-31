@@ -351,7 +351,7 @@ async fn a_missing_daemon_is_named_without_a_token() {
     assert!(err.contains("CLAST_BROWSERD"), "{err}");
 }
 
-/// #841: so does one that cannot write what starting the service needs.
+/// #841: one that cannot write what starting the service needs names both.
 #[cfg(unix)]
 #[tokio::test]
 async fn an_unwritable_state_directory_is_named_without_a_token() {
@@ -366,7 +366,8 @@ async fn an_unwritable_state_directory_is_named_without_a_token() {
     assert!(!out.status.success(), "{}", text(&out));
     let err = String::from_utf8_lossy(&out.stderr);
     let named = format!("clast-browser: {}: {reason}", lock.display());
-    assert_eq!(err.lines().last(), Some(&*named), "{err}");
+    assert_eq!(err.lines().next(), Some(&*named), "{err}");
+    assert!(err.contains("CLAST_BROWSER_TOKEN"), "{err}");
 }
 
 /// #518: a service that exits closes its socket first and holds its locks

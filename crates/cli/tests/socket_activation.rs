@@ -361,10 +361,6 @@ async fn a_file_that_an_install_or_uninstall_cannot_write_is_named() {
     let dir = state_dir();
     let state = dir.path();
     let home = tempfile::tempdir().unwrap();
-    if manager_home(home.path()).is_none() {
-        eprintln!("skipped: no user systemd here");
-        return;
-    }
     let mode = |path: &Path, mode| {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
     };
@@ -395,11 +391,17 @@ async fn a_file_that_an_install_or_uninstall_cannot_write_is_named() {
     let unit = Path::new(said.strip_suffix(&format!(": {reason}")).expect(&said));
     assert_eq!(unit.parent(), Some(&*units), "{said}");
 
-    // Installed, as far as uninstalling can tell.
+    // Installed, as far as uninstalling can tell. In a folder that cannot be
+    // searched it is not taken for missing.
     mode(&units, 0o700);
     std::fs::write(unit, "").unwrap();
-    mode(&units, 0o500);
+    mode(&units, 0o400);
     assert_eq!(refusal("uninstall-service"), said);
+    // Uninstalling asks the service manager to stop it first.
+    if manager_home(home.path()).is_some() {
+        mode(&units, 0o500);
+        assert_eq!(refusal("uninstall-service"), said);
+    }
     mode(&units, 0o700);
 }
 
