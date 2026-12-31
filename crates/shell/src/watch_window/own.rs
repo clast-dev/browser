@@ -28,7 +28,7 @@ use tokio::time::{Instant, timeout};
 use super::files::{self, Answer, Files, News};
 use super::headings::{Headings, heading, is_error_page};
 use super::saved_tabs::{SavedTab, SavedTabs, Saver, is_saved, unread, unsaved};
-use super::session_list::{NO_ANSWER, failure};
+use super::session_list::{NO_ANSWER, failure, start_failure};
 use crate::sessions::SessionKey;
 use crate::{Action, ActionError, Frame, Session, SessionEvent, TabCommand, TabRow};
 
@@ -1038,7 +1038,7 @@ async fn start(
         started = timeout(START_WITHIN, endpoint.ensure_service()) => {
             started
                 .map_err(|_| NO_ANSWER.to_owned())?
-                .map_err(|error| failure(&error, &endpoint))?;
+                .map_err(|error| start_failure(&error, &endpoint))?;
         }
     }
     serve(endpoint, shown, asked, answered, tell, list).await
@@ -2237,6 +2237,40 @@ pub(super) mod tests {
                     }
                 }
             }
+        }
+
+        /// #1249: where it never ran, the window only said "not running".
+        #[tokio::test]
+        async fn a_service_that_cannot_start_says_why() {
+            use std::os::unix::fs::PermissionsExt;
+
+            let dir = tempfile::tempdir().unwrap();
+            let endpoint = Endpoint {
+                socket: dir.path().join("browser.sock"),
+                state_dir: Some(dir.path().to_owned()),
+                token: None,
+                host_token: None,
+            };
+            let read_only = |file: &str| {
+                let path = dir.path().join(file);
+                std::fs::write(&path, "").unwrap();
+                std::fs::set_permissions(&path, PermissionsExt::from_mode(0o400)).unwrap();
+                let reason = std::fs::write(&path, "").unwrap_err();
+                let path = path.display();
+                format!("Could not start the browser service: {path}: {reason}")
+            };
+
+            let expected = read_only("service.log");
+            let daemon = daemon::build_daemon();
+            let error = endpoint.ensure_service_with(&daemon).await.unwrap_err();
+            assert_eq!(start_failure(&error, &endpoint), expected);
+
+            let expected = read_only("start.lock");
+            let (_asks, mut asked) = mpsc::unbounded_channel();
+            let (_answers, answered) = mpsc::unbounded_channel();
+            let (tell, _told) = mpsc::unbounded_channel();
+            let told = start(endpoint, None, &mut asked, answered, &tell, &mut None).await;
+            assert_eq!(told, Err(expected));
         }
 
         async fn refused<T>(call: impl Future<Output = SdkResult<T>>) -> Option<ErrorCode> {
