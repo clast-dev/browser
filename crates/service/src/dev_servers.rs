@@ -336,17 +336,28 @@ mod tests {
                 break (v4, v6, held);
             }
         };
-        let started = Instant::now();
         let list = discovery.list(&[]).await;
-        let took = started.elapsed();
         for server in [v4, v6] {
             let url = format!("http://{}", server.local_addr().unwrap());
             let mut listed = list.iter().flat_map(|project| &project.servers);
             assert!(listed.any(|entry| entry.url == url), "{url}: {list:?}");
         }
-        // Under a second alone, and about two beside the other tests. Closed
-        // ports that use up their timeouts make it 27.
-        assert!(took < Duration::from_secs(10), "{took:?}");
+        // As many at once as the scan. A port that uses up a timeout takes at
+        // least that long on any machine. The time of the whole scan says less:
+        // 0.9 to 18.5 s on hosted Windows without one timeout (#1251).
+        let mut probes = JoinSet::new();
+        let ports = discovery.ports.iter().cloned().flatten();
+        for port in ports.take(CONCURRENT_PORTS) {
+            probes.spawn(async move {
+                let started = Instant::now();
+                probe(port).await.is_none().then(|| started.elapsed())
+            });
+        }
+        let quickest = probes.join_all().await.into_iter().flatten().min();
+        assert!(
+            quickest.is_some_and(|took| took < CONNECT_TIMEOUT),
+            "{quickest:?}"
+        );
     }
 
     struct PortEngine([u16; 1]);
