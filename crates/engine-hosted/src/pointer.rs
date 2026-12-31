@@ -715,6 +715,7 @@ mod tests {
                 message: "Stop".into(),
                 default_prompt: None,
                 url: None,
+                id: None,
             },
         }
     }
@@ -851,6 +852,7 @@ mod tests {
             message: "hi".into(),
             default_prompt: None,
             url: None,
+            id: None,
         };
         session.event(&tab.0, wire::HostEvent::DialogOpened { dialog });
         let refused = error(wire::ErrorCode::DialogOpen, "open");

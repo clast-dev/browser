@@ -1398,7 +1398,7 @@ impl Context for FakeContext {
         })?;
         self.log(format!("press {} {key}", tab.0));
         if let Some(dialog) = dialog {
-            self.emit(tab, TabEventKind::DialogOpened(dialog.clone()));
+            self.emit(tab, TabEventKind::DialogOpened(dialog.clone(), None));
             return Err(EngineError::DialogOpened(dialog));
         }
         Ok(())

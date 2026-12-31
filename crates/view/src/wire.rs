@@ -189,8 +189,9 @@ pub(crate) fn error_body(error: EngineError) -> ErrorBody {
 
 /// The engine's dialog as the host reports it, with the URL of the frame
 /// that opened it: the service marks its text with that origin, not the tab's.
-pub(crate) fn host_dialog(dialog: clast_browser_engine::Dialog) -> HostDialog {
+pub(crate) fn host_dialog(dialog: clast_browser_engine::Dialog, id: Option<u64>) -> HostDialog {
     HostDialog {
+        id,
         url: Some(dialog.url),
         kind: match dialog.kind {
             clast_browser_engine::DialogKind::Alert => DialogKind::Alert,

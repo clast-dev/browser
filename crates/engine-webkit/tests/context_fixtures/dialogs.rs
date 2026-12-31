@@ -35,6 +35,7 @@ pub(super) async fn dialogs_block_the_page_until_answered(engine: &WebKitEngine)
         ("Name", true, None, DialogKind::Prompt, "prompt anon"),
         ("Name", false, None, DialogKind::Prompt, "prompt null"),
     ];
+    let mut answered = None;
     for (name, accept, text, kind, logged) in cases {
         let opened = context.click(&tab, &button(name)).await;
         let Err(EngineError::DialogOpened(dialog)) = opened else {
@@ -44,11 +45,20 @@ pub(super) async fn dialogs_block_the_page_until_answered(engine: &WebKitEngine)
         if kind == DialogKind::Prompt {
             assert_eq!(dialog.default_prompt.as_deref(), Some("anon"));
         }
+        let (id, shown) = context.identified_dialog(&tab).await.unwrap().unwrap();
+        assert_eq!(shown, dialog);
         assert_eq!(
             next_dialog_event(&mut events).await,
-            TabEventKind::DialogOpened(dialog.clone())
+            TabEventKind::DialogOpened(dialog, Some(id))
         );
-        assert_eq!(context.dialog(&tab).await.unwrap(), Some(dialog));
+        // An answer for the dialog before leaves this one open.
+        if let Some(before) = answered.replace(id) {
+            assert_ne!(before, id);
+            let late = context.answer_identified_dialog(&tab, before, accept, text);
+            let late = late.await;
+            assert!(matches!(late, Err(EngineError::NoDialog(_))), "{late:?}");
+            assert!(context.dialog(&tab).await.unwrap().is_some());
+        }
         // The blocked page refuses calls that need it.
         assert!(matches!(
             context.snapshot(&tab).await,
@@ -72,7 +82,10 @@ pub(super) async fn dialogs_block_the_page_until_answered(engine: &WebKitEngine)
             matches!(described, Ok(Err(EngineError::DialogOpen(_)))),
             "{described:?}"
         );
-        context.answer_dialog(&tab, accept, text).await.unwrap();
+        context
+            .answer_identified_dialog(&tab, id, accept, text)
+            .await
+            .unwrap();
         assert_eq!(
             next_dialog_event(&mut events).await,
             TabEventKind::DialogClosed
@@ -95,7 +108,7 @@ pub(super) async fn dialogs_block_the_page_until_answered(engine: &WebKitEngine)
     );
     assert!(matches!(
         next_dialog_event(&mut events).await,
-        TabEventKind::DialogOpened(_)
+        TabEventKind::DialogOpened(..)
     ));
     context.answer_dialog(&tab, true, None).await.unwrap();
     assert_eq!(
@@ -186,7 +199,7 @@ pub(super) async fn a_pick_ends_under_a_dialog(engine: &WebKitEngine) {
     context.pick_start(&tab).await.unwrap();
     assert!(matches!(
         next_dialog_event(&mut events).await,
-        TabEventKind::DialogOpened(_)
+        TabEventKind::DialogOpened(..)
     ));
     let cancelled = async {
         context.pick_cancel(&tab).await.unwrap();

@@ -34,7 +34,7 @@ impl PrivatePage {
                     match events.recv().await {
                         Ok(TabEvent {
                             tab,
-                            kind: TabEventKind::DialogOpened(_),
+                            kind: TabEventKind::DialogOpened(..),
                         }) => {
                             let Some(context) = weak.upgrade() else { break };
                             let _ = context.answer_dialog(&tab, false, None).await;

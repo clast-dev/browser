@@ -863,6 +863,11 @@ pub enum HostOp {
         accept: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         text: Option<String>,
+        /// The [`HostDialog::id`] the answer is for: with another dialog
+        /// open the host answers [`ErrorCode::NoDialog`] too. Absent when
+        /// the host gave none, and from an older service.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dialog: Option<u64>,
     },
     Screenshot {
         #[serde(default, skip_serializing_if = "Area::is_viewport")]
@@ -1553,6 +1558,12 @@ pub struct HostDialog {
     /// it the service uses the tab's URL.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
+    /// Tells it from the tab's other dialogs, also from one with the same
+    /// text. The service sends it back with the answer
+    /// ([`HostOp::AnswerDialog`]). Without it an answer can reach a dialog
+    /// that replaced this one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u64>,
 }
 
 /// Who started a navigation a host reports ([`HostEvent::Committed`]).
@@ -7318,6 +7329,24 @@ mod tests {
         let dismiss: Op =
             serde_json::from_str(r#"{"op":"answer_dialog","tab":"t1","accept":false}"#).unwrap();
         assert!(matches!(dismiss, Op::AnswerDialog { text: None, .. }));
+
+        // A host and a service that number no dialogs still read each other.
+        let old = r#"{"kind":"answer_dialog","accept":true}"#;
+        let answer = |dialog| HostOp::AnswerDialog {
+            accept: true,
+            text: None,
+            dialog,
+        };
+        assert_eq!(serde_json::to_string(&answer(None)).unwrap(), old);
+        assert_eq!(serde_json::from_str::<HostOp>(old).unwrap(), answer(None));
+        assert_eq!(
+            serde_json::to_string(&answer(Some(7))).unwrap(),
+            r#"{"kind":"answer_dialog","accept":true,"dialog":7}"#
+        );
+        let old = r#"{"kind":"dialog_opened","dialog":{"kind":"alert","message":"hi"}}"#;
+        let opened: HostEvent = serde_json::from_str(old).unwrap();
+        assert!(matches!(&opened, HostEvent::DialogOpened { dialog } if dialog.id.is_none()));
+        assert_eq!(serde_json::to_string(&opened).unwrap(), old);
 
         let text = |t: &str| Untrusted {
             origin: "http://a".into(),

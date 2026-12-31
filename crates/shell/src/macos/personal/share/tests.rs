@@ -316,6 +316,84 @@ async fn an_agent_answers_dialogs_and_follows_tabs_its_page_opens() {
     f.personal.shutdown().await;
 }
 
+/// Passes on what the window and the service at `service` say, but answers
+/// the page's first dialog itself and keeps the agent's answer back until
+/// the window told of the second one.
+async fn replaces_the_first_dialog(
+    listener: tokio::net::UnixListener,
+    service: std::path::PathBuf,
+) {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    const OWN: u64 = 1 << 40;
+    while let Ok((window, _)) = listener.accept().await {
+        let service = tokio::net::UnixStream::connect(&service).await.unwrap();
+        let (from_window, mut to_window) = window.into_split();
+        let (from_service, mut to_service) = service.into_split();
+        let replaced = Arc::new(tokio::sync::Notify::new());
+        let told = replaced.clone();
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(from_window).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let said: serde_json::Value = serde_json::from_str(&line).unwrap();
+                if said["type"] == "host_reply" && said["id"] == OWN {
+                    continue;
+                }
+                let _ = to_service.write_all(format!("{line}\n").as_bytes()).await;
+                if said["event"]["dialog"]["message"] == "Second?" {
+                    told.notify_one();
+                }
+            }
+        });
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(from_service).lines();
+            let mut first = true;
+            while let Ok(Some(line)) = lines.next_line().await {
+                let mut said: serde_json::Value = serde_json::from_str(&line).unwrap();
+                if said["call"]["kind"] == "answer_dialog" && std::mem::take(&mut first) {
+                    said["id"] = OWN.into();
+                    let _ = to_window.write_all(format!("{said}\n").as_bytes()).await;
+                    replaced.notified().await;
+                }
+                let _ = to_window.write_all(format!("{line}\n").as_bytes()).await;
+            }
+        });
+    }
+}
+
+/// #815
+#[tokio::test]
+async fn an_answer_never_reaches_the_dialog_that_replaced_its_own() {
+    let mut f = Fixture::start().await;
+    let through = f.dir.path().join("through.sock");
+    let listener = tokio::net::UnixListener::bind(&through).unwrap();
+    let service = f.endpoint.socket.clone();
+    tokio::spawn(replaces_the_first_dialog(listener, service));
+    let (sender, updates) = mpsc::channel(256);
+    let endpoint = Endpoint {
+        socket: through,
+        ..f.endpoint.clone()
+    };
+    (f.relays, f.updates) = (Relays::new(Some(endpoint), sender), updates);
+    let shared = f.open().await;
+    let page = TabId(shared.0.clone());
+    let asks = "data:text/html,<title>start</title><button onclick=\"document.title = \
+                [confirm('First?'), confirm('Second?')]\">Ask</button>";
+    let context = f.personal.context_for(&page).unwrap();
+    context.navigate(&page, asks).await.unwrap();
+    let (mut agent, tab) = f.claim(&shared).await;
+
+    let ask = find(&mut agent, &tab, "Ask").await;
+    let asked = agent.click(&tab, &ask).await;
+    assert!(matches!(asked, Err(Error::DialogOpened(_))), "{asked:?}");
+    let late = agent.answer_dialog(&tab, true, None).await;
+    assert_eq!(code(late), Some(ErrorCode::NoDialog));
+    let refused = agent.click(&tab, &ask).await.unwrap_err();
+    assert!(refused.to_string().contains("Second?"), "{refused}");
+    agent.answer_dialog(&tab, false, None).await.unwrap();
+    f.titled(&shared, "true,false").await;
+    f.personal.shutdown().await;
+}
+
 #[tokio::test]
 async fn a_tab_shown_during_an_agents_dialog_waits_for_the_answer() {
     use crate::macos::watch::{Stream, WatchUpdate, Watching};
