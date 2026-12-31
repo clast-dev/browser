@@ -533,12 +533,23 @@ async fn a_client_that_connects_while_an_installed_service_ends_gets_the_next_on
         assert!(sent.unwrap().success());
     };
 
-    // Stopped, it accepts nothing more: the client waits in the queue.
+    // Stopped, it accepts nothing more: the client waits in the queue, where
+    // its connection has the socket's path too.
+    let open = || {
+        let sockets = std::fs::read_to_string("/proc/net/unix").unwrap();
+        let path = state.join("browser.sock");
+        let ours = |line: &&str| line.ends_with(path.to_str().unwrap());
+        sockets.lines().filter(ours).count()
+    };
+    wait_for("only the listener", || open() == 1).await;
     signal("-STOP");
     std::thread::scope(|threads| {
         let client = threads.spawn(|| cli(state, &home, &["sessions", "list"]));
-        std::thread::sleep(Duration::from_secs(1));
-        assert!(!client.is_finished());
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while open() == 1 {
+            assert!(Instant::now() < deadline, "the client did not connect");
+            std::thread::sleep(Duration::from_millis(10));
+        }
         signal("-KILL");
         let out = client.join().unwrap();
         assert!(out.status.success(), "{}", text(&out));

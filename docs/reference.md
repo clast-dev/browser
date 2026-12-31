@@ -132,7 +132,7 @@ state dir>` (`systemd-run --user`), so ending the agent's scope or process
   workspace and still holds its grant, refuses it (`service_busy`, naming
   them).
 - The service exits on its own after `service.exit_idle_after` (default
-  30 minutes, `off` never) with no session and no connected client.
+  30 minutes, `off` never) with no session and no connection.
 - A service that is told to stop, by a client, SIGTERM or Ctrl-C, waits about
   15 seconds at most for its browsers, however many sessions it has. It closes
   them at the same time: running downloads get up to 5 seconds to clean up,
@@ -159,11 +159,13 @@ again. No client has to start it, and clients find it already answering.
   ran in, and the `CLAST_BROWSER_*` variables a started service gets.
   It prints the files it wrote, after checking a connection starts it.
 - On Linux, systemd drops the connections still waiting when the service
-  ends (`FlushPending=yes`, systemd 247), so a service that cannot start is
-  started once per connection. Clients connect again. Units installed by an
-  older build start such a service without end; run `install-service` again.
+  ends (`FlushPending=yes`), so a service that cannot start is started once
+  per connection. Clients connect again. This needs systemd 247 and units
+  from a current build; with older units, run `install-service` again.
 - When the installed binary is missing or does not run, clients name it. Put
-  it back, and the next connection starts the service.
+  it back, and the next connection starts the service. systemd before 255
+  closes the socket after 20 failed starts within 2 seconds; then run
+  `install-service` again.
 - Installing over a running service stops it first; while that service
   holds sessions it refuses (`service_busy`) and names them. Reinstall
   after moving the binary.

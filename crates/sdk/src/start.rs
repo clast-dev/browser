@@ -224,18 +224,27 @@ impl Pause {
 
 /// [`probe`], asked again while a service that is exiting cuts it off
 /// (#769). The next try finds no service, or the one that took its place.
-/// None does when the program that the service manager starts, `installed`,
-/// is gone.
+/// None does when `installed`, the program that the service manager starts,
+/// is gone or does not run.
 async fn probe_past_exit(socket: &Path, installed: Option<&Path>) -> Result<Probe> {
     let deadline = Instant::now() + PROBE_TIMEOUT;
     let mut pause = Pause::new();
+    let mut tries = 0;
     loop {
+        tries += 1;
         let probe = probe(socket).await;
-        if !probe.as_ref().is_err_and(cut_off)
-            || Instant::now() > deadline
-            || installed.is_some_and(|program| resolve(program).is_none())
-        {
+        if !probe.as_ref().is_err_and(cut_off) || Instant::now() > deadline {
             return probe;
+        }
+        if let Some(program) = installed {
+            let broken = match resolve(program) {
+                None => true,
+                // Once is what a service that exits does.
+                Some(program) => tries == 2 && unusable(&program).await.is_some(),
+            };
+            if broken {
+                return probe;
+            }
         }
         pause.after(&probe).await;
     }
@@ -263,6 +272,9 @@ async fn round_trip(stream: Stream, message: &ClientMessage) -> Result<Option<Se
 }
 
 pub(crate) async fn ensure(socket: &Path, state_dir: &Path, daemon: &Path) -> Result<Ensured> {
+    if autostart_off() {
+        return Ok(Ensured::Off);
+    }
     // A service manager starts the daemon in another working directory.
     let (socket, state_dir) = (
         std::path::absolute(socket)?,
@@ -276,13 +288,6 @@ pub(crate) async fn ensure(socket: &Path, state_dir: &Path, daemon: &Path) -> Re
         Err(e) => Err(crate::unit::explain(e, socket, state_dir).await),
         probe => probe,
     };
-    if autostart_off() {
-        // The next connection starts an installed one all the same.
-        if installed.is_some() {
-            ask().await?;
-        }
-        return Ok(Ensured::Off);
-    }
     let build = installed
         .clone()
         .or_else(|| resolve(daemon))

@@ -552,7 +552,12 @@ impl Endpoint {
     async fn owner(&self) -> Result<Client> {
         let state_dir = self.state_dir.as_deref().ok_or_else(no_state_dir)?;
         let owner = owner_token(state_dir).await?;
-        Client::connect(&self.socket, &owner).await
+        match Client::connect(&self.socket, &owner).await {
+            Err(e) if !matches!(e, Error::Rejected(_)) => {
+                Err(self.installed_service_problem().await.unwrap_or(e))
+            }
+            connected => connected,
+        }
     }
 }
 
