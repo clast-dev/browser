@@ -19,7 +19,7 @@ use gpui_component::{
 
 use super::sessions::{AGENT_CHIP, agent_chip};
 use super::theme;
-use crate::alerts::Alert;
+use crate::alerts::{Alert, Named};
 
 /// What the view asks its window for.
 #[derive(Debug, Clone, PartialEq)]
@@ -310,14 +310,14 @@ impl PairingView {
     }
 
     /// The requests asked outside the window of `workspace`.
-    pub fn asked_outside(&self, workspace: &str) -> Vec<Alert> {
+    pub fn asked_outside(&self, (workspace, made): Named<'_>) -> Vec<Alert> {
         self.pending
             .iter()
             .filter_map(|request| {
                 let (own_space, project) = (request.outside?, request.project.clone());
                 let join = (request.id, own_space);
                 Some(Alert::join(
-                    workspace.to_owned(),
+                    (workspace.to_owned(), made),
                     join,
                     &request.asker(),
                     project,
@@ -1046,10 +1046,10 @@ mod tests {
         let alerts = view.update(window, |view, _| {
             assert_eq!(view.pending[0].asker(), "Bug reporter");
             assert_eq!(view.pending[1].asker(), "The feature Bug reporter");
-            assert_eq!(view.asked_outside("w1").len(), 0);
+            assert_eq!(view.asked_outside(("w1", None)).len(), 0);
             view.ask_outside(1);
             view.ask_outside(2);
-            view.asked_outside("w1")
+            view.asked_outside(("w1", None))
         });
         assert_eq!(
             alerts[1].text,

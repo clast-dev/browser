@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use clast_browser_sdk::{
     Capability, DriveInput, Endpoint, Error, ErrorBody, ErrorCode, Event, JoinGrant, JoinRole,
-    Result, Tab,
+    LocalEndpoint, Result, Tab,
 };
 use tokio::sync::mpsc;
 use tokio::time::{Instant, timeout_at};
@@ -69,15 +69,17 @@ impl Done {
 }
 
 /// Serves `commands` for `tab` of the headless session `workspace` until
-/// they end, sending each change as `wrap` has it.
+/// they end, sending each change as `wrap` has it. A window's `endpoint` is for
+/// that session alone.
 pub async fn run<T: Send>(
-    endpoint: Endpoint,
+    endpoint: impl Into<LocalEndpoint>,
     workspace: String,
     tab: Tab,
     mut commands: mpsc::UnboundedReceiver<Command>,
     updates: mpsc::Sender<T>,
     wrap: impl Fn(Update) -> T + Send + Sync,
 ) {
+    let endpoint = endpoint.into();
     let send = async |frame, error, done| {
         let update = Update { frame, error, done };
         updates.send(wrap(update)).await.is_ok()
@@ -93,7 +95,7 @@ pub async fn run<T: Send>(
     let app = Endpoint {
         token: None,
         host_token: Some(grant.token),
-        ..endpoint.clone()
+        ..endpoint.endpoint().clone()
     };
     let served = async {
         let mut notes = Annotator::connect(&app, &workspace, tab).await?;
@@ -147,7 +149,7 @@ pub async fn run<T: Send>(
     let _: Result<()> = revoked.await;
 }
 
-async fn join(endpoint: &Endpoint, workspace: &str) -> Result<JoinGrant> {
+async fn join(endpoint: &LocalEndpoint, workspace: &str) -> Result<JoinGrant> {
     let mut owner = endpoint.driver().await?;
     let owner = owner.browser();
     owner

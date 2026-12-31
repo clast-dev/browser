@@ -484,7 +484,8 @@ impl BrowserWindow {
 
     /// Watches a tab of an agent.
     fn show_agent(&mut self, link: Link, tab: Tab, window: &mut Window, cx: &mut Context<Self>) {
-        // An alert does not know when its session was made. The page learns it.
+        // The command line does not know when the session was made. The page
+        // learns it.
         let session = link.left();
         let mut marked = session.is_some();
         self.sidebar.update(cx, |view, cx| view.choose(session, cx));
@@ -5208,7 +5209,7 @@ mod tests {
         let first = window.watch("t1");
         assert_eq!(marked(&mut window).as_deref(), Some("w1"));
 
-        // An alert names its session by the id alone.
+        // The command line names a session by the id alone.
         let link = |made| {
             move |page: &WatchWindow, _: &gpui::App| {
                 let link = page.link.clone();
@@ -5219,7 +5220,7 @@ mod tests {
         let link = first.read_with(window.cx, link(None));
         window.go_to(Target::Tab(link.into(), Tab("t1".into())));
         assert_eq!(marked(&mut window), None);
-        let page = window.watched().expect("the tab of the alert");
+        let page = window.watched().expect("the tab it named");
         page.update(window.cx, |page, cx| {
             page.link = known;
             cx.notify();

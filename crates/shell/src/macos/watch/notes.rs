@@ -13,6 +13,7 @@ use gpui_component::{
 
 use super::*;
 use crate::macos::{annotation::Composer, notes::NotesPanel};
+use crate::sessions::SessionKey;
 use crate::ui::notes::{NotesView, Unsent};
 use crate::watched_notes::{self, Command as NotesCommand, Done};
 use crate::{Action, Frame as Notes, NotesAction};
@@ -42,9 +43,10 @@ struct Gestures {
 
 /// The workspace the tab is in.
 enum Session {
-    Known(String),
+    /// And when it was made ([`Shell::session_made`]).
+    Known(String, Option<u64>),
     /// Of a personal tab, once the service knows it.
-    Asked(oneshot::Receiver<String>),
+    Asked(oneshot::Receiver<SessionKey>),
 }
 
 /// Starts the notes of a watched tab.
@@ -173,13 +175,13 @@ impl NotesStart {
     pub(in crate::macos) fn run(self, endpoint: &Endpoint, updates: mpsc::Sender<Update>) {
         let slot = self.slot;
         let wrap = move |update| Update::WatchNotes(slot.clone(), update);
-        let endpoint = endpoint.clone();
+        let endpoint = LocalEndpoint::from(endpoint);
         let (session, tab, commands) = (self.session, self.tab, self.commands);
         tokio::spawn(async move {
-            let session = match session {
-                Session::Known(session) => session,
+            let (session, made) = match session {
+                Session::Known(session, made) => (session, made),
                 Session::Asked(answer) => match answer.await {
-                    Ok(session) => session,
+                    Ok(session) => (session.id, Some(session.created_ms)),
                     // The relay said why.
                     Err(_) => {
                         let ended = watched_notes::Update {
@@ -192,6 +194,7 @@ impl NotesStart {
                     }
                 },
             };
+            let endpoint = endpoint.for_session(&session, made);
             watched_notes::run(endpoint, session, tab, commands, updates, wrap).await;
         });
     }
@@ -467,7 +470,7 @@ impl Shell {
             }
             Session::Asked(answer)
         } else {
-            Session::Known(watch.session.clone())
+            Session::Known(watch.session.clone(), watch.created_ms)
         };
         let (commands, received) = mpsc::unbounded_channel();
         if let Some(watch) = &mut self.watching {

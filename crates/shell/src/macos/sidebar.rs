@@ -194,7 +194,7 @@ impl Shell {
         let waking = self.sessions.waking.as_ref();
         let watched = self
             .watched_here()
-            .or_else(|| waking.map(|(session, tab, _)| (session.as_str(), tab)))
+            .or_else(|| waking.map(|(session, tab, _)| (session.id.as_str(), tab)))
             .map(|(session, tab)| (session.to_owned(), tab.clone()));
         let remote = self.watching.as_ref().and_then(|watch| {
             Some((

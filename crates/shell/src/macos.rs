@@ -920,11 +920,14 @@ pub struct Shell {
     window_frame: Option<window::Remembered>,
     /// The watched page's text input (#14).
     page_keys: Entity<PageKeys>,
-    /// A request's session and tab to show once the session list allows
-    /// it (#11).
-    reveal: Option<(String, crate::alerts::Target)>,
+    /// A request's session, when that was made, and its tab, to show once the
+    /// session list allows it (#11).
+    reveal: Option<(String, Option<u64>, crate::alerts::Target)>,
     /// The window's own workspace id, once connected.
     workspace: Option<String>,
+    /// When the window got it, in Unix milliseconds. Alerts about it have this
+    /// time: a restarted service can give the next workspace the same id.
+    workspace_since: u64,
     /// The expanded sidebar's width in points.
     sidebar_width: f32,
     /// The window's content size at the last draw.
@@ -1132,6 +1135,7 @@ impl Shell {
             page_keys,
             reveal: None,
             workspace: None,
+            workspace_since: 0,
             window_frame: preferences
                 .clone()
                 .map(|dir| window::Remembered::new(dir, window, cx)),
@@ -1812,6 +1816,7 @@ impl Shell {
             return;
         }
 
+        let workspace = (workspace, Some(self.workspace_since));
         menu_bar::post_alert(cx, Alert::visible_tab(workspace, tab.0.clone(), name));
         if first == FirstTab::Notify || self.personal_tab().is_some() {
             return;
@@ -1862,6 +1867,7 @@ impl Shell {
                 }
                 self.workspace_token = token;
                 self.workspace = workspace;
+                self.workspace_since = sessions::unix_ms();
                 self.refresh_sessions();
                 self.reconnected(cx);
                 // A History view opened while connecting or restarting could
@@ -3411,6 +3417,77 @@ fn start_test_service_with<E: clast_browser_engine::Engine>(
     (runtime, service, endpoint)
 }
 
+/// A service that restarted and gave the id of a session to another one.
+#[cfg(test)]
+struct Restarted {
+    runtime: tokio::runtime::Runtime,
+    endpoint: Endpoint,
+    /// The session from before, as it was listed then.
+    before: clast_browser_sdk::SessionInfo,
+    /// The agent of the one with its id now, and its tab.
+    agent: clast_browser_sdk::Client,
+    tab: Tab,
+    _dir: tempfile::TempDir,
+}
+
+#[cfg(test)]
+impl Restarted {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let open = async |endpoint: &Endpoint| {
+            let mut owner = endpoint.for_person().await.unwrap();
+            let grant = owner.create_workspace().await.unwrap();
+            let agent = clast_browser_sdk::Client::connect(&endpoint.socket, &grant.token);
+            let mut agent = agent.await.unwrap();
+            let tab = agent.open_tab(Some("http://fixture.test/a")).await.unwrap();
+            let listed = endpoint.list_sessions().await.unwrap().remove(0);
+            (listed, agent, tab)
+        };
+        let (runtime, _, endpoint) = start_test_service(dir.path());
+        let (before, ..) = runtime.block_on(open(&endpoint));
+        drop(runtime);
+        // It gives no id again that its journal or its history still names.
+        std::fs::remove_dir_all(dir.path()).unwrap();
+        std::fs::create_dir(dir.path()).unwrap();
+        // Only the time tells the two sessions apart.
+        std::thread::sleep(Duration::from_millis(5));
+        let (runtime, _, endpoint) = start_test_service(dir.path());
+        let (now, agent, tab) = runtime.block_on(open(&endpoint));
+        assert_eq!(now.id, before.id);
+        assert_ne!(now.created_ms, before.created_ms);
+        Self {
+            runtime,
+            endpoint,
+            before,
+            agent,
+            tab,
+            _dir: dir,
+        }
+    }
+
+    /// The session goes on, nobody took its tab from the agent, and nobody
+    /// else got into it.
+    fn is_untouched(&mut self) {
+        let Self {
+            runtime,
+            endpoint,
+            before,
+            agent,
+            tab,
+            ..
+        } = self;
+        runtime.block_on(async {
+            let now = endpoint.list_sessions().await.unwrap().remove(0);
+            assert_eq!(now.id, before.id);
+            assert_eq!(now.state, clast_browser_sdk::SessionState::Active);
+            agent.navigate(tab, "http://fixture.test/b").await.unwrap();
+            let mut owner = endpoint.for_person().await.unwrap();
+            let grants = owner.browser().grants(Some(&before.id)).await.unwrap();
+            assert!(grants.is_empty(), "{grants:?}");
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3543,10 +3620,10 @@ mod tests {
             sent.push(match command {
                 SessionCommand::Refresh => "refresh".to_owned(),
                 SessionCommand::Stats => "stats".to_owned(),
-                SessionCommand::Change(Change::End(id)) => format!("end {id}"),
-                SessionCommand::Change(Change::DeleteSpace(id)) => format!("delete {id}"),
-                SessionCommand::Change(Change::CancelEnd(id)) => format!("cancel_end {id}"),
-                SessionCommand::Change(Change::Revive(id)) => format!("revive {id}"),
+                SessionCommand::Change(Change::End(id), _) => format!("end {id}"),
+                SessionCommand::Change(Change::DeleteSpace(id), _) => format!("delete {id}"),
+                SessionCommand::Change(Change::CancelEnd(id), _) => format!("cancel_end {id}"),
+                SessionCommand::Change(Change::Revive(id), _) => format!("revive {id}"),
             });
         }
         // The window's poll may also have asked for a refresh and stats.
@@ -3655,7 +3732,7 @@ mod tests {
                 shell.update(Update::Sessions(Some(first)), window, cx);
                 let id = alert.id();
                 let (session, target) = notification_target(&id).unwrap();
-                shell.reveal_request(session.to_owned(), target, cx);
+                shell.reveal_request(session, target, cx);
                 assert!(matches!(
                     commands.try_recv(),
                     Ok(Command::Sessions(SessionCommand::Refresh))
@@ -3665,7 +3742,7 @@ mod tests {
                 assert_eq!(shell.watched(), Some(("w1", &Tab("t1".into()))));
                 assert!(matches!(commands.try_recv(), Ok(Command::Watch(_))));
 
-                shell.reveal_request("w1".into(), Target::Tab("t2".into()), cx);
+                shell.reveal_request(("w1", Some(1)), Target::Tab("t2".into()), cx);
                 assert!(matches!(
                     commands.try_recv(),
                     Ok(Command::Sessions(SessionCommand::Refresh))
@@ -3676,10 +3753,20 @@ mod tests {
                 assert!(matches!(commands.try_recv(), Ok(Command::Watch(_))));
 
                 shell.stop_watching(cx);
-                shell.reveal_request("w1".into(), Target::Tab("t2".into()), cx);
+                shell.reveal_request(("w1", Some(1)), Target::Tab("t2".into()), cx);
                 shell.update(Update::Sessions(Some(listed(&["t1"]))), window, cx);
                 assert!(shell.sessions_open(), "a gone tab opens its session's row");
                 assert!(shell.watched().is_none());
+
+                // From before the service restarted, and from an older app: the
+                // session that has the id now stays closed.
+                for id in ["w1@0/h1", "visible/w1@0/t1", "w1/h1"] {
+                    shell.toggle_sessions(cx);
+                    shell.reveal_alert(id, cx);
+                    shell.update(Update::Sessions(Some(listed(&["t1"]))), window, cx);
+                    assert!(shell.watched().is_none(), "{id}");
+                    assert!(shell.sessions_open(), "{id} leads to the list");
+                }
             })
             .unwrap();
     }
@@ -3698,12 +3785,14 @@ mod tests {
             let mut sent = Vec::new();
             while let Ok(command) = commands.try_recv() {
                 match command {
-                    Command::Sessions(SessionCommand::Change(change)) => sent.push(match change {
-                        Change::End(id) => format!("end {id}"),
-                        Change::DeleteSpace(id) => format!("delete {id}"),
-                        Change::Revive(id) => format!("revive {id}"),
-                        Change::CancelEnd(id) => format!("cancel_end {id}"),
-                    }),
+                    Command::Sessions(SessionCommand::Change(change, _)) => {
+                        sent.push(match change {
+                            Change::End(id) => format!("end {id}"),
+                            Change::DeleteSpace(id) => format!("delete {id}"),
+                            Change::Revive(id) => format!("revive {id}"),
+                            Change::CancelEnd(id) => format!("cancel_end {id}"),
+                        })
+                    }
                     Command::Watch(_) => sent.push("watch".to_owned()),
                     _ => {}
                 }

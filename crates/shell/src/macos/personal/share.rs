@@ -16,6 +16,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use super::Reply;
 use crate::macos::Update;
+use crate::sessions::SessionKey;
 use crate::shares_tab;
 
 pub(in crate::macos) enum Command {
@@ -28,7 +29,7 @@ pub(in crate::macos) enum Command {
     Hold(bool),
     /// Has the service know the tab, for the person's notes on it, and
     /// answers with the workspace it is in.
-    Annotate(oneshot::Sender<String>),
+    Annotate(oneshot::Sender<SessionKey>),
 }
 
 /// What became of a shared tab, by the tab the person shared.
@@ -166,9 +167,17 @@ impl Relay {
         let mut owner = endpoint.driver().await?;
         let grant = owner.browser().create_lent_workspace().await?;
         self.tell(Reply::Lent(grant.workspace.clone())).await;
+        // Asked on the connection that made it: a restart ends that one.
+        let listed = owner.browser().list_sessions().await?;
+        let lent = listed.iter().find(|s| s.id == grant.workspace);
+        let lent = lent.ok_or_else(|| Error::Protocol("no lent workspace".into()))?;
+        let made = lent.created_ms;
         let context = self.context.clone();
         let done = match TabHost::connect(context, &endpoint.socket, &grant.host_token).await {
-            Ok(host) => self.host(endpoint, &grant, host, first, commands).await,
+            Ok(host) => {
+                self.host(endpoint, (&grant, made), host, first, commands)
+                    .await
+            }
             Err(error) => {
                 // No host's connection was there to end it with.
                 let _ = owner.browser().end_session(&grant.workspace).await;
@@ -182,7 +191,7 @@ impl Relay {
     async fn host(
         &self,
         endpoint: &Endpoint,
-        grant: &WorkspaceGrant,
+        (grant, made): (&WorkspaceGrant, u64),
         mut host: TabHost,
         first: Asked,
         commands: &mut mpsc::UnboundedReceiver<Asked>,
@@ -191,7 +200,10 @@ impl Relay {
         let pages = host.pages();
         let mut control = Control {
             relay: self,
-            workspace: &grant.workspace,
+            workspace: SessionKey {
+                id: grant.workspace.clone(),
+                created_ms: made,
+            },
             pages: pages.clone(),
             client: connect().await?,
             shares: HashMap::new(),
@@ -224,7 +236,7 @@ struct Share {
 /// The person's side of the workspace.
 struct Control<'a> {
     relay: &'a Relay,
-    workspace: &'a str,
+    workspace: SessionKey,
     pages: Pages,
     client: Client,
     /// By the tab the person shared.
@@ -306,14 +318,14 @@ impl Control<'_> {
     async fn annotate(
         &mut self,
         page: &TabId,
-        answer: oneshot::Sender<String>,
+        answer: oneshot::Sender<SessionKey>,
     ) -> Result<(), Error> {
         self.pages.serve(page).await?;
         self.pages.annotate(page);
         self.heard(&[service_tab(page)]).await?;
-        let noted = Reply::Noted(Tab(page.0.clone()), self.workspace.to_owned());
+        let noted = Reply::Noted(Tab(page.0.clone()), self.workspace.id.clone());
         self.relay.tell(noted).await;
-        let _ = answer.send(self.workspace.to_owned());
+        let _ = answer.send(self.workspace.clone());
         Ok(())
     }
 

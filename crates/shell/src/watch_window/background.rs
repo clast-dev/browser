@@ -101,7 +101,7 @@ fn contents(sessions: Option<&[SessionInfo]>, there: &[Alert]) -> Contents {
 fn text(alert: &Alert) -> String {
     let text = clean(&alert.text);
     let place = alert.server.as_ref();
-    let place = place.map_or(String::new(), |on| format!(" on {}", clean(&on.name)));
+    let place = place.map_or(String::new(), |server| format!(" on {}", clean(server)));
     match text.rsplit_once(&format!("{place} needs you: ")) {
         Some((name, reason)) => format!("{}{place} needs you: {reason}", cut(name, MAX_NAME)),
         None => text,
@@ -136,9 +136,8 @@ pub(super) struct Background {
     pub tasks: tokio::runtime::Handle,
     pub svg: SvgRenderer,
     pub window: AnyWindowHandle,
-    /// The open requests on this computer, as last listed, and when the
-    /// session of each was made.
-    pub requests: Vec<(Alert, u64)>,
+    /// The open requests on this computer, as last listed.
+    pub requests: Vec<Alert>,
     pub servers: Entity<Servers>,
     /// The [`Alert::id`] the person opened, until its server says where that
     /// is, and the server that the list opened on meanwhile.
@@ -214,11 +213,7 @@ impl Background {
                         // A service that did not answer ends nothing.
                         if let Some(sessions) = &sessions {
                             tell(alerts.update(sessions), cx);
-                            let of = |open| {
-                                let asked = open_requests(std::slice::from_ref(open));
-                                asked.into_iter().map(|alert| (alert, open.created_ms))
-                            };
-                            self.requests = sessions.iter().flat_map(of).collect();
+                            self.requests = open_requests(sessions);
                         }
                         here = sessions;
                         // Also when it says the same: Windows then looks
@@ -294,13 +289,14 @@ impl Background {
     fn target(&mut self, id: &str, cx: &mut App) -> Option<Target> {
         if server_of(id).is_none() {
             let mut requests = self.requests.iter();
-            let (alert, made) = requests.find(|(alert, _)| alert.id() == id)?;
+            let alert = requests.find(|alert| alert.id() == id)?;
             let About::Request { tab, .. } = &alert.about else {
                 return None;
             };
             let tab = Tab(canonical(tab));
             let (tasks, svg) = (self.tasks.clone(), self.svg.clone());
-            let link = Link::new(&self.endpoint, &alert.session, Some(*made), tasks, svg);
+            let made = alert.created_ms;
+            let link = Link::new(&self.endpoint, &alert.session, made, tasks, svg);
             return Some(Target::Tab(link.into(), tab));
         }
         let asked = self.servers.read(cx).asked(id)?;
@@ -325,7 +321,6 @@ impl Background {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::alerts::OnServer;
 
     #[test]
     fn a_long_name_never_hides_what_the_agent_asks_for() {
@@ -337,10 +332,8 @@ mod tests {
             let place = server.map_or(String::new(), |server| format!(" on {server}"));
             let alert = Alert {
                 session: "w1".into(),
-                server: server.map(|server| OnServer {
-                    name: server.into(),
-                    created_ms: 0,
-                }),
+                created_ms: Some(0),
+                server: server.map(Into::into),
                 about: About::Request {
                     tab: "t1".into(),
                     request: "r1".into(),

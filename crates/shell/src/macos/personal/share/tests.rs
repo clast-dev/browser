@@ -725,12 +725,14 @@ impl Notes {
         let (known, workspace) = oneshot::channel();
         f.run(tab, Command::Annotate(known));
         let workspace = workspace.await.expect("the service knows the tab");
+        let endpoint = clast_browser_sdk::LocalEndpoint::from(&f.endpoint);
+        let made = Some(workspace.created_ms);
         let (commands, received) = mpsc::unbounded_channel();
         let (sender, updates) = mpsc::channel(64);
         let tab = service_tab(&TabId(tab.0.clone()));
         tokio::spawn(watched_notes::run(
-            f.endpoint.clone(),
-            workspace,
+            endpoint.for_session(&workspace.id, made),
+            workspace.id,
             tab.clone(),
             received,
             sender,

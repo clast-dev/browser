@@ -166,16 +166,20 @@ impl Change {
     }
 
     pub(crate) fn refused(&self, error: &Error) -> String {
+        if lost(error) {
+            return self.could_not("the connection to the browser service was lost");
+        }
+        self.could_not(error)
+    }
+
+    pub(crate) fn could_not(&self, why: impl std::fmt::Display) -> String {
         let what = match self {
             Self::End(_) => "end the session",
             Self::DeleteSpace(_) => "delete the space",
             Self::CancelEnd(_) => "undo",
             Self::Revive(_) => "revive the session",
         };
-        if lost(error) {
-            return format!("Could not {what}: the connection to the browser service was lost");
-        }
-        format!("Could not {what}: {error}")
+        format!("Could not {what}: {why}")
     }
 }
 

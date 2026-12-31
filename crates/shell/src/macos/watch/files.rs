@@ -44,6 +44,8 @@ impl Drop for WatchedFiles {
 /// Starts the task that answers for a session.
 pub(in crate::macos) struct FilesStart {
     session: String,
+    /// When the session was made ([`Shell::session_made`]).
+    created_ms: Option<u64>,
     task: ToSession,
     said: mpsc::UnboundedReceiver<Said>,
 }
@@ -55,11 +57,12 @@ impl From<FilesStart> for Command {
 }
 
 impl FilesStart {
-    pub(super) fn new(session: String) -> (WatchedFiles, Self) {
+    pub(super) fn new(session: String, created_ms: Option<u64>) -> (WatchedFiles, Self) {
         let (task, said) = mpsc::unbounded_channel();
         let watched = WatchedFiles(task.clone());
         let start = Self {
             session,
+            created_ms,
             task,
             said,
         };
@@ -69,9 +72,10 @@ impl FilesStart {
     /// Until nobody watches and no download runs, or the service says that it
     /// has nothing to ask: the session ended, or its engine asks no app.
     pub(in crate::macos) async fn run(mut self, endpoint: Endpoint, updates: mpsc::Sender<Update>) {
+        let endpoint = LocalEndpoint::from(endpoint).for_session(&self.session, self.created_ms);
         loop {
             let attached = async {
-                let owner = endpoint.for_person().await?;
+                let owner = endpoint.driver().await?;
                 AppHost::attach(owner, Some(&self.session)).await
             };
             match attached.await {
@@ -292,7 +296,7 @@ mod tests {
     impl Session {
         /// Watches the session and waits until the window answers for it.
         async fn watch(&mut self) -> (WatchedFiles, tokio::task::JoinHandle<()>) {
-            let (watched, start) = FilesStart::new(self.id.clone());
+            let (watched, start) = FilesStart::new(self.id.clone(), None);
             let runs = tokio::spawn(start.run(self.endpoint.clone(), self.updates.clone()));
             let tab = self.agent.open_tab(None).await.unwrap();
             while let Some(FileOutcome::NoApp) = self.load(&tab, PICKER).await {}

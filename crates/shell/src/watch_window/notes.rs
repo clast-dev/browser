@@ -384,24 +384,10 @@ impl WatchWindow {
             }
             self.notes_ended(None, window, cx);
         }
-        let (commands, mut received) = mpsc::unbounded_channel();
+        let (commands, received) = mpsc::unbounded_channel();
         let (updates, updated) = mpsc::channel(64);
         let (session, tab) = (self.link.session.clone(), self.tab.clone());
-        let worker = async move {
-            // It goes by the id alone (#1213).
-            if let Err(error) = endpoint.driver().await {
-                received.close();
-                let ended = watched_notes::Update {
-                    frame: Frame::default(),
-                    error: Some(error.to_string()),
-                    done: Done::Ended,
-                };
-                updates.send(ended).await.ok();
-                return;
-            }
-            let service = endpoint.endpoint().clone();
-            watched_notes::run(service, session, tab, received, updates, |update| update).await;
-        };
+        let worker = watched_notes::run(endpoint, session, tab, received, updates, |update| update);
         let worker = counted(worker, WORKERS.subscribe());
         self.link.tasks.spawn(worker);
         let updated = Rc::new(RefCell::new(updated));

@@ -715,7 +715,7 @@ fn each_alert_opens_the_tab_on_its_own_server(cx: &mut TestAppContext) {
         tasks: person.runtime.handle().clone(),
         svg: person.cx.update(|_, cx| cx.svg_renderer()),
         window: person.cx.windows()[0],
-        requests: vec![(requests[0].clone(), sessions[0].created_ms)],
+        requests: requests.clone(),
         servers: person.servers.clone(),
         waiting: None,
     };
@@ -746,6 +746,15 @@ fn each_alert_opens_the_tab_on_its_own_server(cx: &mut TestAppContext) {
             assert_eq!(view.link.server.as_ref().unwrap().name, two.name);
         });
     }
+    // A notification from before this computer's service restarted, whose
+    // session had the same id.
+    let mut before = requests[0].clone();
+    before.created_ms = before.created_ms.map(|made| made - 1);
+    let watched = person.watched();
+    let app: &mut TestAppContext = person.cx;
+    app.update(|cx| background.show(Some(&before.id()), cx));
+    app.run_until_parked();
+    assert_eq!(person.watched(), watched, "it opens no other session");
     let mut open = |person: &mut Person, id: &str| {
         // Not from inside the window, which `VisualTestContext::update` is.
         let app: &mut TestAppContext = person.cx;

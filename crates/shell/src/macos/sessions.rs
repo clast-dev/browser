@@ -10,7 +10,7 @@ use super::menu_bar::Banners;
 use super::{Action, Command, Shell, Update, engine_host};
 use crate::TabCommand;
 use crate::alerts::{self, Reveal, Target};
-use crate::sessions::{self, Change};
+use crate::sessions::{self, Change, SessionKey};
 use crate::ui::sessions::{Layout, SessionsEvent, SessionsView};
 
 pub(super) enum SessionCommand {
@@ -18,7 +18,8 @@ pub(super) enum SessionCommand {
     Refresh,
     /// Read what the browser and each session cost.
     Stats,
-    Change(Change),
+    /// And when the session was made that the person sees in the list.
+    Change(Change, Option<u64>),
 }
 
 impl SessionCommand {
@@ -27,18 +28,18 @@ impl SessionCommand {
         match self {
             Self::Refresh | Self::Stats => {}
             // A space's answer waits until this app hosts it.
-            Self::Change(change @ Change::Revive(_)) => {
+            Self::Change(change @ Change::Revive(_), made) => {
                 let (endpoint, updates) = (endpoint.clone(), updates.clone());
                 tokio::spawn(async move {
-                    let error = ask(&change, &endpoint).await.err();
+                    let error = ask(&change, made, &endpoint).await.err();
                     let _ = updates.send(Update::SessionChange(change, error)).await;
                     let sessions = endpoint.list_sessions().await.ok();
                     let _ = updates.send(Update::Sessions(sessions)).await;
                 });
                 return true;
             }
-            Self::Change(change) => {
-                let error = ask(&change, endpoint).await.err();
+            Self::Change(change, made) => {
+                let error = ask(&change, made, endpoint).await.err();
                 let _ = updates.send(Update::SessionChange(change, error)).await;
             }
         }
@@ -47,11 +48,20 @@ impl SessionCommand {
     }
 }
 
-/// Asks the service for `change` on a connection of its own.
-async fn ask(change: &Change, endpoint: &Endpoint) -> Result<(), String> {
-    match endpoint.driver().await {
-        Ok(mut client) => change.run(&mut client).await,
-        Err(error) => Err(change.refused(&error)),
+/// Asks the service for `change` on a connection of its own. If the service
+/// restarted since the click, another session can have the id: it is left
+/// alone.
+async fn ask(change: &Change, made: Option<u64>, endpoint: &Endpoint) -> Result<(), String> {
+    let refused = |error| change.refused(&error);
+    let mut client = endpoint.driver().await.map_err(refused)?;
+    let listed = client.browser().list_sessions().await.map_err(refused)?;
+    match listed.iter().find(|s| s.id == change.session()) {
+        Some(session) if Some(session.created_ms) == made => change.run(&mut client).await,
+        Some(_) => Err(change.could_not("it ended when the browser service restarted")),
+        // It ended by itself since the list was read. Another can get the id
+        // at any moment.
+        None if matches!(change, Change::End(_)) => Ok(()),
+        None => Err(change.could_not("the session is gone")),
     }
 }
 
@@ -59,7 +69,7 @@ pub(super) struct SessionsUi {
     pub(super) open: bool,
     pub(super) view: Entity<SessionsView>,
     /// The space's tab to show, with its banner, once this app hosts it.
-    pub(super) waking: Option<(String, Tab, String)>,
+    pub(super) waking: Option<(SessionKey, Tab, String)>,
     _events: Subscription,
 }
 
@@ -138,11 +148,16 @@ impl Shell {
     /// is gone. Waits for a session list read after the click: the last one
     /// can be up to [`sessions::POLL_EVERY`] old and miss a new tab. A
     /// window that is not connected yet reads one once it is.
-    pub fn reveal_request(&mut self, session: String, target: Target, _cx: &mut Context<Self>) {
+    pub fn reveal_request(
+        &mut self,
+        (session, made): alerts::Named<'_>,
+        target: Target,
+        _cx: &mut Context<Self>,
+    ) {
         if let Some(servers) = &mut self.servers {
             servers.reveal = None;
         }
-        self.reveal = Some((session, target));
+        self.reveal = Some((session.to_owned(), made, target));
         self.refresh_sessions();
     }
 
@@ -151,7 +166,7 @@ impl Shell {
         if alerts::server_of(id).is_some() {
             self.reveal_server_request(id.to_owned(), cx);
         } else if let Some((session, target)) = alerts::notification_target(id) {
-            self.reveal_request(session.to_owned(), target, cx);
+            self.reveal_request(session, target, cx);
         }
     }
 
@@ -160,9 +175,12 @@ impl Shell {
         let Some(listed) = view.read(cx).list().filter(|_| self.connected) else {
             return;
         };
-        let Some((session, target)) = self.reveal.take() else {
+        let Some((session, made, target)) = self.reveal.take() else {
             return;
         };
+        // A restarted service can have given the id to another session.
+        let is_it = self.is_own_workspace((&session, made))
+            || (listed.iter()).any(|s| s.id == session && Some(s.created_ms) == made);
         // An ended request's tab is unknown: its session's row opens.
         let tab = alerts::tab_of(listed, &session, &target).unwrap_or_default();
         let own_tab = |tab: &str| self.frame.tabs().iter().any(|t| t.tab.0 == tab);
@@ -170,7 +188,10 @@ impl Shell {
             .workspace
             .as_deref()
             .map(|id| (id, &own_tab as &dyn Fn(&str) -> bool));
-        let target = alerts::reveal(listed, &session, &tab, own);
+        let target = match is_it {
+            true => alerts::reveal(listed, &session, &tab, own),
+            false => Reveal::Row,
+        };
         self.settings = None;
         self.history = None;
         match target {
@@ -198,7 +219,9 @@ impl Shell {
             .try_global::<Banners>()?
             .0
             .iter()
-            .filter(|alert| !alert.one_off() || self.workspace.as_ref() == Some(&alert.session))
+            .filter(|alert| {
+                !alert.one_off() || self.is_own_workspace((&alert.session, alert.created_ms))
+            })
             .cloned()
             .collect();
         if alerts.is_empty() {
@@ -258,6 +281,19 @@ impl Shell {
         }
     }
 
+    /// When the session `id` in the list was made. What the window does with it
+    /// goes to that one alone: a restarted service gives the id to another.
+    pub(super) fn session_made(&self, id: &str, cx: &App) -> Option<u64> {
+        let key = self.sessions.view.read(cx).key(id)?;
+        Some(key.created_ms)
+    }
+
+    /// Whether an alert of the window is about the workspace it has now, not
+    /// about one that had the id before the service restarted.
+    pub(super) fn is_own_workspace(&self, (id, made): alerts::Named<'_>) -> bool {
+        self.workspace.as_deref() == Some(id) && made == Some(self.workspace_since)
+    }
+
     /// Whether session `id` is a project's own space (#21).
     pub(super) fn is_space(&self, id: &str, cx: &App) -> bool {
         self.sessions.view.read(cx).is_space(id)
@@ -311,14 +347,15 @@ impl Shell {
     /// be asked.
     fn change_session(&mut self, change: Change, cx: &mut Context<Self>) -> bool {
         if let Change::DeleteSpace(id) = &change
-            && (self.sessions.waking.as_ref()).is_some_and(|(session, ..)| session == id)
+            && (self.sessions.waking.as_ref()).is_some_and(|(session, ..)| session.id == *id)
                 | self
                     .watched_here()
                     .is_some_and(|(session, _)| session == id)
         {
             self.stop_watching(cx);
         }
-        let sent = self.send(SessionCommand::Change(change.clone()), cx);
+        let made = self.session_made(change.session(), cx);
+        let sent = self.send(SessionCommand::Change(change.clone(), made), cx);
         if !sent {
             let view = self.sessions.view.clone();
             view.update(cx, |view, cx| view.failed(&change, cx));
@@ -341,7 +378,7 @@ impl Shell {
         if refused {
             if let Change::Revive(id) = change {
                 let waking = &mut self.sessions.waking;
-                waking.take_if(|(session, ..)| session == id);
+                waking.take_if(|(session, ..)| session.id == *id);
             }
             self.error = error;
         }
@@ -393,7 +430,120 @@ mod tests {
     use gpui::TestAppContext;
 
     use super::*;
-    use crate::macos::start_test_service;
+    use crate::macos::{Restarted, start_test_service};
+
+    #[test]
+    fn a_change_to_a_session_that_is_gone_says_so_unless_it_was_to_end() {
+        let restarted = Restarted::new();
+        let gone = "w9".to_owned();
+        let refused = |what| Err(format!("Could not {what}: the session is gone"));
+        for (change, answer) in [
+            (Change::End(gone.clone()), Ok(())),
+            (Change::CancelEnd(gone.clone()), refused("undo")),
+            (Change::Revive(gone), refused("revive the session")),
+        ] {
+            let asked = ask(&change, Some(1), &restarted.endpoint);
+            assert_eq!(restarted.runtime.block_on(asked), answer, "{change:?}");
+        }
+    }
+
+    /// Also those that Allow and Deny answer from a notification.
+    #[gpui::test]
+    fn an_alert_from_before_the_window_connected_again_is_not_about_its_workspace(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_component::init);
+        let (actions, _commands) = mpsc::channel(8);
+        let window = cx.add_window(|window, cx| {
+            let (_, updates) = mpsc::channel(1);
+            Shell::new(window, cx, actions, updates, None)
+        });
+        let connect = |shell: &mut Shell, window: &mut Window, cx: &mut Context<Shell>| {
+            let own = Some("w1".to_owned());
+            let ready = Update::Ready(crate::Frame::default(), None, None, own);
+            shell.update(ready, window, cx);
+            Some(shell.workspace_since)
+        };
+        let before = window.update(cx, connect).unwrap();
+        std::thread::sleep(Duration::from_millis(5));
+        window
+            .update(cx, |shell, window, cx| {
+                assert!(shell.is_own_workspace(("w1", before)));
+                shell.disconnect(None, window, cx);
+                let now = connect(shell, window, cx);
+                for (alert, own) in [
+                    (("w1", now), true),
+                    (("w1", before), false),
+                    (("w1", None), false),
+                    (("w2", now), false),
+                ] {
+                    assert_eq!(shell.is_own_workspace(alert), own, "{alert:?}");
+                }
+            })
+            .unwrap();
+    }
+
+    /// The service restarts between the click and the change.
+    #[gpui::test]
+    fn a_change_never_reaches_a_session_that_got_the_id_since(cx: &mut TestAppContext) {
+        cx.update(gpui_component::init);
+        let mut restarted = Restarted::new();
+        let (actions, mut commands) = mpsc::channel(8);
+        let window = cx.add_window(|window, cx| {
+            let (_, updates) = mpsc::channel(1);
+            Shell::new(window, cx, actions, updates, None)
+        });
+        let id = restarted.before.id.clone();
+        type Click = fn(&mut Shell, String, &mut Context<Shell>);
+        let clicks: [(Click, &str); 4] = [
+            (|shell, id, cx| shell.end_session(id, cx), "end the session"),
+            (
+                |shell, id, cx| {
+                    shell.end_session(id, cx);
+                    shell.undo_end(cx);
+                },
+                "undo",
+            ),
+            (
+                |shell, id, cx| shell.revive_session(id, cx),
+                "revive the session",
+            ),
+            (
+                |shell, id, cx| {
+                    shell.change_session(Change::DeleteSpace(id), cx);
+                },
+                "delete the space",
+            ),
+        ];
+        for (click, what) in clicks {
+            let listed = vec![restarted.before.clone()];
+            window
+                .update(cx, |shell, window, cx| {
+                    shell.connected = true;
+                    shell.update(Update::Sessions(Some(listed)), window, cx);
+                    click(shell, id.clone(), cx);
+                })
+                .unwrap();
+            let sent = std::iter::from_fn(|| commands.try_recv().ok()).last();
+            let Some(Command::Sessions(command)) = sent else {
+                panic!("{what}: no session command");
+            };
+            let (send, mut replies) = mpsc::channel(4);
+            let answer = restarted.runtime.block_on(async {
+                command.run(&restarted.endpoint, &send).await;
+                let answer = tokio::time::timeout(Duration::from_secs(5), replies.recv());
+                answer.await.expect("the change has an answer").unwrap()
+            });
+            window
+                .update(cx, |shell, window, cx| {
+                    shell.update(answer, window, cx);
+                    let why = "it ended when the browser service restarted";
+                    assert_eq!(shell.error.take(), Some(format!("Could not {what}: {why}")));
+                })
+                .unwrap();
+            restarted.is_untouched();
+        }
+    }
 
     #[gpui::test]
     fn the_sidebar_undoes_expires_and_revives_sessions_over_the_service(cx: &mut TestAppContext) {

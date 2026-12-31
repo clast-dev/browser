@@ -137,12 +137,12 @@ impl Shell {
     /// which may be about a workspace this window no longer has.
     pub(super) fn answer_join_outside(
         &mut self,
-        workspace: &str,
+        workspace: crate::alerts::Named<'_>,
         join: (u64, bool),
         allow: bool,
         cx: &mut Context<Self>,
     ) {
-        if self.workspace.as_deref() != Some(workspace) {
+        if !self.is_own_workspace(workspace) {
             return;
         }
         let view = self.pairing.view.clone();
@@ -171,7 +171,9 @@ impl Shell {
             }
         }
         let workspace = self.workspace.as_deref().unwrap_or_default();
-        let asked = self.pairing(cx).asked_outside(workspace);
+        let asked = self
+            .pairing(cx)
+            .asked_outside((workspace, Some(self.workspace_since)));
         menu_bar::set_joins(cx, asked);
     }
 
