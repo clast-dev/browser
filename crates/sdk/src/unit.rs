@@ -494,6 +494,9 @@ impl Units {
                 removed.push(file);
             }
         }
+        if removed.is_empty() {
+            return Ok(removed);
+        }
         let _ = run("systemctl", &["--user", "daemon-reload"]);
         // A unit that ended failed stays listed until its state is reset.
         let socket = format!("{}.socket", self.name);

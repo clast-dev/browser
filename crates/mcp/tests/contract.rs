@@ -5129,6 +5129,13 @@ async fn a_claim_that_cannot_start_the_service_drops_the_dead_connection() {
     .await;
     mcp.ok("tabs", json!({})).await;
     processes::stop_services(state.path());
+    // Until it has exited it can still answer.
+    let socket = state.path().join("browser.sock");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while clast_browser_sdk::socket_locked(&socket) {
+        assert!(Instant::now() < deadline, "the service did not exit");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
 
     let log = state.path().join("service.log");
     let mode = |mode| std::fs::set_permissions(&log, PermissionsExt::from_mode(mode)).unwrap();
