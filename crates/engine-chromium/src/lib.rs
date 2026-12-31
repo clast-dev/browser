@@ -45,7 +45,7 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use clast_browser_engine::certificate_hosts::CertificateHostChange;
-use clast_browser_engine::drive_script::{COPY_SELECTION, CURSOR_AT, PASTE_EVENT};
+use clast_browser_engine::drive_script::{COPY_SELECTION, CURSOR_AT};
 use clast_browser_engine::geometry::{Frame, script};
 use clast_browser_engine::hidden::Hidden;
 use clast_browser_engine::request_rules::{RuleChange, Rules};
@@ -150,7 +150,7 @@ pub const CAPABILITIES: &[Capability] = &[
 
 use cdp::{Browser, Cdp, CdpError, Routed};
 use element_box::Capturing;
-use frames::{Element, FrameDocument, Object};
+use frames::{Element, Focus, FrameDocument, Object};
 
 const NAVIGATION_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -6621,45 +6621,36 @@ impl ChromiumContext {
         let revision = tab.revision.get();
         // The document that has the focus as it hears of the paste.
         let mut shown = None;
-        let (element, answer) = match r {
+        let (element, focus) = match r {
             Some(r) => {
                 let element = self.input_element(tab, r).await?;
                 self.focus_for_input(tab, r, &element).await?;
-                // Only a frame of the page itself can have the focus now that
-                // its ref got it.
-                let foreign = element.frame.is_none() && self.text_focus_now(tab).await.foreign;
-                tab.mark_input();
-                let group = "clast-paste";
-                // On the element, so that only its document gets the payload.
-                let answer = async {
-                    if foreign {
-                        return Ok("insert".to_owned());
-                    }
-                    let object = self.isolated_element(tab, r, &element, group).await?;
-                    let send = format!("function (text) {{ return ({PASTE_EVENT})(text); }}");
-                    self.on_isolated(tab, &object, &send, json!([{ "value": text }]))
-                        .await
-                }
-                .await;
-                self.release(tab, &element, group).await;
-                (element, answer?)
+                let focus = match element.frame {
+                    // Text for a frame of the page is for what it shows.
+                    None => self.text_focus_now(tab).await,
+                    Some(_) => Focus {
+                        document: self.focus_beside(tab, r, &element).await,
+                        foreign: false,
+                    },
+                };
+                (element, focus)
             }
             // Any node of the page: the focus says where.
             None => {
                 self.hear_stops(tab, &tab.session).await?;
-                let focus = self.text_focus_now(tab).await;
-                shown = focus.document.map(|focus| focus.document);
-                tab.mark_input();
-                // A script of the page can take the host of a closed shadow
-                // root for what has the focus.
-                let answer = if focus.foreign {
-                    json!("insert")
-                } else {
-                    self.in_world(tab, &format!("({PASTE_EVENT})({})", json!(text)))
-                        .await?
-                };
-                let answer = answer.as_str().unwrap_or_default().to_owned();
-                (Element::from(0), answer)
+                (Element::from(0), self.text_focus_now(tab).await)
+            }
+        };
+        tab.mark_input();
+        if element.frame.is_none() {
+            shown = focus.document.as_ref().ok().map(|f| f.document.clone());
+        }
+        let answer = match focus.foreign {
+            true => "insert".to_owned(),
+            false => {
+                let focus = focus.document?;
+                self.send_paste(tab, revision, &element, &focus, text)
+                    .await?
             }
         };
         if answer.is_empty() {
@@ -6669,7 +6660,7 @@ impl ChromiumContext {
         // browser; neither does one with nothing in it, or without a field.
         let insert = answer == "insert" && !text.is_empty();
         let focus = match insert {
-            true => self.text_focus_now(tab).await.document,
+            true => self.text_focus_now(tab).await.document.ok(),
             false => None,
         };
         let takes = insert && focus.as_ref().is_none_or(|focus| focus.takes_text);
@@ -6677,7 +6668,10 @@ impl ChromiumContext {
         // A handler that replaced the document gets no text: it would land
         // in a page the caller never saw. The same for a frame's document, and
         // for a field in another frame, where no browser pastes.
-        if (takes && elsewhere) || self.moved(tab, revision, &element).await? {
+        if answer == "elsewhere"
+            || (takes && elsewhere)
+            || self.moved(tab, revision, &element).await?
+        {
             return Err(match r {
                 Some(r) => EngineError::StaleRef(r.to_owned()),
                 None => EngineError::Engine("the page changed during the paste".into()),

@@ -8,7 +8,7 @@ use std::pin::pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use clast_browser_engine::drive_script::{COPY_SELECTION, CURSOR_AT, PASTE_EVENT};
+use clast_browser_engine::drive_script::{COPY_SELECTION, CURSOR_AT, PASTE_EVENT, SEND_PASTE};
 use clast_browser_engine::{Chord, DriveInput, Driven, EngineError, Press, Result, TabId, popup};
 use futures_util::FutureExt as _;
 use futures_util::future::{join, join_all};
@@ -1004,7 +1004,7 @@ impl FirefoxContext {
             }
             DriveInput::Paste(text) => {
                 let focused = &self.focused(context).await;
-                let call = format!("({PASTE_EVENT})({})", json!(text));
+                let call = format!("({PASTE_EVENT})({}, {SEND_PASTE})", json!(text));
                 if self.read::<String>(focused, &call).await? == "insert" {
                     self.insert(focused, text).await?;
                 }

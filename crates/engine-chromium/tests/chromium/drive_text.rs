@@ -360,6 +360,13 @@ async fn a_page_hears_of_its_own_pastes_only(isolate_sites: bool) {
              const host = document.body.appendChild(document.createElement('div'));
              add(`${mode}-${tag}`, document.createElement(tag), host.attachShadow({ mode }));
          }
+         // An editable element's children count as editable too.
+         const rich = document.body.appendChild(document.createElement('div'));
+         rich.contentEditable = true;
+         add('rich-object', document.createElement('object'), rich);
+         const editor = document.body.appendChild(document.createElement('div'));
+         editor.contentEditable = true;
+         add('editor-iframe', document.createElement('iframe'), editor.attachShadow({ mode: 'closed' }));
          // In a closed shadow root below frames of the page's own origin.
          for (const depth of [1, 9]) {
              let doc = document;
@@ -376,7 +383,7 @@ async fn a_page_hears_of_its_own_pastes_only(isolate_sites: bool) {
          Promise.all(loads).then(() => loads.length)",
     )
     .await;
-    assert_eq!(built, 6);
+    assert_eq!(built, 8);
     let heard = "heard.splice(0).join()";
     let places = [
         "other",
@@ -384,6 +391,8 @@ async fn a_page_hears_of_its_own_pastes_only(isolate_sites: bool) {
         "open-object",
         "closed-iframe",
         "closed-object",
+        "rich-object",
+        "editor-iframe",
         "below-1",
         "below-9",
     ];
@@ -437,6 +446,123 @@ async fn a_page_hears_of_its_own_pastes_only(isolate_sites: bool) {
         context.paste(&tab, Some(frame), "ref").await.unwrap();
         assert_eq!(run(&context, &tab, heard).await, "", "{place} by ref");
     }
+}
+
+/// #1239: what has the focus hears of a paste, and nobody around it, wherever
+/// a script of the page would have to look for it.
+#[tokio::test]
+async fn a_paste_is_heard_where_the_focus_is() {
+    let (_chromium, context, tab) = open(false).await;
+    let built = run(
+        &context,
+        &tab,
+        "globalThis.heard = [];
+         globalThis.fields = {};
+         const listen = (name, of) => of.addEventListener('paste',
+             e => heard.push(name + ':' + e.clipboardData.getData('text/plain')));
+         const field = (name, root) => {
+             fields[name] = root.appendChild(root.ownerDocument.createElement('input'));
+             listen(name, fields[name]);
+         };
+         const host = doc => doc.body.appendChild(doc.createElement('div'));
+         const closed = doc => host(doc).attachShadow({ mode: 'closed' });
+         const frame = (tag, root) => {
+             const frame = root.ownerDocument.createElement(tag);
+             if (tag !== 'iframe') frame.data = 'about:blank';
+             return root.appendChild(frame).contentDocument;
+         };
+         listen('page', window);
+         field('closed', closed(document));
+         field('closed twice', closed(document)
+             .appendChild(document.createElement('div')).attachShadow({ mode: 'closed' }));
+         for (const tag of ['iframe', 'object']) {
+             const inner = frame(tag, closed(document));
+             field(tag, inner.body);
+             field(tag + ' closed', closed(inner));
+         }
+         let doc = document;
+         for (let i = 0; i < 12; i++) doc = frame('iframe', doc.body);
+         field('deep', doc.body);
+         // Neither takes text: a host with the focus itself, and a button.
+         fields.host = host(document);
+         fields.host.tabIndex = 0;
+         fields.host.attachShadow({ mode: 'closed' }).innerHTML = '<input>';
+         listen('host', fields.host);
+         fields.editor = closed(document).appendChild(document.createElement('div'));
+         fields.editor.contentEditable = true;
+         listen('editor', fields.editor);
+         fields['editor host'] = host(document);
+         fields['editor host'].contentEditable = true;
+         fields['editor host'].attachShadow({ mode: 'closed' }).innerHTML = '<slot></slot>';
+         listen('editor host', fields['editor host']);
+         fields.button = closed(document).appendChild(document.createElement('button'));
+         listen('button', fields.button);",
+    )
+    .await;
+    assert_eq!(built, Value::Null);
+    let cases = [
+        ("closed", "closed:x,page:x", true),
+        ("closed twice", "closed twice:x,page:x", true),
+        ("iframe", "iframe:x", true),
+        ("iframe closed", "iframe closed:x", true),
+        ("object", "object:x", true),
+        ("object closed", "object closed:x", true),
+        ("deep", "deep:x", true),
+        ("host", "host:x,page:x", false),
+        ("button", "button:x,page:x", false),
+        ("editor", "editor:x,page:x", true),
+        ("editor host", "editor host:x,page:x", true),
+    ];
+    for (name, expected, takes) in cases {
+        run(&context, &tab, &format!("fields['{name}'].focus()")).await;
+        drive(&context, &tab, DriveInput::Paste("x".into())).await;
+        let heard = run(&context, &tab, "heard.splice(0).join()").await;
+        assert_eq!(heard, expected, "{name}");
+        if takes {
+            let text = run(
+                &context,
+                &tab,
+                &format!("fields['{name}'].value ?? fields['{name}'].textContent"),
+            )
+            .await;
+            assert_eq!(text, "x", "{name}");
+        }
+    }
+}
+
+/// #1239: a page that moves the focus all the time hears of no paste while
+/// the focus is in a frame of another origin.
+#[tokio::test]
+async fn a_moving_focus_shows_the_page_no_paste_into_a_foreign_frame() {
+    let (_chromium, context, tab) = open(false).await;
+    let moves = "new Promise(loaded => {
+         const frame = document.createElement('iframe');
+         frame.src = at('other').src;
+         document.body.appendChild(document.createElement('div'))
+             .attachShadow({ mode: 'closed' }).append(frame);
+         const inner = document.body.appendChild(document.createElement('div'))
+             .attachShadow({ mode: 'closed' }).appendChild(document.createElement('div'))
+             .attachShadow({ mode: 'closed' }).appendChild(document.createElement('input'));
+         globalThis.heard = { own: 0, foreign: 0 };
+         let foreign = false;
+         let turn = 0;
+         addEventListener('paste', () => heard[foreign ? 'foreign' : 'own']++);
+         const { port1, port2 } = new MessageChannel();
+         port1.onmessage = () => {
+             foreign = !foreign;
+             (foreign ? frame : ++turn % 2 ? inner : at('button')).focus();
+             port2.postMessage(0);
+         };
+         frame.onload = () => { port2.postMessage(0); loaded(true); };
+     })";
+    assert_eq!(run(&context, &tab, moves).await, true);
+    for _ in 0..200 {
+        // One that finds the focus gone fails.
+        let _ = context.paste(&tab, None, "x").await;
+    }
+    let heard = run(&context, &tab, "heard").await;
+    assert_eq!(heard["foreign"], 0, "{heard}");
+    assert_ne!(heard["own"], 0, "no paste was sent: {heard}");
 }
 
 #[tokio::test]

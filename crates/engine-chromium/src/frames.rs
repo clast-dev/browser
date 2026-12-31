@@ -10,6 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use clast_browser_engine::drive_script::SEND_PASTE;
 use clast_browser_engine::{EngineError, Result};
 use futures_util::future::join_all;
 use serde_json::{Value, json};
@@ -101,25 +102,53 @@ const ACTIVE: &str = "function () {
     return at;
 }";
 
-/// Called with what [`ACTIVE`] finds: true if text goes into it, else the
-/// element. An `EditContext` takes text for an element that holds none itself.
-const TAKES_TEXT: &str = "(at) => {
-    const takes = at instanceof HTMLInputElement
-        ? /^(text|search|url|tel|email|password|number)$/.test(at.type) && !at.readOnly
-        : at instanceof HTMLTextAreaElement
-            ? !at.readOnly
-            : at?.isContentEditable || at?.editContext;
-    return takes ? true : at;
+/// Called with what [`ACTIVE`] finds: whether it is a field text goes into.
+/// Nothing can be hidden in one, unlike in an element that is [`EDITABLE`].
+const FIELD: &str = "(at) => at instanceof HTMLInputElement
+    ? /^(text|search|url|tel|email|password|number)$/.test(at.type) && !at.readOnly
+    : at instanceof HTMLTextAreaElement && !at.readOnly";
+
+/// Run on an element that is no [`FIELD`]: whether text goes into it. An
+/// `EditContext` takes text for an element that holds none itself.
+const EDITABLE: &str = "function () {
+    const field = this instanceof HTMLInputElement || this instanceof HTMLTextAreaElement;
+    return !field && Boolean(this.isContentEditable || this.editContext);
 }";
 
 /// Run on a frame element: whether its document can read the one it shows. No
 /// for an `embed`, which does not say.
 const READABLE: &str = "function () { return Boolean(this.contentDocument); }";
 
+/// Run on the closed shadow root that has the focus, or on the document
+/// without one, with the payload and what had the focus: sends the `paste`
+/// event there, or to a [`FIELD`] that has the focus now. `elsewhere`, and
+/// nobody hears of it, for anything else: it can hide a frame. The same with
+/// `own` if the document cannot read all those around it: the frame shows
+/// another one than when it was found.
+fn paste_script() -> String {
+    format!(
+        "function (text, had, own) {{
+    const active = {ACTIVE};
+    const root = this instanceof ShadowRoot;
+    const at = active.call(this)
+        ?? (root ? active.call(this.host.getRootNode()) : null);
+    // Without a body nothing has the focus. In a root that means it left.
+    const target = at ?? (root ? null : document.documentElement);
+    let here = target && (at === had || ({FIELD})(at))
+        && Document.prototype.hasFocus.call(document);
+    for (let view = window; own && view !== view.parent; view = view.parent) {{
+        here &&= view.frameElement;
+        if (!here) break;
+    }}
+    return here ? ({SEND_PASTE})(target, text) : 'elsewhere';
+}}"
+    )
+}
+
 /// Where the focus is.
 pub(crate) struct Focus {
-    /// None if a document on the way there cannot be read.
-    pub(crate) document: Option<FocusedDocument>,
+    /// Why not, if a document on the way there cannot be read.
+    pub(crate) document: Result<FocusedDocument>,
     /// Whether a frame on the way there is of another origin than the document
     /// around it, or the way ends in a frame without what has the focus.
     pub(crate) foreign: bool,
@@ -129,6 +158,11 @@ pub(crate) struct Focus {
 pub(crate) struct FocusedDocument {
     /// Whether what has the focus in it takes text.
     pub(crate) takes_text: bool,
+    /// The innermost closed shadow root around that, or the one of the host
+    /// that has the focus itself.
+    root: Option<i64>,
+    /// What has the focus. Not always known for a text field.
+    element: Option<i64>,
     /// Its isolated world, which no other document gets: the session and the
     /// context.
     pub(crate) document: (String, i64),
@@ -138,6 +172,8 @@ impl FrameWorld {
     fn focused(&self, takes_text: bool) -> FocusedDocument {
         FocusedDocument {
             takes_text,
+            root: None,
+            element: None,
             document: (self.session.clone(), self.context),
         }
     }
@@ -211,8 +247,8 @@ impl Element {
 
 /// What has the focus in a document, for a person's text.
 enum TextFocus {
-    /// An element, and whether text goes into it.
-    Element(bool),
+    /// An element of the document.
+    Element(FocusedDocument),
     /// The frame with this id, and whether it is of another origin.
     Frame(String, bool),
 }
@@ -561,35 +597,35 @@ impl Shared {
     /// inserted and composed text into the last text field, and the focus with
     /// it. True for a page that cannot be read: its text goes where it did.
     pub(crate) async fn focus_takes_text(&self, tab: &Tab) -> bool {
-        let focus = self.text_focus_now(tab).await.document;
+        let focus = self.text_focus_now(tab).await.document.ok();
         focus.is_none_or(|focus| focus.takes_text)
     }
 
     pub(crate) async fn text_focus_now(&self, tab: &Tab) -> Focus {
         let mut foreign = false;
-        let document = self.find_text_focus(tab, &mut foreign).await.ok();
+        let document = self.find_text_focus(tab, &mut foreign).await;
         Focus { document, foreign }
     }
 
     /// Sets `foreign` for [`Focus::foreign`], also when it fails.
     async fn find_text_focus(&self, tab: &Tab, foreign: &mut bool) -> Result<FocusedDocument> {
-        let mut world = Arc::new(FrameWorld {
-            cdp: self.cdp.clone(),
-            session: tab.session.clone(),
-            attached: false,
-            context: self.isolated_world(tab).await?,
-        });
+        let page = Element::from(0);
+        let mut world = Arc::new(self.element_world(tab, &page).await?);
         let mut focus = self.text_focus(tab, &world).await;
         if focus.is_err() {
             self.forget_world(tab).await;
+        }
+        if let Err(EngineError::Engine(_)) = focus {
+            world = Arc::new(self.element_world(tab, &page).await?);
+            focus = self.text_focus(tab, &world).await;
         }
         let mut depth = 0;
         let mut crossed = false;
         loop {
             let frame = match focus? {
-                TextFocus::Element(takes) => {
+                TextFocus::Element(focused) => {
                     *foreign = crossed;
-                    return Ok(world.focused(takes));
+                    return Ok(focused);
                 }
                 TextFocus::Frame(frame, of_another) => {
                     crossed |= of_another;
@@ -598,10 +634,11 @@ impl Shared {
                     frame
                 }
             };
+            // Each one from there on can take the whole wait below.
             if depth == MAX_FRAME_DEPTH {
                 return Ok(world.focused(true));
             }
-            depth += 1;
+            depth += usize::from(crossed);
             let inner = self.text_focus_in(tab, &world, frame);
             (world, focus) = if crossed {
                 tokio::time::timeout(FRAME_WITHIN, inner)
@@ -611,6 +648,107 @@ impl Shared {
                 // As busy as the page itself, whose process it is in.
                 inner.await?
             };
+        }
+    }
+
+    /// The isolated world of the document `element` is in.
+    async fn element_world(&self, tab: &Tab, element: &Element) -> Result<FrameWorld> {
+        Ok(FrameWorld {
+            cdp: self.cdp.clone(),
+            session: element.session(tab).to_owned(),
+            attached: false,
+            context: self.world_of(tab, element).await?,
+        })
+    }
+
+    /// What has the focus in the document of `element`, which is in a frame.
+    pub(crate) async fn focus_beside(
+        &self,
+        tab: &Tab,
+        r: &str,
+        element: &Element,
+    ) -> Result<FocusedDocument> {
+        let stale = || EngineError::StaleRef(r.to_owned());
+        let found = async {
+            let world = self.element_world(tab, element).await?;
+            self.text_focus(tab, &world).await
+        }
+        .await;
+        // It can be the focus of the frame's next document.
+        if self.moved(tab, tab.revision.get(), element).await? {
+            return Err(stale());
+        }
+        match found? {
+            TextFocus::Element(focused) => Ok(focused),
+            TextFocus::Frame(..) => Err(stale()),
+        }
+    }
+
+    /// Sends the `paste` event to what has the focus in `focus`: `insert`,
+    /// `cancelled` by the page, or `elsewhere` if the focus is not there any
+    /// more, or the page is past `revision`. Then nobody hears of it. For an
+    /// `element` in a frame its document may hear, else only one of the page's
+    /// own origin.
+    pub(crate) async fn send_paste(
+        &self,
+        tab: &Tab,
+        revision: u64,
+        element: &Element,
+        focus: &FocusedDocument,
+        text: &str,
+    ) -> Result<String> {
+        const GROUP: &str = "clast-paste";
+        let (session, context) = &focus.document;
+        let session = Some(session.as_str());
+        let sent = async {
+            let mut call = json!({
+                "functionDeclaration": paste_script(),
+                "arguments": [{ "value": text }, { "value": null }, { "value": element.frame.is_none() }],
+                "returnByValue": true,
+            });
+            let object = async |node: i64| {
+                let node = json!({
+                    "backendNodeId": node,
+                    "executionContextId": context,
+                    "objectGroup": GROUP,
+                });
+                let node = self
+                    .frame_call(tab, session, "DOM.resolveNode", node)
+                    .await?;
+                Ok::<_, EngineError>(node["object"]["objectId"].clone())
+            };
+            if let Some(element) = focus.element {
+                call["arguments"][1] = json!({ "objectId": object(element).await? });
+            }
+            call["objectId"] = match focus.root {
+                Some(root) => object(root).await?,
+                None => {
+                    let document = json!({
+                        "expression": "document",
+                        "contextId": context,
+                        "objectGroup": GROUP,
+                    });
+                    let document = self.frame_call(tab, session, "Runtime.evaluate", document);
+                    document.await?["result"]["objectId"].clone()
+                }
+            };
+            // Another renderer can give a context the same number. The object
+            // ends with its document.
+            if self.moved(tab, revision, element).await? {
+                return Err(EngineError::Engine("another document came".into()));
+            }
+            self.frame_call(tab, session, "Runtime.callFunctionOn", call)
+                .await
+        }
+        .await;
+        let release = json!({ "objectGroup": GROUP });
+        self.cdp
+            .send_and_forget(session, "Runtime.releaseObjectGroup", release);
+        match sent {
+            Ok(sent) => Ok(sent["result"]["value"].as_str().unwrap_or("").to_owned()),
+            // The document or the element is gone.
+            Err(EngineError::Engine(_)) => Ok("elsewhere".to_owned()),
+            Err(e) => Err(e),
         }
     }
 
@@ -639,9 +777,30 @@ impl Shared {
         const GROUP: &str = "clast-text-focus";
         let session = Some(world.session.as_str());
         // At once, so that the page cannot move the focus in between.
-        let look = format!("function () {{ return ({TAKES_TEXT})(({ACTIVE}).call(this)); }}");
+        let look = format!(
+            "function () {{ const at = ({ACTIVE}).call(this); return ({FIELD})(at) || at; }}"
+        );
         let found = async {
             let mut within = json!({ "executionContextId": world.context });
+            let mut root = None;
+            let mut host: Option<(Option<i64>, String)> = None;
+            let element = |takes_text, root, element| {
+                let focused = world.focused(takes_text);
+                TextFocus::Element(FocusedDocument {
+                    root,
+                    element,
+                    ..focused
+                })
+            };
+            let editable = async |object: &str| {
+                let call = json!({
+                    "objectId": object,
+                    "functionDeclaration": EDITABLE,
+                    "returnByValue": true,
+                });
+                let told = self.frame_call(tab, session, "Runtime.callFunctionOn", call);
+                Ok::<_, EngineError>(told.await?["result"]["value"] == true)
+            };
             loop {
                 within["functionDeclaration"] = json!(look);
                 within["objectGroup"] = json!(GROUP);
@@ -649,17 +808,25 @@ impl Shared {
                     .frame_call(tab, session, "Runtime.callFunctionOn", within)
                     .await?;
                 let Some(active) = active["result"]["objectId"].as_str() else {
-                    return Ok(TextFocus::Element(active["result"]["value"] == true));
+                    if active["result"]["value"] == true {
+                        return Ok(element(true, root, None));
+                    }
+                    // Nothing in a closed shadow root: its host has the focus.
+                    return Ok(match host {
+                        Some((at, host)) => element(editable(&host).await?, root, at),
+                        None => element(false, root, None),
+                    });
                 };
                 let node = json!({ "objectId": active, "depth": 0 });
                 let node = self
                     .frame_call(tab, session, "DOM.describeNode", node)
                     .await?;
                 let node = &node["node"];
+                let at = node["backendNodeId"].as_i64();
                 if FRAME_OWNERS.contains(&node["localName"].as_str().unwrap_or_default()) {
                     // Without a frame it is a plugin, such as a PDF's form.
                     let Some(frame) = node["frameId"].as_str() else {
-                        return Ok(TextFocus::Element(true));
+                        return Ok(element(true, root, at));
                     };
                     let readable = json!({
                         "objectId": active,
@@ -674,17 +841,18 @@ impl Shared {
                     return Ok(TextFocus::Frame(frame.to_owned(), !readable));
                 }
                 let Some(closed) = closed_root(node) else {
-                    return Ok(TextFocus::Element(false));
+                    return Ok(element(editable(active).await?, root, at));
                 };
-                let root = json!({
+                (root, host) = (Some(closed), Some((at, active.to_owned())));
+                let node = json!({
                     "backendNodeId": closed,
                     "executionContextId": world.context,
                     "objectGroup": GROUP,
                 });
-                let root = self
-                    .frame_call(tab, session, "DOM.resolveNode", root)
+                let node = self
+                    .frame_call(tab, session, "DOM.resolveNode", node)
                     .await?;
-                within = json!({ "objectId": root["object"]["objectId"] });
+                within = json!({ "objectId": node["object"]["objectId"] });
             }
         }
         .await;

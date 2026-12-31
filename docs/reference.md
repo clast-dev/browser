@@ -1868,15 +1868,16 @@ Choosing the option already shown sends no events.
 
 `paste` (SDK: `Client::paste`, MCP: `paste`, CLI: `paste TAB [REF] TEXT`)
 focuses the element by ref when given, then sends the focused element
-(inside open shadow roots too) a cancelable `paste` event whose
-`clipboardData` holds the text as `text/plain`. Unless the page cancels it,
-the text is inserted as typed text. The person's system clipboard is never
-read or written. The events are synthetic (`isTrusted` is false), and the
-insertion's `beforeinput` says `insertText`, not `insertFromPaste`. A page
+(inside open shadow roots too, and on Chromium inside closed ones) a
+cancelable `paste` event whose `clipboardData` holds the text as
+`text/plain`. Unless the page cancels it, the text is inserted as typed text.
+The person's system clipboard is never read or written. The events are
+synthetic (`isTrusted` is false), and the insertion's `beforeinput` says `insertText`, not `insertFromPaste`. A page
 whose handler replaces the document gets no text, and the call fails
-(`stale_ref` with a ref). Pasting where nothing is editable inserts nothing
-and still succeeds, as in a browser. A ref in a frame sends the event to the
-field there. Without a ref, or with one to the frame itself, a focused frame of
+(`stale_ref` with a ref). On Chromium it fails the same way, and nobody gets
+the event, when the focus moves away just before the paste. Pasting where
+nothing is editable inserts nothing and still succeeds, as in a browser. A ref
+in a frame sends the event to the field there. Without a ref, or with one to the frame itself, a focused frame of
 another origin gets the text, and neither it nor the page around it gets an
 event. Chromium and hosted WebKit implement both; the visible shell declares
 them because it declares every operation its WebKit engine implements. On
