@@ -22,6 +22,7 @@ pub(super) const NOT_RUNNING: &str =
     "The browser service is not running. It starts when an agent needs it.";
 pub(super) const OTHER_STATE_DIR: &str = "The files of this browser service are not where this window looks. Quit Clast Browser and start it again with CLAST_BROWSER_STATE_DIR set to the service's state directory.";
 pub(super) const NO_ANSWER: &str = "The browser service does not answer.";
+const NOT_STARTED: &str = "Could not start the browser service:";
 const LOST: &str = "The connection to the browser service was lost.";
 const RECONNECTED: &str = "The connection to the browser service was lost. Try again.";
 
@@ -47,6 +48,16 @@ pub(super) fn failure(error: &Error, endpoint: &Endpoint) -> String {
         // The next poll says more.
         _ if lost(error) => LOST.into(),
         _ => connection_message(error).map_or_else(|| error.to_string(), str::to_owned),
+    }
+}
+
+/// Why the service did not start, for the person. [`failure`] would say that
+/// one that never ran is not running.
+pub(super) fn start_failure(error: &Error, endpoint: &Endpoint) -> String {
+    match error {
+        Error::File { .. } | Error::Binary(_) => format!("{NOT_STARTED} {error}"),
+        Error::Protocol(why) => format!("{NOT_STARTED} {why}"),
+        _ => failure(error, endpoint),
     }
 }
 
