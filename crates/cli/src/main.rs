@@ -1305,6 +1305,11 @@ async fn run(args: &[&str], action: Option<&str>, file: Option<&Path>) -> Result
                 {
                     return Err(e.into());
                 }
+                // A token alone would not help here.
+                Err(e @ Error::File { .. }) => {
+                    eprintln!("clast-browser: {e}");
+                    None
+                }
                 Err(_) => None,
             };
             joined.ok_or_else(|| {

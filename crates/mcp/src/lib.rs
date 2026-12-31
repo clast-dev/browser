@@ -1696,7 +1696,14 @@ impl Session {
         );
         // Cancelled before redeeming, the call changes nothing.
         let slot = slot.lock_owned().await;
-        endpoint.ensure_service().await?;
+        if let Err(e) = endpoint.ensure_service().await {
+            // No service answered, so the kept connection is dead. The
+            // caller drops it for other errors, but not for a file's.
+            if matches!(e, Error::File { .. }) {
+                self.client = None;
+            }
+            return Err(e);
+        }
         let mut pairing = Client::pair(&endpoint.socket).await?;
         let token = tokio::spawn(async move {
             let mut slot = slot;
@@ -2638,8 +2645,7 @@ fn sharing_stopped() -> Error {
 }
 
 /// `code: message`, with the service's typed code, `file` for a local file
-/// that cannot be uploaded, or `connection` for a transport or protocol
-/// failure.
+/// that cannot be used, or `connection` for a transport or protocol failure.
 fn describe(e: &Error) -> String {
     let code = e
         .code()

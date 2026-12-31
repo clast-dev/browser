@@ -5112,6 +5112,47 @@ async fn the_first_call_starts_the_service() {
     processes::stop_services(state.path());
 }
 
+/// #841: a file that the start cannot write is named, and the connection to
+/// the service that ended is not kept for the next call.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_claim_that_cannot_start_the_service_drops_the_dead_connection() {
+    use std::os::unix::fs::PermissionsExt;
+    let daemon = build::build_daemon();
+    let state = service_state::StateDir::new("cb841");
+    let mut mcp = Mcp::start_with(|cmd| {
+        cmd.env_clear()
+            .env("CLAST_BROWSER_STATE_DIR", state.path())
+            .env("CLAST_BROWSER_ENGINE", "chromium")
+            .env("CLAST_BROWSERD", &daemon);
+    })
+    .await;
+    mcp.ok("tabs", json!({})).await;
+    processes::stop_services(state.path());
+    // Until it has exited it can still answer.
+    let socket = state.path().join("browser.sock");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while clast_browser_sdk::socket_locked(&socket) {
+        assert!(Instant::now() < deadline, "the service did not exit");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let log = state.path().join("service.log");
+    let mode = |mode| std::fs::set_permissions(&log, PermissionsExt::from_mode(mode)).unwrap();
+    mode(0o400);
+    let refused = mcp.err("claim_shared_tab", json!({ "code": "any" })).await;
+    let named = format!("file: {}: ", log.display());
+    assert!(refused.starts_with(&named), "{refused}");
+    mode(0o600);
+
+    // The new service does not know the old one's token, and says so.
+    let next = mcp.err("tabs", json!({})).await;
+    assert!(next.starts_with("unauthorized: "), "{next}");
+    mcp.ok("tabs", json!({})).await;
+    drop(mcp);
+    processes::stop_services(state.path());
+}
+
 /// Records a two-step workflow through `mcp` on its tab t1 and saves it as
 /// `smoke`; returns where the file is.
 async fn save_smoke(fixture: &mut PairingFixture, mcp: &mut Mcp) -> String {
