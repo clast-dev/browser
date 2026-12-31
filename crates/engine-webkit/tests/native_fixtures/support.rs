@@ -88,7 +88,7 @@ pub(super) async fn next_dialog_event(
             .unwrap();
         if matches!(
             event.kind,
-            TabEventKind::DialogOpened(_) | TabEventKind::DialogClosed
+            TabEventKind::DialogOpened(..) | TabEventKind::DialogClosed
         ) {
             return event.kind;
         }

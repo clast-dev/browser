@@ -570,7 +570,11 @@ service tab IDs to the in-process WebKit views.
   with `dialog_open` too) and sends `answer_dialog { accept, text }`. For a
   prompt, `accept: true` with `text: None` must answer the default text the
   prompt shows; `text` is ignored for other dialogs and when dismissing. A
-  host with no dialog open answers `no_dialog`. `AppKitHost` declares
+  host with no dialog open answers `no_dialog`. A host gives each dialog an
+  `id` in `dialog_opened`, and `answer_dialog` sends it back as `dialog`: with
+  another dialog open meanwhile the host answers `no_dialog` too and leaves
+  that one. Both are optional, so that an older host or service still works;
+  an answer can then reach a dialog that replaced its own. `AppKitHost` declares
   `dialogs` and reports `alert`, `confirm` and `prompt`, not `beforeunload`.
 - `AppKitHost` declares `select_tab` (#813). Input to a view in no window
   first parks it in a backstage window of the engine's own

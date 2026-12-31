@@ -92,12 +92,23 @@ impl FirefoxContext {
         }
     }
 
-    /// Answers the dialog open in `tab`; returns once it is gone.
-    pub(crate) async fn answer(&self, tab: &TabId, accept: bool, text: Option<&str>) -> Result<()> {
+    /// Answers the dialog open in `tab`, only `id` if one is named; returns
+    /// once it is gone. Firefox takes no number with an answer, so one that
+    /// opens while the answer is on its way to it still gets it.
+    pub(crate) async fn answer(
+        &self,
+        tab: &TabId,
+        id: Option<u64>,
+        accept: bool,
+        text: Option<&str>,
+    ) -> Result<()> {
         let none = || EngineError::NoDialog(tab.0.clone());
         let context = self.awake(tab).await?;
         let mut shown = self.shown(&context)?;
         let open = shown.borrow_and_update().clone().ok_or_else(none)?;
+        if id.is_some_and(|id| id != open.id) {
+            return Err(none());
+        }
         let mut params = json!({ "context": open.context, "accept": accept });
         if accept
             && open.dialog.kind == DialogKind::Prompt

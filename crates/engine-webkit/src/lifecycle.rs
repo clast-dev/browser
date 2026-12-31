@@ -636,9 +636,9 @@ async fn with_native<T: Send + 'static>(
     .await
 }
 
-pub(super) async fn dialog(id: u64, tab: &TabId) -> Result<Option<Dialog>> {
+pub(super) async fn dialog(id: u64, tab: &TabId) -> Result<Option<(u64, Dialog)>> {
     with_native(id, tab, "read the dialog", |tab, reply| {
-        let _ = reply.send(Ok(tab.dialogs.current()));
+        let _ = reply.send(Ok(tab.dialogs.identified()));
     })
     .await
 }
@@ -690,11 +690,12 @@ pub(super) async fn restore_passwords(id: u64, tab: &TabId, earlier: Passwords) 
 pub(super) async fn answer_dialog(
     id: u64,
     tab: &TabId,
+    dialog: Option<u64>,
     accept: bool,
     text: Option<String>,
 ) -> Result<()> {
     with_native(id, tab, "answer the dialog", move |tab, reply| {
-        let answered = tab.dialogs.answer(accept, text.as_deref());
+        let answered = tab.dialogs.answer(dialog, accept, text.as_deref());
         let ok = answered.is_ok();
         let _ = reply.send(answered);
         // The release a dialog blocked goes now. Its check that the page saw

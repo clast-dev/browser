@@ -2069,7 +2069,17 @@ impl Context for FirefoxContext {
     }
 
     async fn answer_dialog(&self, tab: &TabId, accept: bool, text: Option<&str>) -> Result<()> {
-        self.answer(tab, accept, text).await
+        self.answer(tab, None, accept, text).await
+    }
+
+    async fn answer_identified_dialog(
+        &self,
+        tab: &TabId,
+        id: u64,
+        accept: bool,
+        text: Option<&str>,
+    ) -> Result<()> {
+        self.answer(tab, Some(id), accept, text).await
     }
 
     async fn drive(&self, tab: &TabId, input: &DriveInput) -> Result<Driven> {

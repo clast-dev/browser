@@ -11940,7 +11940,7 @@ fn client_event(e: clast_browser_engine::TabEvent, epoch: u32, nonce: &str) -> E
         },
         K::PickCancelled => Event::PickCancelled { tab },
         K::NoteAnchorLost => Event::NoteAnchorLost { tab },
-        K::DialogOpened(dialog) => Event::DialogOpened {
+        K::DialogOpened(dialog, _) => Event::DialogOpened {
             tab,
             dialog: wire_dialog(dialog, nonce),
         },

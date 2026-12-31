@@ -588,7 +588,7 @@ impl Shared {
             | TabEventKind::UrlChanged { .. }
             | TabEventKind::TitleChanged { .. }
             | TabEventKind::Missed
-            | TabEventKind::DialogOpened(_)
+            | TabEventKind::DialogOpened(..)
             | TabEventKind::DialogClosed => self.tell(&page).await,
             _ => Ok(()),
         }
@@ -697,8 +697,8 @@ impl Shared {
         if told.is_some() {
             self.sender.event(&tab, HostEvent::DialogClosed).await?;
         }
-        if let Some((_, dialog)) = dialog {
-            let dialog = host_dialog(dialog);
+        if let Some((id, dialog)) = dialog {
+            let dialog = host_dialog(dialog, Some(id));
             let opened = HostEvent::DialogOpened { dialog };
             self.sender.event(&tab, opened).await?;
         }
@@ -782,7 +782,7 @@ impl Shared {
             if let Err(EngineError::DialogOpened(dialog)) = &result
                 && dialogs(page) == before
             {
-                let dialog = host_dialog(dialog.clone());
+                let dialog = host_dialog(dialog.clone(), None);
                 for event in [HostEvent::DialogOpened { dialog }, HostEvent::DialogClosed] {
                     self.sender.event(&call.tab, event).await?;
                 }
@@ -925,12 +925,17 @@ impl Shared {
                 });
                 HostResult::Done
             }
-            HostOp::AnswerDialog { accept, text } => {
-                // Meant for the dialog the service was told of, not for one
-                // that replaced it since.
-                let told = self.with(page, |known| known.dialog).flatten();
-                let told = told.ok_or_else(|| EngineError::NoDialog(call.tab.clone()))?;
-                ctx.answer_identified_dialog(page, told, *accept, text.as_deref())
+            HostOp::AnswerDialog {
+                accept,
+                text,
+                dialog,
+            } => {
+                // An older service names no dialog. Its answer is meant for
+                // the one it was told of, not for one that replaced it since.
+                let told = || self.with(page, |known| known.dialog).flatten();
+                let meant = dialog.or_else(told);
+                let meant = meant.ok_or_else(|| EngineError::NoDialog(call.tab.clone()))?;
+                ctx.answer_identified_dialog(page, meant, *accept, text.as_deref())
                     .await?;
                 HostResult::Done
             }

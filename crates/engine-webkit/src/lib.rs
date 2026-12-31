@@ -812,11 +812,25 @@ impl Context for WebKitContext {
     }
 
     async fn dialog(&self, tab: &TabId) -> Result<Option<Dialog>> {
+        Ok(self.identified_dialog(tab).await?.map(|(_, dialog)| dialog))
+    }
+
+    async fn identified_dialog(&self, tab: &TabId) -> Result<Option<(u64, Dialog)>> {
         lifecycle::dialog(self.id, tab).await
     }
 
     async fn answer_dialog(&self, tab: &TabId, accept: bool, text: Option<&str>) -> Result<()> {
-        lifecycle::answer_dialog(self.id, tab, accept, text.map(str::to_owned)).await
+        lifecycle::answer_dialog(self.id, tab, None, accept, text.map(str::to_owned)).await
+    }
+
+    async fn answer_identified_dialog(
+        &self,
+        tab: &TabId,
+        id: u64,
+        accept: bool,
+        text: Option<&str>,
+    ) -> Result<()> {
+        lifecycle::answer_dialog(self.id, tab, Some(id), accept, text.map(str::to_owned)).await
     }
 
     async fn stop(&self, tab: &TabId) -> Result<()> {

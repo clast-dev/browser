@@ -662,7 +662,7 @@ impl Session {
             let events = self.events.lock().await;
             let untold = |tab: &mut Tab| tab.told.dialog.is_none() && tab.dialogs == dialogs;
             if self.tab(&call.tab, untold) == Some(true) {
-                let dialog = host_dialog(dialog.clone());
+                let dialog = host_dialog(dialog.clone(), None);
                 for event in [HostEvent::DialogOpened { dialog }, HostEvent::DialogClosed] {
                     events.event(&call.tab, event).await?;
                 }
@@ -826,7 +826,16 @@ impl Session {
                 ctx.press(&page, r#ref.as_deref(), &key).await?;
                 HostResult::Done
             }
-            HostOp::AnswerDialog { accept, text } => {
+            HostOp::AnswerDialog {
+                accept,
+                text,
+                dialog: Some(id),
+            } => {
+                ctx.answer_identified_dialog(&page, *id, *accept, text.as_deref())
+                    .await?;
+                HostResult::Done
+            }
+            HostOp::AnswerDialog { accept, text, .. } => {
                 // The answer is for the dialog the service was told of, not
                 // for one that replaced it since. It can answer before the
                 // report that it was told is noted here.
@@ -1167,7 +1176,7 @@ impl Session {
         if told.dialog.is_none()
             && let Some((id, dialog)) = status.dialog
         {
-            let dialog = host_dialog(dialog);
+            let dialog = host_dialog(dialog, Some(id));
             events
                 .event(tab, HostEvent::DialogOpened { dialog })
                 .await?;
@@ -1297,8 +1306,9 @@ impl Session {
     }
 }
 
-fn host_dialog(dialog: Dialog) -> HostDialog {
+fn host_dialog(dialog: Dialog, id: Option<u64>) -> HostDialog {
     HostDialog {
+        id,
         kind: match dialog.kind {
             EngineDialogKind::Alert => DialogKind::Alert,
             EngineDialogKind::Confirm => DialogKind::Confirm,

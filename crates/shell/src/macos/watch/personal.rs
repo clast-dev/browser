@@ -279,7 +279,7 @@ async fn stream_page(
                     | TabEventKind::TitleChanged { .. }
                     | TabEventKind::Load(_)
                     | TabEventKind::Missed
-                    | TabEventKind::DialogOpened(_)
+                    | TabEventKind::DialogOpened(..)
                     | TabEventKind::DialogClosed => break,
                     _ => {}
                 },

@@ -2561,6 +2561,7 @@ async fn what_an_app_holds_is_hidden_in_replies_about_the_tab() {
                         message: "Is Hunter22 right?".into(),
                         default_prompt: Some("Hunter22".into()),
                         url: Some("https://hunter22.test/".into()),
+                        id: None,
                     },
                 }],
                 HostOp::AnswerDialog { .. } => vec![HostEvent::DialogClosed],
@@ -3327,6 +3328,7 @@ async fn dialogs_reach_only_a_host_that_declares_them() {
                         message: "Sure?".into(),
                         default_prompt: None,
                         url: None,
+                        id: None,
                     };
                     sender
                         .event(&call.tab, HostEvent::DialogOpened { dialog })
@@ -3383,7 +3385,8 @@ async fn dialogs_reach_only_a_host_that_declares_them() {
         log.lock().unwrap().last(),
         Some(&HostOp::AnswerDialog {
             accept: false,
-            text: Some("t".into())
+            text: Some("t".into()),
+            dialog: None,
         })
     );
     let Err(Error::DialogOpened(_)) = agent.click(&tab, &ask).await else {
@@ -3439,6 +3442,7 @@ async fn an_up_that_opens_a_dialog_ends_the_hold() {
                             message: "Dropped".into(),
                             default_prompt: None,
                             url: None,
+                            id: None,
                         };
                         let event = HostEvent::DialogOpened { dialog };
                         sender.event(&call.tab, event).await.unwrap();
@@ -3526,6 +3530,7 @@ async fn a_dialog_does_not_outlive_its_host() {
                                 message: "old".into(),
                                 default_prompt: None,
                                 url: None,
+                                id: None,
                             };
                             let event = HostEvent::DialogOpened { dialog };
                             sender.event(&call.tab, event).await.unwrap();
@@ -3611,6 +3616,7 @@ async fn a_dialog_while_a_hosted_tab_loads_keeps_the_tab() {
                             message: "while loading".into(),
                             default_prompt: None,
                             url: None,
+                            id: None,
                         };
                         let event = HostEvent::DialogOpened { dialog };
                         sender.event(&call.tab, event).await.unwrap();
@@ -3708,6 +3714,7 @@ async fn a_dialog_closed_right_after_the_answer_still_means_the_call_ran() {
                     message: "flash".into(),
                     default_prompt: None,
                     url: None,
+                    id: None,
                 };
                 let event = HostEvent::DialogOpened { dialog };
                 sender.event(&call.tab, event).await.unwrap();
@@ -3772,6 +3779,7 @@ async fn a_call_the_host_refused_for_a_newer_dialog_did_not_run() {
                         message: "From a timer".into(),
                         default_prompt: None,
                         url: None,
+                        id: None,
                     };
                     let event = HostEvent::DialogOpened { dialog };
                     sender.event(&call.tab, event).await.unwrap();
@@ -3832,6 +3840,7 @@ async fn a_dialog_opened_right_after_no_dialog_still_gates_the_tab() {
                     message: message.into(),
                     default_prompt: None,
                     url: None,
+                    id: None,
                 },
             };
             let refused = |code| ErrorBody {

@@ -13,7 +13,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use block2::RcBlock;
@@ -40,6 +40,9 @@ pub(crate) type Shown = watch::Receiver<Dialogs>;
 #[derive(Clone, Default)]
 pub(crate) struct Dialogs {
     opened: u64,
+    /// Tells the latest dialog from every other of this process: a tab
+    /// that wakes counts `opened` anew.
+    id: u64,
     open: Option<Dialog>,
     /// The latest dialog to open, answered or not.
     latest: Option<Dialog>,
@@ -313,12 +316,15 @@ impl DialogDelegate {
             message: bounded(&message.to_string()),
             default_prompt: default.as_deref().map(bounded),
         };
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
         state.pending.replace(Some(pending));
         // The event first: a call that sees the dialog in `shown` and fails
         // finds the event already queued ahead of its answer.
-        self.emit(TabEventKind::DialogOpened(dialog.clone()));
+        self.emit(TabEventKind::DialogOpened(dialog.clone(), Some(id)));
         state.shown.send_modify(|d| {
             d.opened += 1;
+            d.id = id;
             d.open = Some(dialog.clone());
             d.latest = Some(dialog);
         });
@@ -329,10 +335,19 @@ impl DialogDelegate {
         self.ivars().shown.borrow().open.clone()
     }
 
+    /// The open dialog and what tells it from the others.
+    pub(crate) fn identified(&self) -> Option<(u64, Dialog)> {
+        let shown = self.ivars().shown.borrow();
+        shown.open.clone().map(|dialog| (shown.id, dialog))
+    }
+
     /// Accepts or dismisses the open dialog, failing with
-    /// [`EngineError::NoDialog`] when none is.
-    pub(crate) fn answer(&self, accept: bool, text: Option<&str>) -> Result<()> {
+    /// [`EngineError::NoDialog`] when none is, or another than `id`.
+    pub(crate) fn answer(&self, id: Option<u64>, accept: bool, text: Option<&str>) -> Result<()> {
         let state = self.ivars();
+        if id.is_some_and(|id| id != state.shown.borrow().id) {
+            return Err(EngineError::NoDialog(state.tab.0.clone()));
+        }
         let pending = state
             .pending
             .take()

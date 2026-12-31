@@ -1003,12 +1003,12 @@ impl HostedViews {
             TabEventKind::PickCancelled => HostEvent::PickCancelled,
             TabEventKind::NoteAnchorLost => HostEvent::NoteAnchorLost,
             TabEventKind::PopupRefused => HostEvent::PopupRefused,
-            TabEventKind::DialogOpened(dialog) => {
+            TabEventKind::DialogOpened(dialog, id) => {
                 if !self.dialogs.lock().unwrap().insert(tab.clone()) {
                     return Ok(());
                 }
                 HostEvent::DialogOpened {
-                    dialog: host_dialog(dialog),
+                    dialog: host_dialog(dialog, id),
                 }
             }
             TabEventKind::DialogClosed => {
@@ -1033,12 +1033,12 @@ impl HostedViews {
         call: &HostCall,
         page: &TabId,
     ) -> clast_browser_sdk::Result<Option<ErrorBody>> {
-        let Ok(Some(dialog)) = self.context.dialog(page).await else {
+        let Ok(Some((id, dialog))) = self.context.identified_dialog(page).await else {
             return Ok(None);
         };
         if self.dialogs.lock().unwrap().insert(call.tab.clone()) {
             let event = HostEvent::DialogOpened {
-                dialog: host_dialog(dialog.clone()),
+                dialog: host_dialog(dialog.clone(), Some(id)),
             };
             sender.event(&call.tab, event).await?;
         }
@@ -1191,7 +1191,7 @@ impl HostedViews {
                     // A tab that closes itself was opened the same way.
                     if matches!(
                         event.kind,
-                        TabEventKind::DialogOpened(_) | TabEventKind::Closed
+                        TabEventKind::DialogOpened(..) | TabEventKind::Closed
                     ) {
                         self.drain_updates(&mut delivery.updates, sender).await?;
                         self.send_refused(&mut delivery.refused, sender).await?;
@@ -1635,8 +1635,20 @@ impl HostedViews {
                 ctx.upload_discard(page, *upload);
                 HostResult::Done
             }
-            HostOp::AnswerDialog { accept, text } => {
-                ctx.answer_dialog(page, *accept, text.as_deref()).await?;
+            HostOp::AnswerDialog {
+                accept,
+                text,
+                dialog,
+            } => {
+                let text = text.as_deref();
+                match dialog {
+                    Some(id) => {
+                        ctx.answer_identified_dialog(page, *id, *accept, text)
+                            .await?
+                    }
+                    // From an older service.
+                    None => ctx.answer_dialog(page, *accept, text).await?,
+                }
                 HostResult::Done
             }
             HostOp::Screenshot { area } => {

@@ -612,8 +612,9 @@ pub enum TabEventKind {
     /// that was missing may be there. Set the markers again to learn which
     /// notes are missing now.
     NoteAnchorLost,
-    /// The page opened a modal dialog.
-    DialogOpened(Dialog),
+    /// The page opened a modal dialog. With its number in
+    /// [`Context::identified_dialog`] where the engine's events carry it.
+    DialogOpened(Dialog, Option<u64>),
     /// The tab's dialog ended: answered by anyone, or closed by the browser.
     DialogClosed,
     /// The tab's page tried to open a tab that was refused (no click or key

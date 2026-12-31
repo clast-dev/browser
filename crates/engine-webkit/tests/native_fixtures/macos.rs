@@ -123,7 +123,7 @@ async fn a_refused_call_focuses_nothing(engine: &WebKitEngine) {
     );
     assert!(matches!(
         next_dialog_event(&mut events).await,
-        TabEventKind::DialogOpened(_)
+        TabEventKind::DialogOpened(..)
     ));
     context.answer_dialog(&tab, true, None).await.unwrap();
     tokio::time::sleep(Duration::from_millis(300)).await;

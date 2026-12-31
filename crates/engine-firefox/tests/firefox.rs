@@ -315,7 +315,11 @@ async fn a_dialog_that_follows_another_is_the_next_one() {
     let (tab, button) = asking(&context, "confirm('First?') %26%26 confirm('Second?')").await;
     let clicked = context.click(&tab, &button).await;
     assert_eq!(opened(&context, &tab, clicked).await.message, "First?");
-    context.answer_dialog(&tab, true, None).await.unwrap();
+    let (first, _) = context.identified_dialog(&tab).await.unwrap().unwrap();
+    context
+        .answer_identified_dialog(&tab, first, true, None)
+        .await
+        .unwrap();
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     while context.dialog(&tab).await.unwrap().is_none() {
         assert!(std::time::Instant::now() < deadline, "no second dialog");
@@ -323,6 +327,10 @@ async fn a_dialog_that_follows_another_is_the_next_one() {
     }
     let second = context.dialog(&tab).await.unwrap().unwrap();
     assert_eq!(second.message, "Second?");
+    let late = context.answer_identified_dialog(&tab, first, true, None);
+    let late = late.await;
+    assert!(matches!(late, Err(EngineError::NoDialog(_))), "{late:?}");
+    assert_eq!(context.dialog(&tab).await.unwrap(), Some(second));
     context.answer_dialog(&tab, false, None).await.unwrap();
     until(&context, &tab, "Got false").await;
 }

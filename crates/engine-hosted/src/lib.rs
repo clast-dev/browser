@@ -467,6 +467,9 @@ struct Tab {
     dialog: Option<Dialog>,
     /// The latest dialog to open, answered or not.
     latest_dialog: Option<Dialog>,
+    /// The host's number for it, which an answer names. Kept once it closed:
+    /// an answer sent then is not for a dialog the host is yet to report.
+    latest_dialog_id: Option<u64>,
     /// How many dialogs the host has reported open: a call that finds it
     /// higher on a `dialog_open` answer opened one.
     dialogs_opened: u64,
@@ -522,6 +525,7 @@ impl Tab {
             picked: PickedRefs::default(),
             dialog: None,
             latest_dialog: None,
+            latest_dialog_id: None,
             dialogs_opened: 0,
             opening: false,
             unfinished: false,
@@ -810,6 +814,8 @@ impl Shared {
             if std::mem::take(&mut tab.picking) {
                 self.emit(id, TabEventKind::PickCancelled);
             }
+            // The next host numbers its own.
+            tab.latest_dialog_id = None;
             // The host's dialog went with its view.
             if tab.dialog.take().is_some() {
                 self.emit(id, TabEventKind::DialogClosed);
@@ -1139,6 +1145,9 @@ impl Shared {
         let state = st.tab(tab)?;
         let (host_revision, epoch) = (state.host_revision, state.ref_epoch);
         let gesture_document = state.gesture_document;
+        if let wire::HostOp::AnswerDialog { dialog, .. } = &mut op {
+            *dialog = state.latest_dialog_id;
+        }
         let dialogs_opened = state.dialogs_opened;
         let suffix = ref_suffix(epoch, state.revision);
         let Some(host) = &st.host else {
@@ -1634,6 +1643,15 @@ impl HostedContext {
         }
         // Its answer goes nowhere; the host's reply clears the call.
         let _ = self.enqueue(&mut st, tab, up);
+    }
+}
+
+/// `enqueue` names the dialog.
+fn answer_op(accept: bool, text: Option<&str>) -> wire::HostOp {
+    wire::HostOp::AnswerDialog {
+        accept,
+        text: text.map(str::to_owned),
+        dialog: None,
     }
 }
 
@@ -2359,11 +2377,12 @@ impl HostSession {
             H::NoteAnchorLost => Some(TabEventKind::NoteAnchorLost),
             H::PopupRefused => Some(TabEventKind::PopupRefused),
             H::DialogOpened { dialog } => {
+                t.latest_dialog_id = dialog.id;
                 let dialog = dialog_of(dialog, &t.url);
                 t.dialog = Some(dialog.clone());
                 t.latest_dialog = Some(dialog.clone());
                 t.dialogs_opened += 1;
-                Some(TabEventKind::DialogOpened(dialog))
+                Some(TabEventKind::DialogOpened(dialog, None))
             }
             H::DialogClosed => t.dialog.take().map(|_| TabEventKind::DialogClosed),
             H::Crashed => {
@@ -2864,22 +2883,24 @@ impl Context for HostedContext {
         accept: bool,
         text: Option<&str>,
     ) -> Result<()> {
-        let open = self.identified_dialog(tab).await?;
-        if open.is_none_or(|(now, _)| now != id) {
-            return Err(EngineError::NoDialog(tab.0.clone()));
-        }
-        self.answer_dialog(tab, accept, text).await
+        self.lacks(Capability::Dialogs)?;
+        let queued = {
+            // One lock, so that the answer names the dialog checked here.
+            let mut st = self.shared.lock();
+            let t = st.tab(tab)?;
+            if t.dialog.is_none() || t.dialogs_opened != id {
+                return Err(EngineError::NoDialog(tab.0.clone()));
+            }
+            self.enqueue(&mut st, tab, answer_op(accept, text))?
+        };
+        self.wait(queued, None).await.map(drop)
     }
 
     /// A sleeping view has no dialog, so it is not woken for one.
     async fn answer_dialog(&self, tab: &TabId, accept: bool, text: Option<&str>) -> Result<()> {
         self.lacks(Capability::Dialogs)?;
-        let op = wire::HostOp::AnswerDialog {
-            accept,
-            text: text.map(str::to_owned),
-        };
         // A `no_dialog` answer clears the stale cached dialog in `reply`.
-        self.done(tab, op).await
+        self.done(tab, answer_op(accept, text)).await
     }
 
     async fn drive(&self, tab: &TabId, input: &DriveInput) -> Result<Driven> {
@@ -3530,6 +3551,7 @@ mod tests {
             message: "Password?".into(),
             default_prompt: None,
             url: url.map(str::to_owned),
+            id: None,
         };
         let framed = dialog_of(reported(Some("https://ads.example/frame")), "https://site/");
         assert_eq!(framed.url, "https://ads.example/frame");
@@ -4609,6 +4631,7 @@ mod tests {
             message: "hi".into(),
             default_prompt: None,
             url: None,
+            id: None,
         };
         host.event(&third.0, wire::HostEvent::DialogOpened { dialog });
         host.reply(open.id, 1, error(wire::ErrorCode::DialogOpen));
@@ -4653,6 +4676,7 @@ mod tests {
                 message: "hi".into(),
                 default_prompt: None,
                 url: None,
+                id: None,
             };
             host.event(&tab.0, wire::HostEvent::DialogOpened { dialog });
             host.event(&tab.0, wire::HostEvent::DialogClosed);
@@ -4671,6 +4695,92 @@ mod tests {
                 "refused {refused}: {ended:?}"
             );
         }
+    }
+
+    /// #815: the host compares the number with the dialog it has open, which
+    /// may have replaced the one the answer is for.
+    #[tokio::test]
+    async fn an_answer_names_the_dialog_the_host_reported_last() {
+        let ctx = Arc::new(HostedContext::new(Timing::default()));
+        let caps = ["open".into(), "dialogs".into()];
+        let mut host = ctx.attach("webkit", &caps).unwrap();
+        let opening = tokio::spawn({
+            let ctx = ctx.clone();
+            async move { ctx.open_tab(Some("http://a/")).await }
+        });
+        let open = host.next_call().await.unwrap();
+        host.reply(open.id, 1, done());
+        let tab = opening.await.unwrap().unwrap();
+        let opened = |id| wire::HostEvent::DialogOpened {
+            dialog: wire::HostDialog {
+                kind: wire::DialogKind::Alert,
+                message: "hi".into(),
+                default_prompt: None,
+                url: None,
+                id,
+            },
+        };
+        async fn named(
+            ctx: &Arc<HostedContext>,
+            host: &mut HostSession,
+            tab: &TabId,
+        ) -> Option<u64> {
+            let answering = tokio::spawn({
+                let (ctx, tab) = (ctx.clone(), tab.clone());
+                async move { ctx.answer_dialog(&tab, true, None).await }
+            });
+            let call = host.next_call().await.unwrap();
+            let wire::HostOp::AnswerDialog { dialog, .. } = call.call else {
+                panic!("{:?}", call.call)
+            };
+            let none = wire::ErrorBody {
+                code: wire::ErrorCode::NoDialog,
+                message: "none".into(),
+            };
+            host.reply(call.id, 1, wire::HostOutcome::Error(none));
+            assert!(matches!(
+                answering.await.unwrap(),
+                Err(EngineError::NoDialog(_))
+            ));
+            dialog
+        }
+        host.event(&tab.0, opened(Some(7)));
+        assert_eq!(named(&ctx, &mut host, &tab).await, Some(7));
+        // It closed, and the event of the one that replaced it is on its way.
+        host.event(&tab.0, opened(Some(8)));
+        host.event(&tab.0, wire::HostEvent::DialogClosed);
+        assert_eq!(named(&ctx, &mut host, &tab).await, Some(8));
+
+        // The person's answer names it too, and one for an earlier dialog
+        // never leaves.
+        host.event(&tab.0, opened(Some(9)));
+        let (seen, _) = ctx.identified_dialog(&tab).await.unwrap().unwrap();
+        let late = ctx.answer_identified_dialog(&tab, seen - 1, true, None);
+        assert!(matches!(late.await, Err(EngineError::NoDialog(_))));
+        let answering = tokio::spawn({
+            let (ctx, tab) = (ctx.clone(), tab.clone());
+            async move { ctx.answer_identified_dialog(&tab, seen, true, None).await }
+        });
+        let call = host.next_call().await.unwrap();
+        assert!(matches!(
+            call.call,
+            wire::HostOp::AnswerDialog {
+                dialog: Some(9),
+                ..
+            }
+        ));
+        host.reply(call.id, 1, done());
+        answering.await.unwrap().unwrap();
+
+        // An older host numbers none, and the next host has its own numbers.
+        host.event(&tab.0, opened(None));
+        assert_eq!(named(&ctx, &mut host, &tab).await, None);
+        host.event(&tab.0, opened(Some(10)));
+        drop(host);
+        let mut host = ctx.attach("webkit", &caps).unwrap();
+        let reopen = host.next_call().await.unwrap();
+        host.reply(reopen.id, 1, done());
+        assert_eq!(named(&ctx, &mut host, &tab).await, None);
     }
 
     /// A tab the host closed is gone when the answer arrives: a host that
