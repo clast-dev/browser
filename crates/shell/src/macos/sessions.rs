@@ -10,7 +10,7 @@ use super::menu_bar::Banners;
 use super::{Action, Command, Shell, Update, engine_host};
 use crate::TabCommand;
 use crate::alerts::{self, Reveal, Target};
-use crate::sessions::{self, Change};
+use crate::sessions::{self, Change, SessionKey};
 use crate::ui::sessions::{Layout, SessionsEvent, SessionsView};
 
 pub(super) enum SessionCommand {
@@ -55,11 +55,8 @@ async fn ask(change: &Change, made: Option<u64>, endpoint: &Endpoint) -> Result<
     let refused = |error| change.refused(&error);
     let mut client = endpoint.driver().await.map_err(refused)?;
     let listed = client.browser().list_sessions().await.map_err(refused)?;
-    let Some(made) = made else {
-        return change.run(&mut client).await;
-    };
     match listed.iter().find(|s| s.id == change.session()) {
-        Some(session) if session.created_ms == made => change.run(&mut client).await,
+        Some(session) if Some(session.created_ms) == made => change.run(&mut client).await,
         Some(_) => Err(change.could_not("it ended when the browser service restarted")),
         // It ended by itself since the list was read. Another can get the id
         // at any moment.
@@ -72,7 +69,7 @@ pub(super) struct SessionsUi {
     pub(super) open: bool,
     pub(super) view: Entity<SessionsView>,
     /// The space's tab to show, with its banner, once this app hosts it.
-    pub(super) waking: Option<(String, Tab, String)>,
+    pub(super) waking: Option<(SessionKey, Tab, String)>,
     _events: Subscription,
 }
 
@@ -127,6 +124,13 @@ impl Shell {
         mut list: Option<Vec<SessionInfo>>,
         cx: &mut Context<Self>,
     ) {
+        if let (Some(own), None, Some(list)) = (&self.workspace, self.workspace_made, &list)
+            && let Some(own) = list.iter().find(|session| session.id == *own)
+        {
+            // The service was too slow to say it when the window connected.
+            self.workspace_made = Some(own.created_ms);
+            self.tell_joins(cx);
+        }
         if let Some(list) = &mut list {
             // The tab has its own row.
             list.retain(|s| !self.personal.workspaces.contains(&s.id));
@@ -182,8 +186,10 @@ impl Shell {
             return;
         };
         // A restarted service can have given the id to another session.
-        let is_it = self.is_own_workspace((&session, made))
-            || (listed.iter()).any(|s| s.id == session && Some(s.created_ms) == made);
+        let is_it = match self.workspace.as_deref() == Some(&*session) {
+            true => self.is_own_workspace((&session, made)),
+            false => (listed.iter()).any(|s| s.id == session && Some(s.created_ms) == made),
+        };
         // An ended request's tab is unknown: its session's row opens.
         let tab = alerts::tab_of(listed, &session, &target).unwrap_or_default();
         let own_tab = |tab: &str| self.frame.tabs().iter().any(|t| t.tab.0 == tab);
@@ -350,7 +356,7 @@ impl Shell {
     /// be asked.
     fn change_session(&mut self, change: Change, cx: &mut Context<Self>) -> bool {
         if let Change::DeleteSpace(id) = &change
-            && (self.sessions.waking.as_ref()).is_some_and(|(session, ..)| session == id)
+            && (self.sessions.waking.as_ref()).is_some_and(|(session, ..)| session.id == *id)
                 | self
                     .watched_here()
                     .is_some_and(|(session, _)| session == id)
@@ -381,7 +387,7 @@ impl Shell {
         if refused {
             if let Change::Revive(id) = change {
                 let waking = &mut self.sessions.waking;
-                waking.take_if(|(session, ..)| session == id);
+                waking.take_if(|(session, ..)| session.id == *id);
             }
             self.error = error;
         }
@@ -472,6 +478,24 @@ mod tests {
                 ] {
                     assert_eq!(shell.is_own_workspace(alert), own, "{alert:?}");
                 }
+            })
+            .unwrap();
+        // The service was slow when the window connected: the list says it.
+        let mut listed = Restarted::new().before;
+        listed.id = "w1".into();
+        let made = listed.created_ms;
+        window
+            .update(cx, |shell, window, cx| {
+                shell.connected = true;
+                shell.workspace_made = None;
+                shell.update(Update::Sessions(Some(vec![listed])), window, cx);
+                assert!(shell.is_own_workspace(("w1", Some(made))));
+                // A list from before the restart still has the old one.
+                shell.workspace_made = Some(made + 1);
+                shell.frame.opened(Tab("t1".into()));
+                shell.reveal = Some(("w1".into(), Some(made), Target::Tab("t1".into())));
+                shell.try_reveal(cx);
+                assert!(shell.sessions.open, "the list, not the tab of that name");
             })
             .unwrap();
     }

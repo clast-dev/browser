@@ -910,8 +910,11 @@ impl Shell {
         if self.is_space(&session, cx) {
             self.keep_unfinished_note(cx);
             self.watching = None;
-            if self.revive(&session, cx) {
-                self.sessions.waking = Some((session, tab, banner));
+            let key = self.sessions.view.read(cx).key(&session);
+            if self.revive(&session, cx)
+                && let Some(key) = key
+            {
+                self.sessions.waking = Some((key, tab, banner));
             }
             cx.notify();
             return;
@@ -1044,10 +1047,12 @@ impl Shell {
     /// Shows the space's tab the person picked once this app hosts it.
     pub(super) fn show_woken(&mut self, cx: &mut Context<Self>) {
         if let Some((session, ..)) = &self.sessions.waking
-            && super::engine_host::backstaged(cx, session).is_some()
+            && super::engine_host::backstaged(cx, &session.id).is_some()
             && let Some((session, tab, banner)) = self.sessions.waking.take()
+            // The list can have another session with the id by now.
+            && self.session_made(&session.id, cx) == Some(session.created_ms)
         {
-            self.watch_tab(session, tab, banner, cx);
+            self.watch_tab(session.id, tab, banner, cx);
         }
     }
 

@@ -170,6 +170,10 @@ impl Shell {
                     .update(cx, |view, _| view.ask_outside(request));
             }
         }
+        self.tell_joins(cx);
+    }
+
+    pub(super) fn tell_joins(&self, cx: &App) {
         let workspace = self.workspace.as_deref().unwrap_or_default();
         let asked = self
             .pairing(cx)

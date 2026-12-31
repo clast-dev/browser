@@ -404,8 +404,6 @@ impl Link {
 
     /// The same if it is this computer's. Notes, recordings, settings and
     /// the person's own tabs work with no other.
-    ///
-    /// Notes and recordings still go by the session's id alone (#1213).
     fn here(&self) -> Option<&LocalEndpoint> {
         self.server.is_none().then_some(&self.home)
     }
