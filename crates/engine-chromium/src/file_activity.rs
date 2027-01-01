@@ -15,7 +15,7 @@ use clast_browser_os::files::free_space;
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
-use tokio::time::Instant;
+use tokio::time::{Instant, Interval};
 
 use crate::cdp::{Cdp, Event};
 
@@ -46,10 +46,13 @@ pub(super) fn intercept_picker() -> (&'static str, Value) {
 /// What the downloads that wait for an answer leave of the disk.
 #[derive(Clone, Copy)]
 pub(super) struct Keep {
-    /// With less than this free, such a download stops once it is not small.
+    /// With less than this free, such a download stops once it has more than
+    /// `small`.
     pub(super) reserve: u64,
-    /// How large a small one is. This much always stays free.
     pub(super) small: u64,
+    /// With less than this free, none goes on. A fast one writes about as
+    /// much between two looks at the disk.
+    pub(super) least: u64,
 }
 
 impl Default for Keep {
@@ -57,13 +60,14 @@ impl Default for Keep {
         Self {
             reserve: 2 << 30,
             small: 16 << 20,
+            least: 256 << 20,
         }
     }
 }
 
 impl Keep {
     fn stops(self, size: u64, free: u64) -> bool {
-        free < self.reserve && (size > self.small || free < self.small)
+        free < self.reserve && (size > self.small || free < self.least)
     }
 }
 
@@ -76,7 +80,7 @@ pub(super) struct Files {
     active: Arc<AtomicUsize>,
     closes: Arc<AtomicBool>,
     keep: Arc<Mutex<Keep>>,
-    uploads: mpsc::UnboundedSender<InputKey>,
+    events: mpsc::WeakSender<Event>,
     // Dropping the context ends the receiver in the actor.
     _lifetime: watch::Sender<()>,
 }
@@ -87,6 +91,10 @@ type Links = Arc<Mutex<HashMap<String, u64>>>;
 
 /// A file input: the session of its frame, and its backend node id.
 type InputKey = (String, u64);
+
+/// Our own event, that an agent's files are in an input. It goes the way of
+/// the browser's: only a picker that opened before it has its answer.
+const UPLOADED: &str = "Clast.uploaded";
 
 #[derive(Clone)]
 struct Root {
@@ -142,10 +150,9 @@ impl Files {
         let active = Arc::default();
         let closes = Arc::default();
         let keep = Arc::default();
-        let (uploads, uploaded) = mpsc::unbounded_channel();
         let (ready, setup) = watch::channel(false);
         let (lifetime, ending) = watch::channel(());
-        let events = cdp.subscribe_files();
+        let (own, events) = cdp.subscribe_files();
         let actor = Actor {
             cdp,
             context,
@@ -169,7 +176,7 @@ impl Files {
             keep: Arc::clone(&keep),
             work: JoinSet::new(),
         };
-        tokio::spawn(actor.run(events, uploaded, ending, ready));
+        tokio::spawn(actor.run(events, ending, ready));
         Self {
             roots,
             links,
@@ -179,7 +186,7 @@ impl Files {
             active,
             closes,
             keep,
-            uploads,
+            events: own,
             _lifetime: lifetime,
         }
     }
@@ -242,8 +249,15 @@ impl Files {
     }
 
     /// An agent put files in this input.
-    pub(super) fn uploaded(&self, session: &str, node: u64) {
-        let _ = self.uploads.send((session.to_owned(), node));
+    pub(super) async fn uploaded(&self, session: &str, node: i64) {
+        let event = Event {
+            session: Some(session.to_owned()),
+            method: UPLOADED.into(),
+            params: json!({ "backendNodeId": node }),
+        };
+        if let Some(events) = self.events.upgrade() {
+            let _ = events.send(event).await;
+        }
     }
 
     pub(super) fn close_tab(&self, tab: &TabId) {
@@ -311,7 +325,6 @@ impl Actor {
     async fn run(
         mut self,
         mut events: mpsc::Receiver<Event>,
-        mut uploads: mpsc::UnboundedReceiver<InputKey>,
         mut ending: watch::Receiver<()>,
         ready: watch::Sender<bool>,
     ) {
@@ -370,16 +383,6 @@ impl Actor {
                             self.stop_unreported(&guids);
                         }
                         Err(_) => break,
-                    }
-                }
-                Some(input) = uploads.recv() => {
-                    // The click that opened its picker came before the files.
-                    for _ in 0..events.len() {
-                        let Ok(event) = events.try_recv() else { break };
-                        self.event(event, state == AppState::Attached, allowed);
-                    }
-                    if let Some(picker) = self.pickers.get(&input) {
-                        picker.send_replace(true);
                     }
                 }
                 // Ahead of the events, as a busy page would put it off.
@@ -577,6 +580,14 @@ impl Actor {
                 }
             }
             ("Page.fileChooserOpened", Some(session)) => self.picker(session, p),
+            (UPLOADED, Some(session)) => {
+                let input = p["backendNodeId"]
+                    .as_u64()
+                    .map(|node| (session.into(), node));
+                if let Some(picker) = input.and_then(|input| self.pickers.get(&input)) {
+                    picker.send_replace(true);
+                }
+            }
             ("Page.downloadWillBegin" | "Browser.downloadWillBegin", _) => {
                 self.download(event.session.as_deref(), p, attached, allowed);
             }
@@ -1000,14 +1011,16 @@ struct Transfer {
 }
 
 impl Transfer {
-    /// Returns once the download has to stop to leave room on the disk.
-    async fn crowds(&self) {
+    /// Returns at a look that finds too little room on the disk for the
+    /// download to go on.
+    async fn crowds(&self, looks: &mut Interval, progress: &watch::Receiver<Progress>) {
         loop {
-            tokio::time::sleep(LOOK_AT_DISK).await;
+            looks.tick().await;
             // A whole file takes no more.
-            let Some(size) = self.staging.part_size(&self.guid) else {
+            if *progress.borrow() != Progress::Running {
                 continue;
-            };
+            }
+            let size = self.staging.part_size(&self.guid).unwrap_or(0);
             if free_space(self.staging.path()).is_ok_and(|free| self.keep.stops(size, free)) {
                 return;
             }
@@ -1021,13 +1034,21 @@ impl Transfer {
         mut progress: watch::Receiver<Progress>,
         open: Arc<AtomicBool>,
     ) -> Option<FileOutcome> {
-        let settled = tokio::select! {
-            biased;
-            given = answer.wait() => Some(given),
-            _ = progress.wait_for(|p| *p == Progress::Failed) => None,
-            () = self.crowds() => {
-                apps.no_space(answer.request());
-                None
+        let mut looks = tokio::time::interval(LOOK_AT_DISK);
+        let mut ending = progress.clone();
+        let settled = loop {
+            tokio::select! {
+                biased;
+                given = answer.wait() => break Some(given),
+                _ = ending.wait_for(|p| *p == Progress::Failed) => break None,
+                () = self.crowds(&mut looks, &progress) => {}
+            }
+            if apps.no_space(answer.request()) {
+                if answer.withdraw() {
+                    return Some(FileOutcome::Failed);
+                }
+                // It ended just now. A yes counts.
+                break Some(answer.wait().await);
             }
         };
         let Some(answer) = settled else {
@@ -1371,8 +1392,29 @@ mod tests {
         let keep = Keep::default();
         assert!(!keep.stops(large, keep.reserve));
         assert!(keep.stops(large, keep.reserve - 1));
-        assert!(!keep.stops(small, keep.reserve - 1));
-        assert!(keep.stops(small, keep.small - 1));
+        assert!(!keep.stops(small, keep.least));
+        assert!(keep.stops(small, keep.least - 1));
+    }
+
+    #[tokio::test]
+    async fn files_answer_only_a_picker_that_opened_before_them() {
+        let (mut actor, _app) = opened(false);
+        let chooser = json!({ "frameId": "A", "backendNodeId": 7, "mode": "selectSingle" });
+        let input = ("SA".to_owned(), 7);
+        let uploaded = |actor: &mut Actor, node: u64| {
+            send(
+                actor,
+                Some("SA"),
+                UPLOADED,
+                json!({ "backendNodeId": node }),
+            );
+        };
+        uploaded(&mut actor, 7);
+        send(&mut actor, Some("SA"), "Page.fileChooserOpened", chooser);
+        uploaded(&mut actor, 8);
+        assert!(!*actor.pickers[&input].borrow());
+        uploaded(&mut actor, 7);
+        assert!(*actor.pickers[&input].borrow());
     }
 
     const GUID: &str = "00000000-0000-0000-0000-000000000000";
@@ -1529,12 +1571,7 @@ mod tests {
         });
         let (_events, events) = mpsc::channel(1);
         let (_lifetime, ending) = watch::channel(());
-        tokio::spawn(actor.run(
-            events,
-            mpsc::unbounded_channel().1,
-            ending,
-            watch::channel(false).0,
-        ));
+        tokio::spawn(actor.run(events, ending, watch::channel(false).0));
         let mut told = async || {
             let sent = tokio::time::timeout(Duration::from_secs(1), sent.recv()).await;
             sent.ok()

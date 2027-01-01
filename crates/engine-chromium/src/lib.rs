@@ -3615,8 +3615,8 @@ impl Shared {
             Some("detached") => Err(EngineError::StaleRef(r.to_owned())),
             Some(why) => Err(EngineError::NotInteractable(r.to_owned(), why.into())),
             None => {
-                if let (Some(files), Ok(node)) = (self.files.get(), element.node.try_into()) {
-                    files.uploaded(element.session(tab), node);
+                if let Some(files) = self.files.get() {
+                    files.uploaded(element.session(tab), element.node).await;
                 }
                 Ok(())
             }
@@ -6217,7 +6217,12 @@ impl ChromiumContext {
     #[doc(hidden)]
     pub fn keep_free(&self, reserve: u64, small: u64) {
         if let Some(files) = self.files.get() {
-            files.keep_free(file_activity::Keep { reserve, small });
+            let least = 0;
+            files.keep_free(file_activity::Keep {
+                reserve,
+                small,
+                least,
+            });
         }
     }
 

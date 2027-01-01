@@ -371,42 +371,39 @@ impl Shell {
                 && !own.any(|row| item.of(&Kind::Window, &row.tab))
     }
 
-    /// The saved files whose word is on show, or would be if no question
-    /// stood there.
-    fn told_saved(&self) -> Vec<u64> {
-        // Another download's word covers them, not only a question.
-        let over = self.shown_file().filter(|(shown, _)| !shown.open());
-        let over = over.map(|(shown, _)| shown.request.id);
-        let items = self.personal.files.0.iter();
-        let told = items.filter(|item| {
-            let first = over.is_none_or(|over| over == item.request.id);
-            first && matches!(item.state, State::Saved(_)) && self.tells_here(item)
-        });
-        told.map(|item| item.request.id).collect()
+    /// Whether the word of the saved file `id` is on show, or would be if no
+    /// question stood there.
+    fn tells_saved(&self, id: u64) -> bool {
+        let shown = self.shown_file().map(|(shown, _)| shown);
+        let covered = shown.is_some_and(|shown| !shown.open() && shown.request.id != id);
+        let mut items = self.personal.files.0.iter();
+        !covered && items.any(|item| item.request.id == id && self.tells_here(item))
     }
 
-    /// Takes the word of a saved file down once it was on show for its time.
-    /// Called whenever the window draws, so no timer runs for a hidden one.
+    /// Takes the word of a saved file down once its time in the line is over,
+    /// also if a question stands there by then. Called whenever the window
+    /// draws, so the time begins when the word is on show.
     pub(in crate::macos) fn time_saved(&mut self, cx: &mut Context<Self>) {
-        for id in self.told_saved() {
-            let item = self.personal.files.item(id);
-            let Some(item) = item.filter(|item| !item.timed) else {
-                continue;
-            };
+        let shown = self.shown_file().map(|(shown, _)| shown);
+        let shown = shown.filter(|shown| matches!(shown.state, State::Saved(_)) && !shown.timed);
+        let Some(id) = shown.map(|shown| shown.request.id) else {
+            return;
+        };
+        if let Some(item) = self.personal.files.item(id) {
             item.timed = true;
-            cx.spawn(async move |shell, cx| {
-                cx.background_executor().timer(SAVED_FOR).await;
-                let _ = shell.update(cx, |shell, cx| {
-                    if shell.told_saved().contains(&id) {
-                        shell.personal.files.remove(id);
-                        cx.notify();
-                    } else if let Some(item) = shell.personal.files.item(id) {
-                        item.timed = false;
-                    }
-                });
-            })
-            .detach();
         }
+        cx.spawn(async move |shell, cx| {
+            cx.background_executor().timer(SAVED_FOR).await;
+            let _ = shell.update(cx, |shell, cx| {
+                if shell.tells_saved(id) {
+                    shell.personal.files.remove(id);
+                } else if let Some(item) = shell.personal.files.item(id) {
+                    item.timed = false;
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn answer_file(
@@ -1203,7 +1200,28 @@ mod tests {
             assert_eq!(shell.file_line(), None, "the old line is gone");
             let hidden = shell.personal.files.item(2);
             assert!(hidden.is_some_and(|item| !item.timed), "no timer runs");
+
+            // This one ends while a question stands in the line.
+            for (id, name) in [(4, "c.pdf"), (5, "d.pdf")] {
+                let asks = Reply::File(download(id, "t1", name), answers.clone());
+                shell.personal_reply(asks, window, cx);
+            }
+            shell.save_file(4, "/tmp/elsewhere/c.pdf".into(), false, cx);
+            let saved = Reply::File(FileEvent::Saved(4, true), answers.clone());
+            shell.personal_reply(saved, window, cx);
         });
         end.unwrap();
+        cx.executor().advance_clock(SAVED_FOR * 2);
+        cx.run_until_parked();
+        let told = window.update(cx, |shell, window, cx| {
+            shell.answer_file(5, Choice::No, window, cx);
+            shell.file_line()
+        });
+        let told = told.unwrap();
+        assert_eq!(told.as_deref(), Some("“c.pdf” was saved."), "nobody saw it");
+        cx.executor().advance_clock(SAVED_FOR);
+        cx.run_until_parked();
+        let end = window.update(cx, |shell, _, _| shell.file_line());
+        assert_eq!(end.unwrap(), None);
     }
 }

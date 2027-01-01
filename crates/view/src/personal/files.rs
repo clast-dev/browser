@@ -358,13 +358,15 @@ impl AppRequests for Sink {
         }
     }
 
-    fn no_space(&self, request: u64) {
+    fn no_space(&self, request: u64) -> bool {
         let mut state = self.desk.state();
-        let asked = state.open.get(&request);
-        if asked.is_some_and(|asked| asked.answer.is_some()) {
-            state.open.remove(&request);
+        if state.open.get(&request).is_some_and(|asked| asked.wanted) {
+            return false;
+        }
+        if state.open.remove(&request).is_some() {
             self.desk.tell(FileEvent::NoSpace(request));
         }
+        true
     }
 
     /// The question is over if an agent's click opened it. One the person
@@ -687,6 +689,29 @@ mod tests {
         assert_eq!(next(&mut events).await, FileEvent::Saved(request.id, true));
         browser.end_unused().await;
         assert!(browser.running.is_none());
+    }
+
+    #[test]
+    fn a_wanted_download_goes_on_also_on_a_full_disk() {
+        let (desk, mut events) = Desk::new();
+        let (sink, _) = desk.sink();
+        let mut ask = || {
+            let (url, filename) = (String::new(), "a.txt".into());
+            let want = AppWant::Download { url, filename };
+            let asked = sink.request(&TabId("t1".into()), "null".into(), want, &[]);
+            assert!(matches!(events.try_recv(), Ok(FileEvent::Asked(_))));
+            asked.unwrap()
+        };
+        let (wanted, mut open) = (ask(), ask());
+        // Its name is still to be found.
+        FileAnswers(desk.clone()).want(wanted.request());
+        assert!(!sink.no_space(wanted.request()));
+        assert!(desk.answer(wanted.request(), save(Path::new("/tmp/a.txt"))));
+        assert!(!sink.no_space(wanted.request()));
+        assert!(sink.no_space(open.request()));
+        assert!(!open.withdraw(), "it is over already");
+        assert_eq!(events.try_recv(), Ok(FileEvent::NoSpace(open.request())));
+        assert!(events.try_recv().is_err());
     }
 
     #[test]

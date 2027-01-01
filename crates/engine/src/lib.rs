@@ -164,9 +164,12 @@ pub trait AppRequests: Send + Sync + 'static {
     /// The page of `request` went. Said before [`AppDecision::withdraw`], which
     /// alone means that a download broke off.
     fn page_went(&self, _request: u64) {}
-    /// The engine is about to stop the download that `request` asks about, as
-    /// it would fill the disk. Said before [`AppDecision::withdraw`].
-    fn no_space(&self, _request: u64) {}
+    /// The download that `request` asks about would fill the disk. Whether the
+    /// engine stops it, which it does not once the app wants the file. Said
+    /// before [`AppDecision::withdraw`].
+    fn no_space(&self, _request: u64) -> bool {
+        true
+    }
     /// An agent put files in the input that `request` asks for.
     fn uploaded(&self, _request: u64) {}
     /// The person clicked or typed in the tab, whose view the engine hosts.
