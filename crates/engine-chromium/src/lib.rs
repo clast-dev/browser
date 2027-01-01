@@ -3575,6 +3575,10 @@ impl Shared {
                 .collect();
             let commit = UPLOAD_COMMIT.replace("UPLOAD_CHECK_FN", UPLOAD_CHECK);
             let args = json!([{ "value": attempt }, { "value": meta }]);
+            if let Some(files) = self.files.get() {
+                let (session, node) = (element.session(tab), element.node);
+                files.tell(file_activity::UPLOADING, session, node).await;
+            }
             let committed = self.on_isolated(tab, &object, &commit, args).await;
             if let Err(EngineError::DialogOpen(_)) = committed {
                 // It may never have run: its copy stays until it is dropped.
@@ -3616,7 +3620,8 @@ impl Shared {
             Some(why) => Err(EngineError::NotInteractable(r.to_owned(), why.into())),
             None => {
                 if let Some(files) = self.files.get() {
-                    files.uploaded(element.session(tab), element.node).await;
+                    let (session, node) = (element.session(tab), element.node);
+                    files.tell(file_activity::UPLOADED, session, node).await;
                 }
                 Ok(())
             }

@@ -304,7 +304,6 @@ impl Shell {
                     !same || item.request.id == id || item.kind != kind || item.request.tab != tab
                 });
                 self.personal.files.newest(id);
-                self.time_saved(cx);
             }
         }
         cx.notify();
@@ -1189,10 +1188,14 @@ mod tests {
                 let saved = Reply::File(FileEvent::Saved(id, true), answers.clone());
                 shell.personal_reply(saved, window, cx);
             }
+        });
+        shown.unwrap();
+        cx.run_until_parked();
+        let covered = window.update(cx, |shell, window, cx| {
             let asks = Reply::File(download(3, "t1", "b.pdf"), answers.clone());
             shell.personal_reply(asks, window, cx);
         });
-        shown.unwrap();
+        covered.unwrap();
         cx.executor().advance_clock(SAVED_FOR);
         cx.run_until_parked();
         let end = window.update(cx, |shell, window, cx| {
@@ -1201,14 +1204,14 @@ mod tests {
             let hidden = shell.personal.files.item(2);
             assert!(hidden.is_some_and(|item| !item.timed), "no timer runs");
 
-            // This one ends while a question stands in the line.
-            for (id, name) in [(4, "c.pdf"), (5, "d.pdf")] {
-                let asks = Reply::File(download(id, "t1", name), answers.clone());
-                shell.personal_reply(asks, window, cx);
-            }
+            // A question covers this one before the window draws again.
+            let asks = Reply::File(download(4, "t1", "c.pdf"), answers.clone());
+            shell.personal_reply(asks, window, cx);
             shell.save_file(4, "/tmp/elsewhere/c.pdf".into(), false, cx);
             let saved = Reply::File(FileEvent::Saved(4, true), answers.clone());
             shell.personal_reply(saved, window, cx);
+            let asks = Reply::File(download(5, "t1", "d.pdf"), answers.clone());
+            shell.personal_reply(asks, window, cx);
         });
         end.unwrap();
         cx.executor().advance_clock(SAVED_FOR * 2);

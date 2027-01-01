@@ -92,9 +92,20 @@ type Links = Arc<Mutex<HashMap<String, u64>>>;
 /// A file input: the session of its frame, and its backend node id.
 type InputKey = (String, u64);
 
-/// Our own event, that an agent's files are in an input. It goes the way of
-/// the browser's: only a picker that opened before it has its answer.
-const UPLOADED: &str = "Clast.uploaded";
+/// Our own events, that an agent's files are about to be in an input, and that
+/// they are. They go the way of the browser's: only a picker that opened before
+/// the first has its answer, and not one that the page opens for the files.
+pub(super) const UPLOADING: &str = "Clast.uploading";
+pub(super) const UPLOADED: &str = "Clast.uploaded";
+
+/// An open file picker.
+struct Picker {
+    /// Hears that an agent put files in its input. Closed once the question is
+    /// over, when the input can open another.
+    uploaded: watch::Sender<bool>,
+    /// It was open as an agent's files were about to be in its input.
+    uploading: bool,
+}
 
 #[derive(Clone)]
 struct Root {
@@ -248,11 +259,11 @@ impl Files {
         *lock(&self.keep) = keep;
     }
 
-    /// An agent put files in this input.
-    pub(super) async fn uploaded(&self, session: &str, node: i64) {
+    /// Says [`UPLOADING`] or [`UPLOADED`] of an input.
+    pub(super) async fn tell(&self, method: &str, session: &str, node: i64) {
         let event = Event {
             session: Some(session.to_owned()),
-            method: UPLOADED.into(),
+            method: method.into(),
             params: json!({ "backendNodeId": node }),
         };
         if let Some(events) = self.events.upgrade() {
@@ -293,8 +304,7 @@ struct Actor {
     clicked: HashMap<u64, Source>,
     seen: VecDeque<String>,
     downloads: HashMap<String, watch::Sender<Progress>>,
-    /// The open ones, each to hear when an agent puts files in its input.
-    pickers: HashMap<InputKey, watch::Sender<bool>>,
+    pickers: HashMap<InputKey, Picker>,
     staging: Option<Arc<Staging>>,
     /// How many of [`LOOKS`] have been set, and when the last of them is due.
     looks: usize,
@@ -374,7 +384,10 @@ impl Actor {
                 Some(job) = self.work.join_next(), if !self.work.is_empty() => {
                     match job {
                         Ok(Job::Download(guid)) => self.finished(&guid),
-                        Ok(Job::Picker(key)) => { self.pickers.remove(&key); }
+                        Ok(Job::Picker(key)) => {
+                            // The input can have opened another by now.
+                            self.pickers.retain(|k, open| *k != key || !open.uploaded.is_closed());
+                        }
                         Ok(Job::Found(guids)) => {
                             for _ in 0..events.len() {
                                 let Ok(event) = events.try_recv() else { break };
@@ -580,12 +593,15 @@ impl Actor {
                 }
             }
             ("Page.fileChooserOpened", Some(session)) => self.picker(session, p),
-            (UPLOADED, Some(session)) => {
+            (UPLOADING | UPLOADED, Some(session)) => {
                 let input = p["backendNodeId"]
                     .as_u64()
                     .map(|node| (session.into(), node));
-                if let Some(picker) = input.and_then(|input| self.pickers.get(&input)) {
-                    picker.send_replace(true);
+                let picker = input.and_then(|input| self.pickers.get_mut(&input));
+                match picker {
+                    Some(picker) if event.method == UPLOADING => picker.uploading = true,
+                    Some(picker) if picker.uploading => drop(picker.uploaded.send(true)),
+                    _ => {}
                 }
             }
             ("Page.downloadWillBegin" | "Browser.downloadWillBegin", _) => {
@@ -756,8 +772,13 @@ impl Actor {
             return;
         };
         let key = (session.to_owned(), node);
-        if !self.pickers.contains_key(&key) {
-            let (picker, uploaded) = watch::channel(false);
+        let open = self.pickers.get(&key);
+        if open.is_none_or(|open| open.uploaded.is_closed()) {
+            let (sender, uploaded) = watch::channel(false);
+            let picker = Picker {
+                uploaded: sender,
+                uploading: false,
+            };
             self.pickers.insert(key.clone(), picker);
             if self.frame(frame).is_none_or(|doc| doc.session != session) {
                 self.document(frame, session, source);
@@ -872,15 +893,15 @@ impl Actor {
         self.work.spawn(async move {
             let _active = active;
             let guid = job.guid.clone();
-            let asked = match tab {
+            let (asked, full) = match tab {
                 Some(tab) => {
-                    tab.settle(&mut from).await;
-                    ask(&*apps, &from, want)
+                    let full = job.room_while(&terminal, tab.settle(&mut from)).await;
+                    (ask(&*apps, &from, want), full)
                 }
-                None => asked,
+                None => (asked, false),
             };
             if let Some(mut answer) = asked
-                && let Some(outcome) = job.finish(&*apps, &mut answer, terminal, open).await
+                && let Some(outcome) = job.finish(&*apps, &mut answer, terminal, full, open).await
             {
                 let request = Some(answer.request());
                 apps.report(&from.tab, FileActivity::Download, outcome, request);
@@ -1027,11 +1048,38 @@ impl Transfer {
         }
     }
 
+    /// Waits for `settled` and says whether the download had to stop meanwhile.
+    async fn room_while(
+        &self,
+        progress: &watch::Receiver<Progress>,
+        settled: impl Future<Output = ()>,
+    ) -> bool {
+        let mut looks = tokio::time::interval(LOOK_AT_DISK);
+        let mut settled = std::pin::pin!(settled);
+        tokio::select! {
+            biased;
+            () = &mut settled => return false,
+            () = self.crowds(&mut looks, progress) => self.cancel(),
+        }
+        settled.await;
+        true
+    }
+
+    fn cancel(&self) {
+        self.cdp.send_and_forget(
+            None,
+            "Browser.cancelDownload",
+            json!({ "browserContextId": self.context, "guid": self.guid }),
+        );
+    }
+
+    /// `full` says that the download already stopped for want of room.
     async fn finish(
         mut self,
         apps: &dyn AppRequests,
         answer: &mut AppDecision,
         mut progress: watch::Receiver<Progress>,
+        mut full: bool,
         open: Arc<AtomicBool>,
     ) -> Option<FileOutcome> {
         let mut looks = tokio::time::interval(LOOK_AT_DISK);
@@ -1039,6 +1087,7 @@ impl Transfer {
         let settled = loop {
             tokio::select! {
                 biased;
+                () = std::future::ready(()), if std::mem::take(&mut full) => {}
                 given = answer.wait() => break Some(given),
                 _ = ending.wait_for(|p| *p == Progress::Failed) => break None,
                 () = self.crowds(&mut looks, &progress) => {}
@@ -1099,11 +1148,7 @@ impl Transfer {
 impl Drop for Transfer {
     fn drop(&mut self) {
         if self.running {
-            self.cdp.send_and_forget(
-                None,
-                "Browser.cancelDownload",
-                json!({ "browserContextId": self.context, "guid": self.guid }),
-            );
+            self.cancel();
         }
     }
 }
@@ -1170,6 +1215,9 @@ async fn choose(
             },
             None => None,
         };
+        let filled = *uploaded.borrow();
+        // The input can open its next picker.
+        drop(uploaded);
         if let Some(AppAnswer::Files { paths }) = answer {
             let files: Vec<_> = paths.into_iter().map(|path| path.0).collect();
             if cdp
@@ -1185,7 +1233,7 @@ async fn choose(
             }
             refuse(pending.as_ref().map(AppDecision::request));
         }
-        let uploaded = *uploaded.borrow() || apps.moment(&source.tab).uploads != moment.uploads;
+        let uploaded = filled || apps.moment(&source.tab).uploads != moment.uploads;
         input.cancel(uploaded).await;
     };
     let interrupted = tokio::select! {
@@ -1396,25 +1444,66 @@ mod tests {
         assert!(keep.stops(small, keep.least - 1));
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_download_leaves_room_also_before_its_question() {
+        let (cdp, mut sent, _events) = crate::cdp::tests::detached_cdp(Duration::from_secs(1));
+        let profile = tempfile::tempdir().unwrap();
+        let mut job = Transfer {
+            cdp: Arc::new(cdp),
+            context: "context".into(),
+            staging: Arc::new(Staging::new(profile.path()).unwrap()),
+            saves: Arc::default(),
+            guid: GUID.into(),
+            keep: Keep {
+                reserve: 0,
+                small: 0,
+                least: 0,
+            },
+            running: true,
+        };
+        let (_progress, terminal) = watch::channel(Progress::Running);
+        let settled = || tokio::time::sleep(ADOPTED_WITHIN);
+        assert!(!job.room_while(&terminal, settled()).await);
+        assert!(sent.try_recv().is_err(), "it goes on");
+
+        (job.keep.reserve, job.keep.least) = (u64::MAX, u64::MAX);
+        let began = Instant::now();
+        assert!(job.room_while(&terminal, settled()).await);
+        assert_eq!(began.elapsed(), ADOPTED_WITHIN, "the tab still settles");
+        let told = String::from_utf8(sent.try_recv().unwrap()).unwrap();
+        assert!(told.contains("Browser.cancelDownload"), "{told}");
+    }
+
     #[tokio::test]
     async fn files_answer_only_a_picker_that_opened_before_them() {
         let (mut actor, _app) = opened(false);
         let chooser = json!({ "frameId": "A", "backendNodeId": 7, "mode": "selectSingle" });
         let input = ("SA".to_owned(), 7);
-        let uploaded = |actor: &mut Actor, node: u64| {
-            send(
-                actor,
-                Some("SA"),
-                UPLOADED,
-                json!({ "backendNodeId": node }),
-            );
+        let tell = |actor: &mut Actor, method: &str, node: u64| {
+            send(actor, Some("SA"), method, json!({ "backendNodeId": node }));
         };
-        uploaded(&mut actor, 7);
-        send(&mut actor, Some("SA"), "Page.fileChooserOpened", chooser);
-        uploaded(&mut actor, 8);
-        assert!(!*actor.pickers[&input].borrow());
-        uploaded(&mut actor, 7);
-        assert!(*actor.pickers[&input].borrow());
+        let open = |actor: &mut Actor| {
+            send(actor, Some("SA"), "Page.fileChooserOpened", chooser.clone());
+        };
+        let answered = |actor: &Actor| *actor.pickers[&input].uploaded.borrow();
+        // The page opens it as it gets the files.
+        tell(&mut actor, UPLOADING, 7);
+        open(&mut actor);
+        tell(&mut actor, UPLOADED, 7);
+        assert!(!answered(&actor));
+        tell(&mut actor, UPLOADING, 8);
+        tell(&mut actor, UPLOADED, 8);
+        assert!(!answered(&actor));
+        tell(&mut actor, UPLOADING, 7);
+        tell(&mut actor, UPLOADED, 7);
+        assert!(answered(&actor));
+        // Its question ends, and the input opens another before its job does.
+        actor.work.abort_all();
+        while actor.work.join_next().await.is_some() {}
+        assert!(actor.pickers[&input].uploaded.is_closed());
+        open(&mut actor);
+        assert!(!actor.pickers[&input].uploaded.is_closed());
+        assert!(!answered(&actor));
     }
 
     const GUID: &str = "00000000-0000-0000-0000-000000000000";
