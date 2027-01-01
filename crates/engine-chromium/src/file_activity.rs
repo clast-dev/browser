@@ -1,8 +1,8 @@
 //! Chromium stages downloads by GUID and intercepts file inputs per CDP session.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -11,14 +11,21 @@ use clast_browser_engine::{
     TabId,
 };
 use clast_browser_os::downloads::{self, Saves, Staging};
+use clast_browser_os::files::free_space;
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
-use tokio::time::Instant;
+use tokio::time::{Instant, Interval};
 
 use crate::cdp::{Cdp, Event};
 
 const RECENT_DOWNLOADS: usize = 256;
+/// How often a download that waits for its answer looks at the disk.
+const LOOK_AT_DISK: Duration = Duration::from_millis(100);
+/// With less than this free on the disk, such a download has a limit.
+const ROOMY: u64 = 2 << 30;
+/// What such downloads leave free on the disk.
+const RESERVE: u64 = 64 << 20;
 /// How long a new tab that shows a page may take to become a tab here.
 const ADOPTED_WITHIN: Duration = Duration::from_secs(2);
 /// The pauses between the looks for unreported downloads once a document has
@@ -40,6 +47,15 @@ pub(super) fn intercept_picker() -> (&'static str, Value) {
     )
 }
 
+/// How much a download that waits for its answer may take of a disk with this
+/// much left. Several share what is above the reserve.
+fn most_waiting(free: u64) -> u64 {
+    match free < ROOMY {
+        true => free.saturating_sub(RESERVE) / 4,
+        false => u64::MAX,
+    }
+}
+
 pub(super) struct Files {
     roots: Arc<Mutex<HashMap<String, Root>>>,
     links: Links,
@@ -48,6 +64,8 @@ pub(super) struct Files {
     open: Arc<AtomicBool>,
     active: Arc<AtomicUsize>,
     closes: Arc<AtomicBool>,
+    most_waiting: Arc<AtomicU64>,
+    events: mpsc::WeakSender<Event>,
     // Dropping the context ends the receiver in the actor.
     _lifetime: watch::Sender<()>,
 }
@@ -55,6 +73,24 @@ pub(super) struct Files {
 /// The targets that a click on a link opened with no opener, each with the
 /// number of that click ([`crate::cdp::LINK_OPENS`]).
 type Links = Arc<Mutex<HashMap<String, u64>>>;
+
+/// A file input: the session of its frame, and its backend node id.
+type InputKey = (String, u64);
+
+/// Our own events, that an agent's files are about to be in an input, and that
+/// they are. They go the way of the browser's: only a picker that opened before
+/// the first has its answer, and not one that the page opens for the files.
+pub(super) const UPLOADING: &str = "Clast.uploading";
+pub(super) const UPLOADED: &str = "Clast.uploaded";
+
+/// An open file picker.
+struct Picker {
+    /// Hears that an agent put files in its input. Closed once the question is
+    /// over, when the input can open another.
+    uploaded: watch::Sender<bool>,
+    /// It was open as an agent's files were about to be in its input.
+    uploading: bool,
+}
 
 #[derive(Clone)]
 struct Root {
@@ -109,9 +145,10 @@ impl Files {
         let open = Arc::new(AtomicBool::new(true));
         let active = Arc::default();
         let closes = Arc::default();
+        let most_waiting = Arc::new(AtomicU64::new(u64::MAX));
         let (ready, setup) = watch::channel(false);
         let (lifetime, ending) = watch::channel(());
-        let events = cdp.subscribe_files();
+        let (own, events) = cdp.subscribe_files();
         let actor = Actor {
             cdp,
             context,
@@ -125,13 +162,14 @@ impl Files {
             clicked: HashMap::new(),
             seen: VecDeque::new(),
             downloads: HashMap::new(),
-            pickers: HashSet::new(),
+            pickers: HashMap::new(),
             staging: None,
             looks: 0,
             next_look: None,
             open: open.clone(),
             active: Arc::clone(&active),
             closes: Arc::clone(&closes),
+            most_waiting: Arc::clone(&most_waiting),
             work: JoinSet::new(),
         };
         tokio::spawn(actor.run(events, ending, ready));
@@ -143,6 +181,8 @@ impl Files {
             open,
             active,
             closes,
+            most_waiting,
+            events: own,
             _lifetime: lifetime,
         }
     }
@@ -200,6 +240,22 @@ impl Files {
         self.closes.store(true, Ordering::Release);
     }
 
+    pub(super) fn limit_waiting(&self, most: u64) {
+        self.most_waiting.store(most, Ordering::Release);
+    }
+
+    /// Says [`UPLOADING`] or [`UPLOADED`] of an input.
+    pub(super) async fn tell(&self, method: &str, session: &str, node: i64) {
+        let event = Event {
+            session: Some(session.to_owned()),
+            method: method.into(),
+            params: json!({ "backendNodeId": node }),
+        };
+        if let Some(events) = self.events.upgrade() {
+            let _ = events.send(event).await;
+        }
+    }
+
     pub(super) fn close_tab(&self, tab: &TabId) {
         self.apps.cancel(Some(tab));
     }
@@ -233,7 +289,7 @@ struct Actor {
     clicked: HashMap<u64, Source>,
     seen: VecDeque<String>,
     downloads: HashMap<String, watch::Sender<Progress>>,
-    pickers: HashSet<(String, u64)>,
+    pickers: HashMap<InputKey, Picker>,
     staging: Option<Arc<Staging>>,
     /// How many of [`LOOKS`] have been set, and when the last of them is due.
     looks: usize,
@@ -242,12 +298,14 @@ struct Actor {
     active: Arc<AtomicUsize>,
     /// Whether a tab that only downloads closes.
     closes: Arc<AtomicBool>,
+    /// A lower limit than [`most_waiting`], for tests.
+    most_waiting: Arc<AtomicU64>,
     work: JoinSet<Job>,
 }
 
 enum Job {
     Download(String),
-    Picker((String, u64)),
+    Picker(InputKey),
     /// Downloads with a file here. Any event about them has arrived.
     Found(Vec<String>),
 }
@@ -312,7 +370,10 @@ impl Actor {
                 Some(job) = self.work.join_next(), if !self.work.is_empty() => {
                     match job {
                         Ok(Job::Download(guid)) => self.finished(&guid),
-                        Ok(Job::Picker(key)) => { self.pickers.remove(&key); }
+                        Ok(Job::Picker(key)) => {
+                            // The input can have opened another by now.
+                            self.pickers.retain(|k, open| *k != key || !open.uploaded.is_closed());
+                        }
                         Ok(Job::Found(guids)) => {
                             for _ in 0..events.len() {
                                 let Ok(event) = events.try_recv() else { break };
@@ -518,6 +579,17 @@ impl Actor {
                 }
             }
             ("Page.fileChooserOpened", Some(session)) => self.picker(session, p),
+            (UPLOADING | UPLOADED, Some(session)) => {
+                let input = p["backendNodeId"]
+                    .as_u64()
+                    .map(|node| (session.into(), node));
+                let picker = input.and_then(|input| self.pickers.get_mut(&input));
+                match picker {
+                    Some(picker) if event.method == UPLOADING => picker.uploading = true,
+                    Some(picker) if picker.uploading => drop(picker.uploaded.send(true)),
+                    _ => {}
+                }
+            }
             ("Page.downloadWillBegin" | "Browser.downloadWillBegin", _) => {
                 self.download(event.session.as_deref(), p, attached, allowed);
             }
@@ -686,7 +758,14 @@ impl Actor {
             return;
         };
         let key = (session.to_owned(), node);
-        if self.pickers.insert(key.clone()) {
+        let open = self.pickers.get(&key);
+        if open.is_none_or(|open| open.uploaded.is_closed()) {
+            let (sender, uploaded) = watch::channel(false);
+            let picker = Picker {
+                uploaded: sender,
+                uploading: false,
+            };
+            self.pickers.insert(key.clone(), picker);
             if self.frame(frame).is_none_or(|doc| doc.session != session) {
                 self.document(frame, session, source);
             }
@@ -700,7 +779,10 @@ impl Actor {
             );
             let moment = apps.moment(&source.tab);
             self.work.spawn(async move {
-                choose(cdp, apps, moment, source, document, &key, &frame, multiple).await;
+                choose(
+                    cdp, apps, moment, source, document, uploaded, &key, &frame, multiple,
+                )
+                .await;
                 Job::Picker(key)
             });
         }
@@ -778,6 +860,7 @@ impl Actor {
             staging: staging.clone(),
             saves: self.saves.clone(),
             guid: guid.to_owned(),
+            most_waiting: self.most_waiting.load(Ordering::Acquire),
             running: true,
         };
         if asked.is_none() && !(asks && tab.is_some()) {
@@ -796,15 +879,15 @@ impl Actor {
         self.work.spawn(async move {
             let _active = active;
             let guid = job.guid.clone();
-            let asked = match tab {
+            let (asked, full) = match tab {
                 Some(tab) => {
-                    tab.settle(&mut from).await;
-                    ask(&*apps, &from, want)
+                    let full = job.room_while(&terminal, tab.settle(&mut from)).await;
+                    (ask(&*apps, &from, want), full)
                 }
-                None => asked,
+                None => (asked, false),
             };
             if let Some(mut answer) = asked
-                && let Some(outcome) = job.finish(&mut answer, terminal, open).await
+                && let Some(outcome) = job.finish(&*apps, &mut answer, terminal, full, open).await
             {
                 let request = Some(answer.request());
                 apps.report(&from.tab, FileActivity::Download, outcome, request);
@@ -930,20 +1013,87 @@ struct Transfer {
     staging: Arc<Staging>,
     saves: Arc<Saves>,
     guid: String,
+    most_waiting: u64,
     running: bool,
 }
 
 impl Transfer {
+    /// Returns at a look that finds too little room on the disk for the
+    /// download to go on.
+    async fn crowds(&self, looks: &mut Interval, progress: &watch::Receiver<Progress>) {
+        loop {
+            looks.tick().await;
+            // A whole file takes no more.
+            if *progress.borrow() != Progress::Running {
+                continue;
+            }
+            // A volume that hangs must not hold up the other tabs.
+            let (staging, guid) = (self.staging.clone(), self.guid.clone());
+            let look = tokio::task::spawn_blocking(move || {
+                Some((staging.part_size(&guid)?, free_space(staging.path()).ok()?))
+            });
+            if let Ok(Some((size, free))) = look.await
+                && size > most_waiting(free).min(self.most_waiting)
+                // It can be whole since.
+                && *progress.borrow() == Progress::Running
+            {
+                return;
+            }
+        }
+    }
+
+    /// Waits for `settled` and says whether the download had to stop meanwhile.
+    async fn room_while(
+        &self,
+        progress: &watch::Receiver<Progress>,
+        settled: impl Future<Output = ()>,
+    ) -> bool {
+        let mut looks = tokio::time::interval(LOOK_AT_DISK);
+        let mut settled = std::pin::pin!(settled);
+        tokio::select! {
+            biased;
+            () = &mut settled => return false,
+            () = self.crowds(&mut looks, progress) => self.cancel(),
+        }
+        settled.await;
+        true
+    }
+
+    fn cancel(&self) {
+        self.cdp.send_and_forget(
+            None,
+            "Browser.cancelDownload",
+            json!({ "browserContextId": self.context, "guid": self.guid }),
+        );
+    }
+
+    /// `full` says that the download already stopped for want of room.
     async fn finish(
         mut self,
+        apps: &dyn AppRequests,
         answer: &mut AppDecision,
         mut progress: watch::Receiver<Progress>,
+        mut full: bool,
         open: Arc<AtomicBool>,
     ) -> Option<FileOutcome> {
-        let settled = tokio::select! {
-            biased;
-            given = answer.wait() => Some(given),
-            _ = progress.wait_for(|p| *p == Progress::Failed) => None,
+        let mut looks = tokio::time::interval(LOOK_AT_DISK);
+        let mut ending = progress.clone();
+        let settled = loop {
+            tokio::select! {
+                biased;
+                () = std::future::ready(()),
+                    if std::mem::take(&mut full) && *progress.borrow() != Progress::Complete => {}
+                given = answer.wait() => break Some(given),
+                _ = ending.wait_for(|p| *p == Progress::Failed) => break None,
+                () = self.crowds(&mut looks, &progress) => {}
+            }
+            if apps.no_space(answer.request()) {
+                if answer.withdraw() {
+                    return Some(FileOutcome::Failed);
+                }
+                // It ended just now. A yes counts.
+                break Some(answer.wait().await);
+            }
         };
         let Some(answer) = settled else {
             // Not if the request just ended another way, as the agent knows
@@ -993,11 +1143,7 @@ impl Transfer {
 impl Drop for Transfer {
     fn drop(&mut self) {
         if self.running {
-            self.cdp.send_and_forget(
-                None,
-                "Browser.cancelDownload",
-                json!({ "browserContextId": self.context, "guid": self.guid }),
-            );
+            self.cancel();
         }
     }
 }
@@ -1009,7 +1155,8 @@ async fn choose(
     moment: Moment,
     source: Source,
     mut document: watch::Receiver<()>,
-    (session, node): &(String, u64),
+    mut uploaded: watch::Receiver<bool>,
+    (session, node): &InputKey,
     frame: &str,
     multiple: bool,
 ) {
@@ -1053,9 +1200,19 @@ async fn choose(
             None
         };
         let answer = match &mut pending {
-            Some(pending) => pending.wait().await,
+            Some(pending) => tokio::select! {
+                biased;
+                answer = pending.wait() => answer,
+                true = async { uploaded.wait_for(|uploaded| *uploaded).await.is_ok() } => {
+                    apps.uploaded(pending.request());
+                    pending.wait().await
+                }
+            },
             None => None,
         };
+        let filled = *uploaded.borrow();
+        // The input can open its next picker.
+        drop(uploaded);
         if let Some(AppAnswer::Files { paths }) = answer {
             let files: Vec<_> = paths.into_iter().map(|path| path.0).collect();
             if cdp
@@ -1071,7 +1228,7 @@ async fn choose(
             }
             refuse(pending.as_ref().map(AppDecision::request));
         }
-        let uploaded = apps.moment(&source.tab).uploads != moment.uploads;
+        let uploaded = filled || apps.moment(&source.tab).uploads != moment.uploads;
         input.cancel(uploaded).await;
     };
     let interrupted = tokio::select! {
@@ -1228,13 +1385,14 @@ mod tests {
             clicked: HashMap::new(),
             seen: VecDeque::new(),
             downloads: HashMap::new(),
-            pickers: HashSet::new(),
+            pickers: HashMap::new(),
             staging: None,
             looks: 0,
             next_look: None,
             open: Arc::new(AtomicBool::new(true)),
             active: Arc::default(),
             closes: Arc::default(),
+            most_waiting: Arc::new(AtomicU64::new(u64::MAX)),
             work: JoinSet::new(),
         };
         let root = |frame: &str, tab: &str, shown| Root {
@@ -1269,6 +1427,81 @@ mod tests {
     fn target(actor: &mut Actor, method: &str) {
         let info = json!({ "targetId": "B", "openerId": "A", "browserContextId": "context" });
         send(actor, None, method, json!({ "targetInfo": info }));
+    }
+
+    #[test]
+    fn waiting_downloads_never_fill_the_disk() {
+        assert_eq!(most_waiting(ROOMY), u64::MAX);
+        assert_eq!(most_waiting(RESERVE), 0);
+        assert!(most_waiting(200 << 20) > 100 << 10, "a small file fits");
+        let mut free = ROOMY - 1;
+        // Each of many takes all it may.
+        for _ in 0..100 {
+            free -= most_waiting(free);
+        }
+        assert!(free >= RESERVE);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_download_leaves_room_also_before_its_question() {
+        let (cdp, mut sent, _events) = crate::cdp::tests::detached_cdp(Duration::from_secs(1));
+        let profile = tempfile::tempdir().unwrap();
+        let mut job = Transfer {
+            cdp: Arc::new(cdp),
+            context: "context".into(),
+            staging: Arc::new(Staging::new(profile.path()).unwrap()),
+            saves: Arc::default(),
+            guid: GUID.into(),
+            most_waiting: u64::MAX,
+            running: true,
+        };
+        let part = job.staging.path().join(format!("{GUID}.crdownload"));
+        std::fs::write(part, "part").unwrap();
+        let (_progress, terminal) = watch::channel(Progress::Running);
+        let settled = || tokio::time::sleep(ADOPTED_WITHIN);
+        assert!(!job.room_while(&terminal, settled()).await);
+        assert!(sent.try_recv().is_err(), "it goes on");
+
+        job.most_waiting = 3;
+        let (_whole, complete) = watch::channel(Progress::Complete);
+        assert!(!job.room_while(&complete, settled()).await);
+        let began = Instant::now();
+        assert!(job.room_while(&terminal, settled()).await);
+        assert_eq!(began.elapsed(), ADOPTED_WITHIN, "the tab still settles");
+        let told = String::from_utf8(sent.try_recv().unwrap()).unwrap();
+        assert!(told.contains("Browser.cancelDownload"), "{told}");
+    }
+
+    #[tokio::test]
+    async fn files_answer_only_a_picker_that_opened_before_them() {
+        let (mut actor, _app) = opened(false);
+        let chooser = json!({ "frameId": "A", "backendNodeId": 7, "mode": "selectSingle" });
+        let input = ("SA".to_owned(), 7);
+        let tell = |actor: &mut Actor, method: &str, node: u64| {
+            send(actor, Some("SA"), method, json!({ "backendNodeId": node }));
+        };
+        let open = |actor: &mut Actor| {
+            send(actor, Some("SA"), "Page.fileChooserOpened", chooser.clone());
+        };
+        let answered = |actor: &Actor| *actor.pickers[&input].uploaded.borrow();
+        // The page opens it as it gets the files.
+        tell(&mut actor, UPLOADING, 7);
+        open(&mut actor);
+        tell(&mut actor, UPLOADED, 7);
+        assert!(!answered(&actor));
+        tell(&mut actor, UPLOADING, 8);
+        tell(&mut actor, UPLOADED, 8);
+        assert!(!answered(&actor));
+        tell(&mut actor, UPLOADING, 7);
+        tell(&mut actor, UPLOADED, 7);
+        assert!(answered(&actor));
+        // Its question ends, and the input opens another before its job does.
+        actor.work.abort_all();
+        while actor.work.join_next().await.is_some() {}
+        assert!(actor.pickers[&input].uploaded.is_closed());
+        open(&mut actor);
+        assert!(!actor.pickers[&input].uploaded.is_closed());
+        assert!(!answered(&actor));
     }
 
     const GUID: &str = "00000000-0000-0000-0000-000000000000";

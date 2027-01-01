@@ -906,13 +906,16 @@ impl Cdp {
         }
     }
 
-    pub(super) fn subscribe_files(&self) -> mpsc::Receiver<Event> {
+    /// The sender puts an event of our own behind those that already came. It
+    /// does not keep the queue open once the browser went.
+    pub(super) fn subscribe_files(&self) -> (mpsc::WeakSender<Event>, mpsc::Receiver<Event>) {
         let (send, receive) = mpsc::channel(128);
+        let own = send.downgrade();
         if let Some(routes) = lock(&self.commands.file_events).as_mut() {
             routes.retain(|route| !route.is_closed());
             routes.push(send);
         }
-        receive
+        (own, receive)
     }
 
     /// Each page the browser holds until its session resumes it, off the
@@ -3912,7 +3915,7 @@ pub(crate) mod tests {
     #[test]
     fn file_events_keep_their_order_across_console_and_file_event_floods() {
         let (cdp, _sent, events) = detached_cdp(Duration::from_secs(1));
-        let mut files = cdp.subscribe_files();
+        let (_own, mut files) = cdp.subscribe_files();
         let mut shared = cdp.subscribe();
         let mut input = Vec::new();
         for node in 0..256 {

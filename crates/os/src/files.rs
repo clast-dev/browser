@@ -87,6 +87,48 @@ fn named_downloads(home: &Path, user_dirs: &str) -> Option<PathBuf> {
     folder.is_absolute().then_some(folder)
 }
 
+/// How many bytes this user can still write to the disk that has `path`.
+#[cfg(unix)]
+pub fn free_space(path: &Path) -> io::Result<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    // The Mac's `statvfs` counts blocks in 32 bits, too few for a large disk.
+    #[cfg(target_os = "macos")]
+    use libc::statfs as stat;
+    #[cfg(not(target_os = "macos"))]
+    use libc::statvfs as stat;
+
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+    let mut found = std::mem::MaybeUninit::<stat>::uninit();
+    // SAFETY: both pointers are valid for the call.
+    if unsafe { stat(path.as_ptr(), found.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the call filled it.
+    let found = unsafe { found.assume_init() };
+    #[cfg(target_os = "macos")]
+    let block = found.f_bsize;
+    #[cfg(not(target_os = "macos"))]
+    let block = found.f_frsize;
+    #[allow(clippy::unnecessary_cast)]
+    Ok((found.f_bavail as u64).saturating_mul(block as u64))
+}
+
+/// How many bytes this user can still write to the disk that has `path`.
+#[cfg(windows)]
+pub fn free_space(path: &Path) -> io::Result<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+
+    let path: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let mut free = 0;
+    let none = std::ptr::null_mut();
+    // SAFETY: the path ends with a zero and `free` outlives the call.
+    match unsafe { GetDiskFreeSpaceExW(path.as_ptr(), &mut free, none, none) } {
+        0 => Err(io::Error::last_os_error()),
+        _ => Ok(free),
+    }
+}
+
 /// Whether a failed hard link can mean the volume cannot create links.
 pub fn hard_link_unavailable(error: &io::Error) -> bool {
     if error.kind() == io::ErrorKind::Unsupported {

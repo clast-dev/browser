@@ -2,7 +2,8 @@
 //! want to save and to read (#533). For a personal Chromium tab and an
 //! agent's the questions stand in the line above the page, which is there
 //! anyway: a bar of their own would make Chromium lay the page out again. The
-//! window's own WebKit tabs have no such line and get a bar.
+//! window's own WebKit tabs and the home screen have no such line and get a
+//! bar.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -60,6 +61,8 @@ struct Item {
     request: FileRequest,
     answers: Answers,
     state: State,
+    /// [`Shell::time_saved`] counts its time in the line.
+    timed: bool,
 }
 
 enum State {
@@ -72,6 +75,8 @@ enum State {
     Saving(Option<PathBuf>),
     Saved(PathBuf),
     Failed,
+    /// It ended before an answer, as the disk was nearly full.
+    NoSpace,
 }
 
 /// The person's answer in the line above the page.
@@ -134,6 +139,7 @@ impl Item {
                 }
             }
             State::Failed => format!("“{name}” could not be saved."),
+            State::NoSpace => format!("“{name}” was stopped: the disk is almost full."),
         }
     }
 }
@@ -266,6 +272,7 @@ impl Shell {
                     request,
                     answers,
                     state,
+                    timed: false,
                 });
                 if panel {
                     self.ask_with_panel(id, window, cx);
@@ -279,12 +286,14 @@ impl Shell {
                 }
                 _ => self.personal.files.remove(id),
             },
-            FileEvent::Saved(id, saved) => {
+            FileEvent::Saved(id, _) | FileEvent::NoSpace(id) => {
                 let Some(item) = self.personal.files.item(id) else {
                     return;
                 };
-                item.state = match std::mem::replace(&mut item.state, State::Failed) {
-                    State::Saving(Some(path)) if saved => State::Saved(path),
+                let was = std::mem::replace(&mut item.state, State::Failed);
+                item.state = match (event, was) {
+                    (FileEvent::NoSpace(_), _) => State::NoSpace,
+                    (FileEvent::Saved(_, true), State::Saving(Some(path))) => State::Saved(path),
                     _ => State::Failed,
                 };
                 // The last word of a kind is enough to read and to dismiss.
@@ -295,9 +304,6 @@ impl Shell {
                     !same || item.request.id == id || item.kind != kind || item.request.tab != tab
                 });
                 self.personal.files.newest(id);
-                if saved {
-                    self.drop_saved_later(id, cx);
-                }
             }
         }
         cx.notify();
@@ -335,58 +341,66 @@ impl Shell {
     }
 
     /// The item the line above the page is about, and how many of its tab
-    /// wait. A tab that closed has no line, so any other tells of its files.
+    /// wait. A tab that closed has no line, so any other tells of its files, or
+    /// the home screen.
     /// An agent's tab also speaks for the hidden ones of its session, after
     /// its own: nothing else in the window shows that they wait.
     fn shown_file(&self) -> Option<(&Item, usize)> {
-        let (kind, tab) = self.file_place()?;
         let items = &self.personal.files.0;
-        let own = |item: &Item| item.of(&kind, tab);
-        let here = |item: &&Item| self.tells_here(item);
-        let asks = |item: &&Item| item.open() && (own(item) || item.in_session(&kind));
-        let open: Vec<_> = items.iter().filter(asks).collect();
-        if let Some(first) = (open.iter().find(|item| own(item))).or(open.first()) {
-            return Some((first, open.len()));
+        if let Some((kind, tab)) = self.file_place() {
+            let own = |item: &Item| item.of(&kind, tab);
+            let asks = |item: &&Item| item.open() && (own(item) || item.in_session(&kind));
+            let open: Vec<_> = items.iter().filter(asks).collect();
+            if let Some(first) = (open.iter().find(|item| own(item))).or(open.first()) {
+                return Some((first, open.len()));
+            }
         }
+        let here = |item: &&Item| self.tells_here(item);
         let over = |item: &&Item| here(item) && !item.open();
         Some((items.iter().rev().find(over)?, 0))
     }
 
-    /// Whether the line above the page on show is the place for `item`.
+    /// Whether what is on show is the place for `item`.
     fn tells_here(&self, item: &Item) -> bool {
         let mut personal = self.personal.tabs.iter();
         let mut own = self.frame.tabs().iter();
-        self.file_place().is_some_and(|(kind, tab)| {
-            item.of(&kind, tab)
-                || !personal.any(|page| item.of(&Kind::Personal, &page.tab))
-                    && !own.any(|row| item.of(&Kind::Window, &row.tab))
-        })
+        let place = self.file_place();
+        place.is_some_and(|(kind, tab)| item.of(&kind, tab))
+            || !personal.any(|page| item.of(&Kind::Personal, &page.tab))
+                && !own.any(|row| item.of(&Kind::Window, &row.tab))
+    }
+
+    /// Whether the word of the saved file `id` is on show, or would be if no
+    /// question stood there.
+    fn tells_saved(&self, id: u64) -> bool {
+        let shown = self.shown_file().map(|(shown, _)| shown);
+        let covered = shown.is_some_and(|shown| !shown.open() && shown.request.id != id);
+        let mut items = self.personal.files.0.iter();
+        !covered && items.any(|item| item.request.id == id && self.tells_here(item))
     }
 
     /// Takes the word of a saved file down once its time in the line is over,
-    /// also if a question stands there now.
-    fn drop_saved_later(&self, id: u64, cx: &mut Context<Self>) {
+    /// also if a question stands there by then. Called whenever the window
+    /// draws, so the time begins when the word is on show.
+    pub(in crate::macos) fn time_saved(&mut self, cx: &mut Context<Self>) {
+        let shown = self.shown_file().map(|(shown, _)| shown);
+        let shown = shown.filter(|shown| matches!(shown.state, State::Saved(_)) && !shown.timed);
+        let Some(id) = shown.map(|shown| shown.request.id) else {
+            return;
+        };
+        if let Some(item) = self.personal.files.item(id) {
+            item.timed = true;
+        }
         cx.spawn(async move |shell, cx| {
-            loop {
-                cx.background_executor().timer(SAVED_FOR).await;
-                let waits = shell.update(cx, |shell, cx| {
-                    let items = &shell.personal.files.0;
-                    let item = items.iter().find(|item| item.request.id == id)?;
-                    // Another download's word covers it, not only a question.
-                    let shown = shell.shown_file().map(|(shown, _)| shown);
-                    let covered =
-                        shown.is_some_and(|shown| !shown.open() && shown.request.id != id);
-                    if covered || !shell.tells_here(item) {
-                        return Some(());
-                    }
+            cx.background_executor().timer(SAVED_FOR).await;
+            let _ = shell.update(cx, |shell, cx| {
+                if shell.tells_saved(id) {
                     shell.personal.files.remove(id);
-                    cx.notify();
-                    None
-                });
-                if !matches!(waits, Ok(Some(()))) {
-                    return;
+                } else if let Some(item) = shell.personal.files.item(id) {
+                    item.timed = false;
                 }
-            }
+                cx.notify();
+            });
         })
         .detach();
     }
@@ -539,9 +553,11 @@ impl Shell {
         }
     }
 
-    /// The bar above one of the window's own pages, about its files.
+    /// The bar about files where no line stands above a page.
     pub(in crate::macos) fn file_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        self.own_page()?;
+        if self.strip().is_some() {
+            return None;
+        }
         let strip = self.file_strip(cx)?;
         let bar = div()
             .id("file-bar")
@@ -575,9 +591,9 @@ impl Shell {
             State::Saved(path) => Some(path.clone()),
             _ => None,
         };
-        let over = matches!(item.state, State::Saved(_) | State::Failed);
+        let over = matches!(item.state, State::Saved(_) | State::Failed | State::NoSpace);
         let color = match item.state {
-            State::Failed => theme.danger,
+            State::Failed | State::NoSpace => theme.danger,
             _ => theme.foreground,
         };
         // Only for what the line leaves out: a hint covers the buttons.
@@ -773,8 +789,9 @@ mod tests {
             // A question comes before what is done.
             event!(download(4, "t1", "d.pdf"));
             assert_eq!(says(shell), "Save “d.pdf” from shop.example?");
-            event!(FileEvent::Saved(4, false));
-            assert_eq!(says(shell), "“d.pdf” could not be saved.");
+            event!(FileEvent::NoSpace(4));
+            let stopped = "“d.pdf” was stopped: the disk is almost full.";
+            assert_eq!(says(shell), stopped);
 
             shell.select_personal(other.clone(), window, cx);
             assert_eq!(says(shell), "Save “c.pdf” from shop.example?");
@@ -783,9 +800,61 @@ mod tests {
             assert_eq!(shell.file_line(), None);
             // What a closed tab leaves is told where the person is.
             shell.personal_reply(Reply::Tab(TabChange::Closed(tab)), window, cx);
-            assert_eq!(says(shell), "“d.pdf” could not be saved.");
+            assert_eq!(says(shell), stopped);
         });
         done.unwrap();
+    }
+
+    #[gpui::test]
+    fn what_became_of_a_download_is_told_without_a_tab(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_component::init);
+        let (actions, _commands) = mpsc::channel(8);
+        let window = cx.add_window(move |window, cx| {
+            let (_, updates) = mpsc::channel(1);
+            Shell::new(window, cx, actions, updates, None)
+        });
+        let state = tempfile::tempdir().unwrap();
+        let (answers, _events) = Personal::new(state.path().into()).answer_files();
+        let tab = Tab("t1".into());
+        let end = window.update(cx, |shell, window, cx| {
+            shell.connected = true;
+            let (requests, _rx) = mpsc::channel(8);
+            shell.personal.requests = Some(requests);
+            shell.personal.tabs.push(Page::new(tab.clone()));
+            shell.select_personal(tab.clone(), window, cx);
+            for (id, name) in [(1, "a.pdf"), (2, "b.pdf")] {
+                let asks = Reply::File(download(id, "t1", name), answers.clone());
+                shell.personal_reply(asks, window, cx);
+                shell.save_file(id, format!("/tmp/elsewhere/{name}").into(), false, cx);
+            }
+            assert!(shell.file_bar(cx).is_none(), "the page has its line");
+            shell.personal_reply(Reply::Tab(TabChange::Closed(tab.clone())), window, cx);
+            assert!(shell.file_place().is_none(), "nothing is open");
+            assert_eq!(shell.file_line().unwrap(), "Downloading “b.pdf”…");
+            for (id, saved) in [(1, true), (2, false)] {
+                let over = Reply::File(FileEvent::Saved(id, saved), answers.clone());
+                shell.personal_reply(over, window, cx);
+            }
+            assert_eq!(shell.file_line().unwrap(), "“b.pdf” could not be saved.");
+            assert!(shell.file_bar(cx).is_some());
+        });
+        end.unwrap();
+        cx.executor().advance_clock(SAVED_FOR);
+        cx.run_until_parked();
+        let uncovered = window.update(cx, |shell, _, cx| {
+            let covered = shell.personal.files.item(1).unwrap();
+            assert!(!covered.timed, "no timer runs for what is not on show");
+            shell.personal.files.remove(2);
+            cx.notify();
+        });
+        uncovered.unwrap();
+        cx.run_until_parked();
+        let told = window.update(cx, |shell, _, _| shell.file_line());
+        assert_eq!(told.unwrap().unwrap(), "“a.pdf” was saved.");
+        cx.executor().advance_clock(SAVED_FOR);
+        cx.run_until_parked();
+        let end = window.update(cx, |shell, _, _| shell.file_line());
+        assert_eq!(end.unwrap(), None);
     }
 
     #[gpui::test]
@@ -956,7 +1025,10 @@ mod tests {
         cx.run_until_parked();
         let failed = step(cx, Some(FileEvent::Saved(2, false)), None);
         assert_eq!(failed, "“a.pdf” could not be saved.");
-        let dismissed = window.update(cx, |shell, _, _| shell.personal.files.remove(2));
+        let dismissed = window.update(cx, |shell, _, cx| {
+            shell.personal.files.remove(2);
+            cx.notify();
+        });
         dismissed.unwrap();
         assert_eq!(step(cx, None, None), "“1” was saved.", "it was never shown");
         cx.executor().advance_clock(SAVED_FOR);
@@ -1116,20 +1188,43 @@ mod tests {
                 let saved = Reply::File(FileEvent::Saved(id, true), answers.clone());
                 shell.personal_reply(saved, window, cx);
             }
+        });
+        shown.unwrap();
+        cx.run_until_parked();
+        let covered = window.update(cx, |shell, window, cx| {
             let asks = Reply::File(download(3, "t1", "b.pdf"), answers.clone());
             shell.personal_reply(asks, window, cx);
         });
-        shown.unwrap();
+        covered.unwrap();
         cx.executor().advance_clock(SAVED_FOR);
         cx.run_until_parked();
         let end = window.update(cx, |shell, window, cx| {
             shell.answer_file(3, Choice::No, window, cx);
             assert_eq!(shell.file_line(), None, "the old line is gone");
-            assert!(
-                shell.personal.files.item(2).is_some(),
-                "a hidden tab's waits"
-            );
+            let hidden = shell.personal.files.item(2);
+            assert!(hidden.is_some_and(|item| !item.timed), "no timer runs");
+
+            // A question covers this one before the window draws again.
+            let asks = Reply::File(download(4, "t1", "c.pdf"), answers.clone());
+            shell.personal_reply(asks, window, cx);
+            shell.save_file(4, "/tmp/elsewhere/c.pdf".into(), false, cx);
+            let saved = Reply::File(FileEvent::Saved(4, true), answers.clone());
+            shell.personal_reply(saved, window, cx);
+            let asks = Reply::File(download(5, "t1", "d.pdf"), answers.clone());
+            shell.personal_reply(asks, window, cx);
         });
         end.unwrap();
+        cx.executor().advance_clock(SAVED_FOR * 2);
+        cx.run_until_parked();
+        let told = window.update(cx, |shell, window, cx| {
+            shell.answer_file(5, Choice::No, window, cx);
+            shell.file_line()
+        });
+        let told = told.unwrap();
+        assert_eq!(told.as_deref(), Some("“c.pdf” was saved."), "nobody saw it");
+        cx.executor().advance_clock(SAVED_FOR);
+        cx.run_until_parked();
+        let end = window.update(cx, |shell, _, _| shell.file_line());
+        assert_eq!(end.unwrap(), None);
     }
 }

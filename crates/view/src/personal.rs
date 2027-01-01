@@ -141,13 +141,6 @@ impl PersonalContext {
         self.0.tab_ids().await.is_empty() && !self.saving()
     }
 
-    /// An agent put files in an input of `tab`, whose question may be open.
-    fn uploaded(&self, tab: &TabId) {
-        if let Some(Asking(desk, number)) = &self.2 {
-            desk.uploaded(*number, tab);
-        }
-    }
-
     /// Who acts in `tab` now, so who a file picker that opens is for. A tab
     /// somebody acts in is not there for a download only.
     fn acts(&self, tab: &TabId, agent: bool) {

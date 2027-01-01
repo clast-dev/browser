@@ -3575,6 +3575,10 @@ impl Shared {
                 .collect();
             let commit = UPLOAD_COMMIT.replace("UPLOAD_CHECK_FN", UPLOAD_CHECK);
             let args = json!([{ "value": attempt }, { "value": meta }]);
+            if let Some(files) = self.files.get() {
+                let (session, node) = (element.session(tab), element.node);
+                files.tell(file_activity::UPLOADING, session, node).await;
+            }
             let committed = self.on_isolated(tab, &object, &commit, args).await;
             if let Err(EngineError::DialogOpen(_)) = committed {
                 // It may never have run: its copy stays until it is dropped.
@@ -3614,7 +3618,13 @@ impl Shared {
         match reply.get("error").and_then(Value::as_str) {
             Some("detached") => Err(EngineError::StaleRef(r.to_owned())),
             Some(why) => Err(EngineError::NotInteractable(r.to_owned(), why.into())),
-            None => Ok(()),
+            None => {
+                if let Some(files) = self.files.get() {
+                    let (session, node) = (element.session(tab), element.node);
+                    files.tell(file_activity::UPLOADED, session, node).await;
+                }
+                Ok(())
+            }
         }
     }
 
@@ -6203,6 +6213,16 @@ impl ChromiumContext {
     pub fn close_download_tabs(&self) {
         if let Some(files) = self.files.get() {
             files.close_download_tabs();
+        }
+    }
+
+    /// A download that waits for its answer stops once it has more than `most`
+    /// bytes, whatever the disk has left. For tests, after
+    /// [`Context::set_app_requests`].
+    #[doc(hidden)]
+    pub fn limit_waiting_downloads(&self, most: u64) {
+        if let Some(files) = self.files.get() {
+            files.limit_waiting(most);
         }
     }
 
