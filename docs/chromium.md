@@ -71,8 +71,8 @@ while the question waits, in a private folder that is emptied afterwards.
   one. Without another page to show it, a bar on the home screen says how it
   went. It stops when you close the window or quit the app.
 - With less than 2 GB free on the disk, a download that waits for your answer
-  stops once it takes more than a quarter of what is left. The line says why.
-  After **Save** it has no such limit.
+  stops once it takes more than a quarter of what is left above 64 MB. The line
+  says why. After **Save** it has no such limit.
 - A tab can have four open questions. More are refused.
 - An agent that has the tab cannot answer for you and is not told how you
   answered. It can upload files itself, which takes the question of that input

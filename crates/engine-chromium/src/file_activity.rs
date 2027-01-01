@@ -23,7 +23,9 @@ const RECENT_DOWNLOADS: usize = 256;
 /// How often a download that waits for its answer looks at the disk.
 const LOOK_AT_DISK: Duration = Duration::from_millis(100);
 /// With less than this free on the disk, such a download has a limit.
-const RESERVE: u64 = 2 << 30;
+const ROOMY: u64 = 2 << 30;
+/// What such downloads leave free on the disk.
+const RESERVE: u64 = 64 << 20;
 /// How long a new tab that shows a page may take to become a tab here.
 const ADOPTED_WITHIN: Duration = Duration::from_secs(2);
 /// The pauses between the looks for unreported downloads once a document has
@@ -46,10 +48,10 @@ pub(super) fn intercept_picker() -> (&'static str, Value) {
 }
 
 /// How much a download that waits for its answer may take of a disk with this
-/// much left. Several share the rest, so they never fill it.
+/// much left. Several share what is above the reserve.
 fn most_waiting(free: u64) -> u64 {
-    match free < RESERVE {
-        true => free / 4,
+    match free < ROOMY {
+        true => free.saturating_sub(RESERVE) / 4,
         false => u64::MAX,
     }
 }
@@ -1032,6 +1034,8 @@ impl Transfer {
             });
             if let Ok(Some((size, free))) = look.await
                 && size > most_waiting(free).min(self.most_waiting)
+                // It can be whole since.
+                && *progress.borrow() == Progress::Running
             {
                 return;
             }
@@ -1077,7 +1081,8 @@ impl Transfer {
         let settled = loop {
             tokio::select! {
                 biased;
-                () = std::future::ready(()), if std::mem::take(&mut full) => {}
+                () = std::future::ready(()),
+                    if std::mem::take(&mut full) && *progress.borrow() != Progress::Complete => {}
                 given = answer.wait() => break Some(given),
                 _ = ending.wait_for(|p| *p == Progress::Failed) => break None,
                 () = self.crowds(&mut looks, &progress) => {}
@@ -1426,16 +1431,15 @@ mod tests {
 
     #[test]
     fn waiting_downloads_never_fill_the_disk() {
-        assert_eq!(most_waiting(RESERVE), u64::MAX);
+        assert_eq!(most_waiting(ROOMY), u64::MAX);
+        assert_eq!(most_waiting(RESERVE), 0);
         assert!(most_waiting(200 << 20) > 100 << 10, "a small file fits");
-        for start in [RESERVE - 1, 200 << 20] {
-            let mut free = start;
-            // Each of many takes all it may.
-            for _ in 0..16 {
-                free -= most_waiting(free);
-            }
-            assert!(free > start / 128);
+        let mut free = ROOMY - 1;
+        // Each of many takes all it may.
+        for _ in 0..100 {
+            free -= most_waiting(free);
         }
+        assert!(free >= RESERVE);
     }
 
     #[tokio::test(start_paused = true)]
@@ -1459,6 +1463,8 @@ mod tests {
         assert!(sent.try_recv().is_err(), "it goes on");
 
         job.most_waiting = 3;
+        let (_whole, complete) = watch::channel(Progress::Complete);
+        assert!(!job.room_while(&complete, settled()).await);
         let began = Instant::now();
         assert!(job.room_while(&terminal, settled()).await);
         assert_eq!(began.elapsed(), ADOPTED_WITHIN, "the tab still settles");
