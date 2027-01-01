@@ -13,7 +13,7 @@ use clast_browser_engine::{
 use tokio::sync::{mpsc, oneshot, watch};
 
 /// How many questions of one tab may be open. A Chromium download runs while
-/// its question waits, so a page could otherwise fill the disk.
+/// its question waits, and a small one also on a nearly full disk.
 const MAX_OPEN: usize = 4;
 
 /// One question of a page, open until [`FileAnswers::answer`] or
@@ -37,6 +37,9 @@ pub enum FileEvent {
     /// The download of this request is where the answer put it, or it failed,
     /// also before an answer.
     Saved(u64, bool),
+    /// The download of this request ended before an answer, as it would have
+    /// filled the disk.
+    NoSpace(u64),
 }
 
 /// The window's end of the open questions.
@@ -221,8 +224,10 @@ impl Desk {
         });
     }
 
-    /// An agent put files in an input of `tab`, so the question that its
-    /// click on it opened is over. One the person opened stays.
+    /// An agent put files in an input of `tab`, and the engine does not say in
+    /// which, so the question that its click opened is over. One the person
+    /// opened stays.
+    #[cfg(target_os = "macos")]
     pub(crate) fn uploaded(&self, context: u64, tab: &TabId) {
         self.end(&mut self.state(), |asked| {
             let its = asked.by_agent && asked.want == FileActivity::FilePicker;
@@ -353,6 +358,26 @@ impl AppRequests for Sink {
         }
     }
 
+    fn no_space(&self, request: u64) {
+        let mut state = self.desk.state();
+        let asked = state.open.get(&request);
+        if asked.is_some_and(|asked| asked.answer.is_some()) {
+            state.open.remove(&request);
+            self.desk.tell(FileEvent::NoSpace(request));
+        }
+    }
+
+    /// The question is over if an agent's click opened it. One the person
+    /// opened stays.
+    fn uploaded(&self, request: u64) {
+        let mut state = self.desk.state();
+        let asked = state.open.get(&request);
+        if asked.is_some_and(|asked| asked.by_agent && asked.answer.is_some()) {
+            state.open.remove(&request);
+            self.desk.tell(FileEvent::Ended(request));
+        }
+    }
+
     fn person_acts(&self, tab: &TabId) {
         self.desk.acts(self.context, tab, false);
     }
@@ -373,7 +398,7 @@ impl AppRequests for Sink {
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
-    use crate::personal::{DriveInput, Personal};
+    use crate::personal::{DriveInput, Personal, PersonalContext};
     use clast_browser_engine::Context as _;
     use clast_browser_sdk::SecretValue;
     use std::path::Path;
@@ -398,6 +423,7 @@ mod tests {
     /// A click on `/fills` writes the link into a new blank tab, and one on
     /// `/opens` opens a tab that closes itself soon after its link is used.
     /// `/goes?ORIGIN` links to a page there that downloads as soon as it shows.
+    /// `/inputs` has three file inputs.
     async fn site() -> (String, Arc<Notify>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
@@ -430,6 +456,10 @@ mod tests {
                         } else if let Some(there) = request.strip_prefix("GET /goes?") {
                             let there = there.split(' ').next().unwrap();
                             body = opens(format!("window.open('{there}/auto')"));
+                        } else if request.starts_with("GET /inputs ") {
+                            body = ["a", "b", "c"].map(|id| format!(
+                                "<input type=file id={id} onchange='document.title=this.id+this.files[0].name' oncancel='document.title=this.id+0'>"
+                            )).concat();
                         } else if request.starts_with("GET /auto ") {
                             body = "<title>auto</title><script>location='/report'</script>".into();
                         } else if request.starts_with("GET /opens ") {
@@ -496,9 +526,19 @@ mod tests {
         }
     }
 
-    async fn click_as_agent(context: &crate::personal::PersonalContext, tab: &TabId) {
-        let input = context.0.locate(tab, "input").await.unwrap().unwrap();
+    async fn click_as_agent(context: &PersonalContext, tab: &TabId, input: &str) {
+        let input = context.0.locate(tab, input).await.unwrap().unwrap();
         context.0.click(tab, &input.r#ref).await.unwrap();
+    }
+
+    async fn upload_as_agent(context: &PersonalContext, tab: &TabId, input: &str, name: &str) {
+        let input = context.0.locate(tab, input).await.unwrap().unwrap();
+        let file = clast_browser_engine::UploadFile {
+            name: name.into(),
+            mime: "text/plain".into(),
+            bytes: b"text".to_vec().into(),
+        };
+        context.0.upload(tab, &input.r#ref, &[file]).await.unwrap();
     }
 
     async fn title(browser: &Personal, tab: &TabId, wanted: &str) {
@@ -712,17 +752,10 @@ mod tests {
 
         // An agent's upload is an answer too, and no cancel follows it.
         context.acts(&tab, true);
-        click_as_agent(&context, &tab).await;
+        click_as_agent(&context, &tab, "input").await;
         let request = asked(&mut events).await;
         assert!(request.by_agent);
-        let input = context.0.locate(&tab, "input").await.unwrap().unwrap();
-        let file = clast_browser_engine::UploadFile {
-            name: "three.txt".into(),
-            mime: "text/plain".into(),
-            bytes: b"three".to_vec().into(),
-        };
-        context.0.upload(&tab, &input.r#ref, &[file]).await.unwrap();
-        context.uploaded(&tab);
+        upload_as_agent(&context, &tab, "input", "three.txt").await;
         assert_eq!(next(&mut events).await, FileEvent::Ended(request.id));
         tokio::time::sleep(Duration::from_millis(300)).await;
         title(&browser, &tab, "three.txt").await;
@@ -737,6 +770,91 @@ mod tests {
             .unwrap();
         assert_eq!(next(&mut events).await, FileEvent::Ended(request.id));
         assert!(!answers.answer(request.id, AppAnswer::Refuse));
+        browser.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn an_agents_upload_ends_only_the_question_of_its_input() {
+        let (state, folder) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (origin, _rest) = site().await;
+        let mut browser = Personal::new(state.path().into());
+        let (answers, mut events) = browser.answer_files();
+        let tab = browser.open().await.unwrap();
+        let context = browser.context_for(&tab).unwrap().clone();
+        let page = format!("{origin}/inputs");
+        context.navigate(&tab, &page).await.unwrap();
+        context.acts(&tab, true);
+        click_as_agent(&context, &tab, "#a").await;
+        let first = asked(&mut events).await;
+        click_as_agent(&context, &tab, "#b").await;
+        let second = asked(&mut events).await;
+
+        upload_as_agent(&context, &tab, "#c", "c.txt").await;
+        title(&browser, &tab, "cc.txt").await;
+        upload_as_agent(&context, &tab, "#a", "a.txt").await;
+        assert_eq!(next(&mut events).await, FileEvent::Ended(first.id));
+        title(&browser, &tab, "aa.txt").await;
+
+        let path = folder.path().join("b.txt");
+        std::fs::write(&path, "b").unwrap();
+        let paths = vec![SecretValue(path.to_str().unwrap().into())];
+        assert!(answers.answer(second.id, AppAnswer::Files { paths }));
+        title(&browser, &tab, "bb.txt").await;
+
+        // One the person opened stays, also for an upload to its own input.
+        context.acts(&tab, false);
+        click_as_agent(&context, &tab, "#a").await;
+        let third = asked(&mut events).await;
+        assert!(!third.by_agent);
+        upload_as_agent(&context, &tab, "#a", "d.txt").await;
+        title(&browser, &tab, "ad.txt").await;
+        assert!(answers.answer(third.id, AppAnswer::Refuse));
+        assert!(events.try_recv().is_err());
+        browser.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_download_without_an_answer_stops_before_it_fills_the_disk() {
+        let (state, folder) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (origin, rest) = site().await;
+        let mut browser = Personal::new(state.path().into());
+        let (answers, mut events) = browser.answer_files();
+        let tab = browser.open().await.unwrap();
+        let context = browser.context_for(&tab).unwrap().clone();
+        context.navigate(&tab, &origin).await.unwrap();
+        context.set_view(&tab, [800., 600.], 1.).await.unwrap();
+        let staged = || {
+            let staging = state.path().join("personal-chromium/download-staging");
+            let contexts = files_in(&staging).into_iter();
+            contexts
+                .flat_map(|context| files_in(&staging.join(context)))
+                .collect::<Vec<_>>()
+        };
+
+        context.0.keep_free(u64::MAX, 1024);
+        click(&browser, &tab, 40.).await;
+        let request = asked(&mut events).await;
+        assert_eq!(next(&mut events).await, FileEvent::NoSpace(request.id));
+        let file = folder.path().join("report.bin");
+        assert!(!answers.answer(request.id, save(&file)), "it is over");
+        for _ in 0..200 {
+            if staged().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(staged(), [""; 0]);
+
+        // A small one fits, and one with a yes goes on whatever it takes.
+        context.0.keep_free(u64::MAX, 1 << 20);
+        click(&browser, &tab, 40.).await;
+        let request = asked(&mut events).await;
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert!(answers.answer(request.id, save(&file)));
+        rest.notify_waiters();
+        rest.notify_one();
+        assert_eq!(next(&mut events).await, FileEvent::Saved(request.id, true));
+        assert_eq!(std::fs::read(&file).unwrap(), REPORT);
         browser.shutdown().await;
     }
 

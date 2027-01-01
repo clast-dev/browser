@@ -1,6 +1,6 @@
 //! Chromium stages downloads by GUID and intercepts file inputs per CDP session.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -11,6 +11,7 @@ use clast_browser_engine::{
     TabId,
 };
 use clast_browser_os::downloads::{self, Saves, Staging};
+use clast_browser_os::files::free_space;
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
@@ -19,6 +20,8 @@ use tokio::time::Instant;
 use crate::cdp::{Cdp, Event};
 
 const RECENT_DOWNLOADS: usize = 256;
+/// How often a download that waits for its answer looks at the disk.
+const LOOK_AT_DISK: Duration = Duration::from_millis(250);
 /// How long a new tab that shows a page may take to become a tab here.
 const ADOPTED_WITHIN: Duration = Duration::from_secs(2);
 /// The pauses between the looks for unreported downloads once a document has
@@ -40,6 +43,30 @@ pub(super) fn intercept_picker() -> (&'static str, Value) {
     )
 }
 
+/// What the downloads that wait for an answer leave of the disk.
+#[derive(Clone, Copy)]
+pub(super) struct Keep {
+    /// With less than this free, such a download stops once it is not small.
+    pub(super) reserve: u64,
+    /// How large a small one is. This much always stays free.
+    pub(super) small: u64,
+}
+
+impl Default for Keep {
+    fn default() -> Self {
+        Self {
+            reserve: 2 << 30,
+            small: 16 << 20,
+        }
+    }
+}
+
+impl Keep {
+    fn stops(self, size: u64, free: u64) -> bool {
+        free < self.reserve && (size > self.small || free < self.small)
+    }
+}
+
 pub(super) struct Files {
     roots: Arc<Mutex<HashMap<String, Root>>>,
     links: Links,
@@ -48,6 +75,8 @@ pub(super) struct Files {
     open: Arc<AtomicBool>,
     active: Arc<AtomicUsize>,
     closes: Arc<AtomicBool>,
+    keep: Arc<Mutex<Keep>>,
+    uploads: mpsc::UnboundedSender<InputKey>,
     // Dropping the context ends the receiver in the actor.
     _lifetime: watch::Sender<()>,
 }
@@ -55,6 +84,9 @@ pub(super) struct Files {
 /// The targets that a click on a link opened with no opener, each with the
 /// number of that click ([`crate::cdp::LINK_OPENS`]).
 type Links = Arc<Mutex<HashMap<String, u64>>>;
+
+/// A file input: the session of its frame, and its backend node id.
+type InputKey = (String, u64);
 
 #[derive(Clone)]
 struct Root {
@@ -109,6 +141,8 @@ impl Files {
         let open = Arc::new(AtomicBool::new(true));
         let active = Arc::default();
         let closes = Arc::default();
+        let keep = Arc::default();
+        let (uploads, uploaded) = mpsc::unbounded_channel();
         let (ready, setup) = watch::channel(false);
         let (lifetime, ending) = watch::channel(());
         let events = cdp.subscribe_files();
@@ -125,16 +159,17 @@ impl Files {
             clicked: HashMap::new(),
             seen: VecDeque::new(),
             downloads: HashMap::new(),
-            pickers: HashSet::new(),
+            pickers: HashMap::new(),
             staging: None,
             looks: 0,
             next_look: None,
             open: open.clone(),
             active: Arc::clone(&active),
             closes: Arc::clone(&closes),
+            keep: Arc::clone(&keep),
             work: JoinSet::new(),
         };
-        tokio::spawn(actor.run(events, ending, ready));
+        tokio::spawn(actor.run(events, uploaded, ending, ready));
         Self {
             roots,
             links,
@@ -143,6 +178,8 @@ impl Files {
             open,
             active,
             closes,
+            keep,
+            uploads,
             _lifetime: lifetime,
         }
     }
@@ -200,6 +237,15 @@ impl Files {
         self.closes.store(true, Ordering::Release);
     }
 
+    pub(super) fn keep_free(&self, keep: Keep) {
+        *lock(&self.keep) = keep;
+    }
+
+    /// An agent put files in this input.
+    pub(super) fn uploaded(&self, session: &str, node: u64) {
+        let _ = self.uploads.send((session.to_owned(), node));
+    }
+
     pub(super) fn close_tab(&self, tab: &TabId) {
         self.apps.cancel(Some(tab));
     }
@@ -233,7 +279,8 @@ struct Actor {
     clicked: HashMap<u64, Source>,
     seen: VecDeque<String>,
     downloads: HashMap<String, watch::Sender<Progress>>,
-    pickers: HashSet<(String, u64)>,
+    /// The open ones, each to hear when an agent puts files in its input.
+    pickers: HashMap<InputKey, watch::Sender<bool>>,
     staging: Option<Arc<Staging>>,
     /// How many of [`LOOKS`] have been set, and when the last of them is due.
     looks: usize,
@@ -242,12 +289,13 @@ struct Actor {
     active: Arc<AtomicUsize>,
     /// Whether a tab that only downloads closes.
     closes: Arc<AtomicBool>,
+    keep: Arc<Mutex<Keep>>,
     work: JoinSet<Job>,
 }
 
 enum Job {
     Download(String),
-    Picker((String, u64)),
+    Picker(InputKey),
     /// Downloads with a file here. Any event about them has arrived.
     Found(Vec<String>),
 }
@@ -263,6 +311,7 @@ impl Actor {
     async fn run(
         mut self,
         mut events: mpsc::Receiver<Event>,
+        mut uploads: mpsc::UnboundedReceiver<InputKey>,
         mut ending: watch::Receiver<()>,
         ready: watch::Sender<bool>,
     ) {
@@ -321,6 +370,16 @@ impl Actor {
                             self.stop_unreported(&guids);
                         }
                         Err(_) => break,
+                    }
+                }
+                Some(input) = uploads.recv() => {
+                    // The click that opened its picker came before the files.
+                    for _ in 0..events.len() {
+                        let Ok(event) = events.try_recv() else { break };
+                        self.event(event, state == AppState::Attached, allowed);
+                    }
+                    if let Some(picker) = self.pickers.get(&input) {
+                        picker.send_replace(true);
                     }
                 }
                 // Ahead of the events, as a busy page would put it off.
@@ -686,7 +745,9 @@ impl Actor {
             return;
         };
         let key = (session.to_owned(), node);
-        if self.pickers.insert(key.clone()) {
+        if !self.pickers.contains_key(&key) {
+            let (picker, uploaded) = watch::channel(false);
+            self.pickers.insert(key.clone(), picker);
             if self.frame(frame).is_none_or(|doc| doc.session != session) {
                 self.document(frame, session, source);
             }
@@ -700,7 +761,10 @@ impl Actor {
             );
             let moment = apps.moment(&source.tab);
             self.work.spawn(async move {
-                choose(cdp, apps, moment, source, document, &key, &frame, multiple).await;
+                choose(
+                    cdp, apps, moment, source, document, uploaded, &key, &frame, multiple,
+                )
+                .await;
                 Job::Picker(key)
             });
         }
@@ -778,6 +842,7 @@ impl Actor {
             staging: staging.clone(),
             saves: self.saves.clone(),
             guid: guid.to_owned(),
+            keep: *lock(&self.keep),
             running: true,
         };
         if asked.is_none() && !(asks && tab.is_some()) {
@@ -804,7 +869,7 @@ impl Actor {
                 None => asked,
             };
             if let Some(mut answer) = asked
-                && let Some(outcome) = job.finish(&mut answer, terminal, open).await
+                && let Some(outcome) = job.finish(&*apps, &mut answer, terminal, open).await
             {
                 let request = Some(answer.request());
                 apps.report(&from.tab, FileActivity::Download, outcome, request);
@@ -930,12 +995,28 @@ struct Transfer {
     staging: Arc<Staging>,
     saves: Arc<Saves>,
     guid: String,
+    keep: Keep,
     running: bool,
 }
 
 impl Transfer {
+    /// Returns once the download has to stop to leave room on the disk.
+    async fn crowds(&self) {
+        loop {
+            tokio::time::sleep(LOOK_AT_DISK).await;
+            // A whole file takes no more.
+            let Some(size) = self.staging.part_size(&self.guid) else {
+                continue;
+            };
+            if free_space(self.staging.path()).is_ok_and(|free| self.keep.stops(size, free)) {
+                return;
+            }
+        }
+    }
+
     async fn finish(
         mut self,
+        apps: &dyn AppRequests,
         answer: &mut AppDecision,
         mut progress: watch::Receiver<Progress>,
         open: Arc<AtomicBool>,
@@ -944,6 +1025,10 @@ impl Transfer {
             biased;
             given = answer.wait() => Some(given),
             _ = progress.wait_for(|p| *p == Progress::Failed) => None,
+            () = self.crowds() => {
+                apps.no_space(answer.request());
+                None
+            }
         };
         let Some(answer) = settled else {
             // Not if the request just ended another way, as the agent knows
@@ -1009,7 +1094,8 @@ async fn choose(
     moment: Moment,
     source: Source,
     mut document: watch::Receiver<()>,
-    (session, node): &(String, u64),
+    mut uploaded: watch::Receiver<bool>,
+    (session, node): &InputKey,
     frame: &str,
     multiple: bool,
 ) {
@@ -1053,7 +1139,14 @@ async fn choose(
             None
         };
         let answer = match &mut pending {
-            Some(pending) => pending.wait().await,
+            Some(pending) => tokio::select! {
+                biased;
+                answer = pending.wait() => answer,
+                true = async { uploaded.wait_for(|uploaded| *uploaded).await.is_ok() } => {
+                    apps.uploaded(pending.request());
+                    pending.wait().await
+                }
+            },
             None => None,
         };
         if let Some(AppAnswer::Files { paths }) = answer {
@@ -1071,7 +1164,7 @@ async fn choose(
             }
             refuse(pending.as_ref().map(AppDecision::request));
         }
-        let uploaded = apps.moment(&source.tab).uploads != moment.uploads;
+        let uploaded = *uploaded.borrow() || apps.moment(&source.tab).uploads != moment.uploads;
         input.cancel(uploaded).await;
     };
     let interrupted = tokio::select! {
@@ -1228,13 +1321,14 @@ mod tests {
             clicked: HashMap::new(),
             seen: VecDeque::new(),
             downloads: HashMap::new(),
-            pickers: HashSet::new(),
+            pickers: HashMap::new(),
             staging: None,
             looks: 0,
             next_look: None,
             open: Arc::new(AtomicBool::new(true)),
             active: Arc::default(),
             closes: Arc::default(),
+            keep: Arc::default(),
             work: JoinSet::new(),
         };
         let root = |frame: &str, tab: &str, shown| Root {
@@ -1269,6 +1363,16 @@ mod tests {
     fn target(actor: &mut Actor, method: &str) {
         let info = json!({ "targetId": "B", "openerId": "A", "browserContextId": "context" });
         send(actor, None, method, json!({ "targetInfo": info }));
+    }
+
+    #[test]
+    fn a_nearly_full_disk_takes_only_small_files() {
+        let (small, large) = (1 << 10, 1 << 30);
+        let keep = Keep::default();
+        assert!(!keep.stops(large, keep.reserve));
+        assert!(keep.stops(large, keep.reserve - 1));
+        assert!(!keep.stops(small, keep.reserve - 1));
+        assert!(keep.stops(small, keep.small - 1));
     }
 
     const GUID: &str = "00000000-0000-0000-0000-000000000000";
@@ -1425,7 +1529,12 @@ mod tests {
         });
         let (_events, events) = mpsc::channel(1);
         let (_lifetime, ending) = watch::channel(());
-        tokio::spawn(actor.run(events, ending, watch::channel(false).0));
+        tokio::spawn(actor.run(
+            events,
+            mpsc::unbounded_channel().1,
+            ending,
+            watch::channel(false).0,
+        ));
         let mut told = async || {
             let sent = tokio::time::timeout(Duration::from_secs(1), sent.recv()).await;
             sent.ok()

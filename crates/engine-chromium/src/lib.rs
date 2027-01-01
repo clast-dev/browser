@@ -3614,7 +3614,12 @@ impl Shared {
         match reply.get("error").and_then(Value::as_str) {
             Some("detached") => Err(EngineError::StaleRef(r.to_owned())),
             Some(why) => Err(EngineError::NotInteractable(r.to_owned(), why.into())),
-            None => Ok(()),
+            None => {
+                if let (Some(files), Ok(node)) = (self.files.get(), element.node.try_into()) {
+                    files.uploaded(element.session(tab), node);
+                }
+                Ok(())
+            }
         }
     }
 
@@ -6203,6 +6208,16 @@ impl ChromiumContext {
     pub fn close_download_tabs(&self) {
         if let Some(files) = self.files.get() {
             files.close_download_tabs();
+        }
+    }
+
+    /// Other limits than the usual ones for a download that waits for its
+    /// answer: below `reserve` free bytes it stops once it has more than
+    /// `small`. For tests, after [`Context::set_app_requests`].
+    #[doc(hidden)]
+    pub fn keep_free(&self, reserve: u64, small: u64) {
+        if let Some(files) = self.files.get() {
+            files.keep_free(file_activity::Keep { reserve, small });
         }
     }
 

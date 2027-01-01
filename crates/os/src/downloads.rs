@@ -75,6 +75,12 @@ impl Staging {
     pub fn in_progress(&self, guid: &str) -> bool {
         self.path().join(format!("{guid}.crdownload")).is_file()
     }
+
+    /// How much of an unfinished download is here.
+    pub fn part_size(&self, guid: &str) -> Option<u64> {
+        let part = self.path().join(format!("{guid}.crdownload"));
+        Some(part.metadata().ok()?.len())
+    }
 }
 
 /// The saves of one browser process. The service ends without waiting for
@@ -250,6 +256,13 @@ fn copy_download(
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn the_disk_tells_its_free_space() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(crate::files::free_space(dir.path()).unwrap() > 0);
+        assert!(crate::files::free_space(&dir.path().join("none")).is_err());
+    }
 
     #[test]
     fn staging_removes_what_an_ended_process_left_and_nothing_else() {

@@ -2718,6 +2718,7 @@ impl Render for Shell {
         if self.home_visible() {
             self.sync_home(cx);
         }
+        self.time_saved(cx);
         if self.lights_size != theme::interface_size() {
             self.lights_size = theme::interface_size();
             let center = theme::ui(toolbar::HEIGHT / 2.);

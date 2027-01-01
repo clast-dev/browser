@@ -68,10 +68,15 @@ while the question waits, in a private folder that is emptied afterwards.
 - The question stays when the page goes on to another one. A file picker ends
   with its page, and both end with the tab.
 - A download you said yes to goes on when you close the tab, also the last
-  one. It stops when you close the window or quit the app.
+  one. Without another page to show it, a bar on the home screen says how it
+  went. It stops when you close the window or quit the app.
+- A download that waits for your answer leaves 2 GB of the disk free. With less
+  than that it stops once it has more than 16 MB, and the line says why. After
+  **Save** it has no such limit.
 - A tab can have four open questions. More are refused.
 - An agent that has the tab cannot answer for you and is not told how you
-  answered. It can upload files itself, which takes the question away.
+  answered. It can upload files itself, which takes the question of that input
+  away.
 - A new tab that turns out to be a download only closes, and the tab whose
   page opened it asks.
 - Choosing a folder is not supported yet. The page gets a cancel.
@@ -94,6 +99,8 @@ differences:
 - A page that asks for a file opens the system's panel only after you took the
   tab with a click. When an agent's click asked, the agent can still upload a
   file itself, which takes the question away.
+- A download that stops to leave room on the disk takes its question away
+  without a word. The agent is told that it failed.
 - The agent is told whether a download was saved or refused, and that you
   refused a file. It never learns the path.
 
