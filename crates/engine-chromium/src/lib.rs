@@ -6216,18 +6216,13 @@ impl ChromiumContext {
         }
     }
 
-    /// Other limits than the usual ones for a download that waits for its
-    /// answer: below `reserve` free bytes it stops once it has more than
-    /// `small`. For tests, after [`Context::set_app_requests`].
+    /// A download that waits for its answer stops once it has more than `most`
+    /// bytes, whatever the disk has left. For tests, after
+    /// [`Context::set_app_requests`].
     #[doc(hidden)]
-    pub fn keep_free(&self, reserve: u64, small: u64) {
+    pub fn limit_waiting_downloads(&self, most: u64) {
         if let Some(files) = self.files.get() {
-            let least = 0;
-            files.keep_free(file_activity::Keep {
-                reserve,
-                small,
-                least,
-            });
+            files.limit_waiting(most);
         }
     }
 

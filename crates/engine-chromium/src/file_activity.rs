@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -21,7 +21,9 @@ use crate::cdp::{Cdp, Event};
 
 const RECENT_DOWNLOADS: usize = 256;
 /// How often a download that waits for its answer looks at the disk.
-const LOOK_AT_DISK: Duration = Duration::from_millis(250);
+const LOOK_AT_DISK: Duration = Duration::from_millis(100);
+/// With less than this free on the disk, such a download has a limit.
+const RESERVE: u64 = 2 << 30;
 /// How long a new tab that shows a page may take to become a tab here.
 const ADOPTED_WITHIN: Duration = Duration::from_secs(2);
 /// The pauses between the looks for unreported downloads once a document has
@@ -43,31 +45,12 @@ pub(super) fn intercept_picker() -> (&'static str, Value) {
     )
 }
 
-/// What the downloads that wait for an answer leave of the disk.
-#[derive(Clone, Copy)]
-pub(super) struct Keep {
-    /// With less than this free, such a download stops once it has more than
-    /// `small`.
-    pub(super) reserve: u64,
-    pub(super) small: u64,
-    /// With less than this free, none goes on. A fast one writes about as
-    /// much between two looks at the disk.
-    pub(super) least: u64,
-}
-
-impl Default for Keep {
-    fn default() -> Self {
-        Self {
-            reserve: 2 << 30,
-            small: 16 << 20,
-            least: 256 << 20,
-        }
-    }
-}
-
-impl Keep {
-    fn stops(self, size: u64, free: u64) -> bool {
-        free < self.reserve && (size > self.small || free < self.least)
+/// How much a download that waits for its answer may take of a disk with this
+/// much left. Several share the rest, so they never fill it.
+fn most_waiting(free: u64) -> u64 {
+    match free < RESERVE {
+        true => free / 4,
+        false => u64::MAX,
     }
 }
 
@@ -79,7 +62,7 @@ pub(super) struct Files {
     open: Arc<AtomicBool>,
     active: Arc<AtomicUsize>,
     closes: Arc<AtomicBool>,
-    keep: Arc<Mutex<Keep>>,
+    most_waiting: Arc<AtomicU64>,
     events: mpsc::WeakSender<Event>,
     // Dropping the context ends the receiver in the actor.
     _lifetime: watch::Sender<()>,
@@ -160,7 +143,7 @@ impl Files {
         let open = Arc::new(AtomicBool::new(true));
         let active = Arc::default();
         let closes = Arc::default();
-        let keep = Arc::default();
+        let most_waiting = Arc::new(AtomicU64::new(u64::MAX));
         let (ready, setup) = watch::channel(false);
         let (lifetime, ending) = watch::channel(());
         let (own, events) = cdp.subscribe_files();
@@ -184,7 +167,7 @@ impl Files {
             open: open.clone(),
             active: Arc::clone(&active),
             closes: Arc::clone(&closes),
-            keep: Arc::clone(&keep),
+            most_waiting: Arc::clone(&most_waiting),
             work: JoinSet::new(),
         };
         tokio::spawn(actor.run(events, ending, ready));
@@ -196,7 +179,7 @@ impl Files {
             open,
             active,
             closes,
-            keep,
+            most_waiting,
             events: own,
             _lifetime: lifetime,
         }
@@ -255,8 +238,8 @@ impl Files {
         self.closes.store(true, Ordering::Release);
     }
 
-    pub(super) fn keep_free(&self, keep: Keep) {
-        *lock(&self.keep) = keep;
+    pub(super) fn limit_waiting(&self, most: u64) {
+        self.most_waiting.store(most, Ordering::Release);
     }
 
     /// Says [`UPLOADING`] or [`UPLOADED`] of an input.
@@ -313,7 +296,8 @@ struct Actor {
     active: Arc<AtomicUsize>,
     /// Whether a tab that only downloads closes.
     closes: Arc<AtomicBool>,
-    keep: Arc<Mutex<Keep>>,
+    /// A lower limit than [`most_waiting`], for tests.
+    most_waiting: Arc<AtomicU64>,
     work: JoinSet<Job>,
 }
 
@@ -874,7 +858,7 @@ impl Actor {
             staging: staging.clone(),
             saves: self.saves.clone(),
             guid: guid.to_owned(),
-            keep: *lock(&self.keep),
+            most_waiting: self.most_waiting.load(Ordering::Acquire),
             running: true,
         };
         if asked.is_none() && !(asks && tab.is_some()) {
@@ -1027,7 +1011,7 @@ struct Transfer {
     staging: Arc<Staging>,
     saves: Arc<Saves>,
     guid: String,
-    keep: Keep,
+    most_waiting: u64,
     running: bool,
 }
 
@@ -1041,8 +1025,14 @@ impl Transfer {
             if *progress.borrow() != Progress::Running {
                 continue;
             }
-            let size = self.staging.part_size(&self.guid).unwrap_or(0);
-            if free_space(self.staging.path()).is_ok_and(|free| self.keep.stops(size, free)) {
+            // A volume that hangs must not hold up the other tabs.
+            let (staging, guid) = (self.staging.clone(), self.guid.clone());
+            let look = tokio::task::spawn_blocking(move || {
+                Some((staging.part_size(&guid)?, free_space(staging.path()).ok()?))
+            });
+            if let Ok(Some((size, free))) = look.await
+                && size > most_waiting(free).min(self.most_waiting)
+            {
                 return;
             }
         }
@@ -1397,7 +1387,7 @@ mod tests {
             open: Arc::new(AtomicBool::new(true)),
             active: Arc::default(),
             closes: Arc::default(),
-            keep: Arc::default(),
+            most_waiting: Arc::new(AtomicU64::new(u64::MAX)),
             work: JoinSet::new(),
         };
         let root = |frame: &str, tab: &str, shown| Root {
@@ -1435,13 +1425,17 @@ mod tests {
     }
 
     #[test]
-    fn a_nearly_full_disk_takes_only_small_files() {
-        let (small, large) = (1 << 10, 1 << 30);
-        let keep = Keep::default();
-        assert!(!keep.stops(large, keep.reserve));
-        assert!(keep.stops(large, keep.reserve - 1));
-        assert!(!keep.stops(small, keep.least));
-        assert!(keep.stops(small, keep.least - 1));
+    fn waiting_downloads_never_fill_the_disk() {
+        assert_eq!(most_waiting(RESERVE), u64::MAX);
+        assert!(most_waiting(200 << 20) > 100 << 10, "a small file fits");
+        for start in [RESERVE - 1, 200 << 20] {
+            let mut free = start;
+            // Each of many takes all it may.
+            for _ in 0..16 {
+                free -= most_waiting(free);
+            }
+            assert!(free > start / 128);
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -1454,19 +1448,17 @@ mod tests {
             staging: Arc::new(Staging::new(profile.path()).unwrap()),
             saves: Arc::default(),
             guid: GUID.into(),
-            keep: Keep {
-                reserve: 0,
-                small: 0,
-                least: 0,
-            },
+            most_waiting: u64::MAX,
             running: true,
         };
+        let part = job.staging.path().join(format!("{GUID}.crdownload"));
+        std::fs::write(part, "part").unwrap();
         let (_progress, terminal) = watch::channel(Progress::Running);
         let settled = || tokio::time::sleep(ADOPTED_WITHIN);
         assert!(!job.room_while(&terminal, settled()).await);
         assert!(sent.try_recv().is_err(), "it goes on");
 
-        (job.keep.reserve, job.keep.least) = (u64::MAX, u64::MAX);
+        job.most_waiting = 3;
         let began = Instant::now();
         assert!(job.room_while(&terminal, settled()).await);
         assert_eq!(began.elapsed(), ADOPTED_WITHIN, "the tab still settles");

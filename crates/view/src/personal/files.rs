@@ -13,7 +13,7 @@ use clast_browser_engine::{
 use tokio::sync::{mpsc, oneshot, watch};
 
 /// How many questions of one tab may be open. A Chromium download runs while
-/// its question waits, and a small one also on a nearly full disk.
+/// its question waits, also on a nearly full disk while it is small.
 const MAX_OPEN: usize = 4;
 
 /// One question of a page, open until [`FileAnswers::answer`] or
@@ -856,7 +856,7 @@ mod tests {
                 .collect::<Vec<_>>()
         };
 
-        context.0.keep_free(u64::MAX, 1024);
+        context.0.limit_waiting_downloads(1024);
         click(&browser, &tab, 40.).await;
         let request = asked(&mut events).await;
         assert_eq!(next(&mut events).await, FileEvent::NoSpace(request.id));
@@ -870,8 +870,8 @@ mod tests {
         }
         assert_eq!(staged(), [""; 0]);
 
-        // A small one fits, and one with a yes goes on whatever it takes.
-        context.0.keep_free(u64::MAX, 1 << 20);
+        // What it has so far fits, and with a yes it goes on past the limit.
+        context.0.limit_waiting_downloads(6000);
         click(&browser, &tab, 40.).await;
         let request = asked(&mut events).await;
         tokio::time::sleep(Duration::from_millis(600)).await;

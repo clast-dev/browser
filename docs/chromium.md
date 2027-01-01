@@ -70,9 +70,9 @@ while the question waits, in a private folder that is emptied afterwards.
 - A download you said yes to goes on when you close the tab, also the last
   one. Without another page to show it, a bar on the home screen says how it
   went. It stops when you close the window or quit the app.
-- A download that waits for your answer leaves 2 GB of the disk free. With less
-  than that it stops once it has more than 16 MB, and with less than 256 MB at
-  once. The line says why. After **Save** it has no such limit.
+- With less than 2 GB free on the disk, a download that waits for your answer
+  stops once it takes more than a quarter of what is left. The line says why.
+  After **Save** it has no such limit.
 - A tab can have four open questions. More are refused.
 - An agent that has the tab cannot answer for you and is not told how you
   answered. It can upload files itself, which takes the question of that input
