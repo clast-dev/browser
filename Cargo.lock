@@ -1314,6 +1314,7 @@ dependencies = [
  "ureq",
  "url",
  "windows-sys 0.61.2",
+ "zbus 6.12.0",
 ]
 
 [[package]]
