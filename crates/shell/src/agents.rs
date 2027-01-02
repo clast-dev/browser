@@ -106,8 +106,8 @@ impl Agent {
 
     fn remove_args(self) -> &'static [&'static str] {
         match self {
-            // No scope: the CLI removes the entry from whichever scope
-            // `mcp get` found it in (user, local or project).
+            // No scope: the CLI finds the one that has the entry (user,
+            // local or project), and refuses while several have one.
             Agent::Claude | Agent::Codex | Agent::Antigravity => &["mcp", "remove", SERVER],
         }
     }
@@ -346,6 +346,9 @@ pub struct Entry {
     pub env: Vec<String>,
     /// Turned off in the agent's config (Codex's `enabled = false`).
     pub disabled: bool,
+    /// Where Claude Code keeps it: `local`, `project` or `user`. Of several,
+    /// `mcp get` shows only the one that counts.
+    pub scope: Option<String>,
 }
 
 impl Entry {
@@ -512,15 +515,21 @@ pub fn update(env: &Env, retry: Option<Agent>) -> Vec<(Agent, Result<String, Str
     let stale: Vec<_> = stale.collect();
     stale
         .into_iter()
-        .map(|(agent, action)| (agent, update_one(agent, action, env).map(|()| id.clone())))
+        .map(|(agent, action)| {
+            // Only Retry replaces entries in several scopes: those behind
+            // the first can be the person's own.
+            let every_scope = retry == Some(agent);
+            let updated = update_one(agent, action, env, every_scope);
+            (agent, updated.map(|()| id.clone()))
+        })
         .collect()
 }
 
-fn update_one(agent: Agent, action: Action, env: &Env) -> Result<(), String> {
+fn update_one(agent: Agent, action: Action, env: &Env, every_scope: bool) -> Result<(), String> {
     if !env.links_bundled() {
         env.point_link()?;
     }
-    act(agent, action, env)?;
+    act_in(agent, action, env, every_scope)?;
     match report(agent, env).status {
         Status::Current => Ok(()),
         Status::NeedsFix(problems) => Err(describe(&problems)),
@@ -536,15 +545,17 @@ pub fn describe(problems: &[Problem]) -> String {
 
 fn status(agent: Agent, env: &Env) -> Status {
     match entry(agent, env) {
-        Ok(mut entry) => {
-            // `clast-browser` on `PATH`, as the README registers it.
-            if entry.command == SERVER && env.finds_link() {
-                entry.command = env.link.display().to_string();
-            }
-            with_link(judge(&entry, &env.link), env)
-        }
+        Ok(entry) => entry_status(entry, env),
         Err(status) => status,
     }
+}
+
+fn entry_status(mut entry: Entry, env: &Env) -> Status {
+    // `clast-browser` on `PATH`, as the README registers it.
+    if entry.command == SERVER && env.finds_link() {
+        entry.command = env.link.display().to_string();
+    }
+    with_link(judge(&entry, &env.link), env)
 }
 
 /// The agent's entry, or the status of an agent without a readable one.
@@ -559,13 +570,17 @@ fn entry(agent: Agent, env: &Env) -> Result<Entry, Status> {
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     if !out.status.success() {
-        return Err(
-            if stdout.contains("No MCP server named") || stderr.contains("No MCP server named") {
-                Status::NotRegistered
-            } else {
-                Status::Unknown(first_line(&stderr).unwrap_or("the CLI failed").to_owned())
-            },
-        );
+        // "No MCP server named …"; Claude Code 2.1.29: "No MCP server found
+        // with name: …".
+        let none = |line: &str| {
+            let mut names = line.split(|c: char| !c.is_alphanumeric() && c != '-' && c != '_');
+            line.contains("No MCP server") && names.any(|name| name == SERVER)
+        };
+        return Err(if stdout.lines().chain(stderr.lines()).any(none) {
+            Status::NotRegistered
+        } else {
+            Status::Unknown(first_line(&stderr).unwrap_or("the CLI failed").to_owned())
+        });
     }
     agent.parse(&stdout).ok_or_else(|| {
         Status::Unknown(format!(
@@ -636,6 +651,21 @@ fn first_line(text: &str) -> Option<&str> {
     text.lines().map(str::trim).find(|line| !line.is_empty())
 }
 
+/// Why a CLI failed: its first line, with the list that line announces, such
+/// as the scopes that have the name.
+fn failure(text: &str) -> Option<String> {
+    let first = first_line(text)?;
+    let items: Vec<_> = text
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("- "))
+        .collect();
+    Some(if first.ends_with(':') && !items.is_empty() {
+        format!("{first} {}", items.join(", "))
+    } else {
+        first.to_owned()
+    })
+}
+
 /// Whether `entry` is the one `link` calls for.
 pub fn judge(entry: &Entry, link: &Path) -> Status {
     let mut problems = Vec::new();
@@ -658,9 +688,23 @@ pub fn judge(entry: &Entry, link: &Path) -> Status {
     }
 }
 
+/// Why an entry could not be read.
+fn unread(status: Status) -> String {
+    match status {
+        Status::Unknown(why) => why,
+        _ => "the CLI is gone".to_owned(),
+    }
+}
+
 /// Runs `action` through the agent's CLI. Fix removes the entry, then adds
 /// the right one. Connect and Fix also write the skill; Remove deletes it.
 pub fn act(agent: Agent, action: Action, env: &Env) -> Result<(), String> {
+    act_in(agent, action, env, true)
+}
+
+/// [`act`], which without `every_scope` fails and changes no entry when
+/// several scopes have one.
+fn act_in(agent: Agent, action: Action, env: &Env, every_scope: bool) -> Result<(), String> {
     let program = env
         .find(agent.program())
         .ok_or_else(|| format!("{} is not installed", agent.label()))?;
@@ -671,14 +715,39 @@ pub fn act(agent: Agent, action: Action, env: &Env) -> Result<(), String> {
         }
         let stderr = String::from_utf8_lossy(&out.stderr);
         let stdout = String::from_utf8_lossy(&out.stdout);
-        Err(first_line(&stderr)
-            .or_else(|| first_line(&stdout))
-            .unwrap_or("the command failed")
-            .to_owned())
+        Err(failure(&stderr)
+            .or_else(|| failure(&stdout))
+            .unwrap_or_else(|| "the command failed".to_owned()))
     };
-    let remove = || {
+    // Removes the entry; of several, the one that counts each time, until
+    // `keep` takes the next. Returns whether one stayed.
+    let remove = |keep: Option<&dyn Fn(&Entry) -> bool>| -> Result<bool, String> {
         let args: Vec<OsString> = agent.remove_args().iter().map(OsString::from).collect();
-        call(&args)
+        // Once for each of Claude Code's scopes.
+        for _ in 0..3 {
+            let Err(refused) = call(&args) else {
+                return Ok(false);
+            };
+            let scope = entry(agent, env).ok().and_then(|entry| entry.scope);
+            let Some(scope) = scope.filter(|_| every_scope) else {
+                return Err(refused);
+            };
+            call(&[&args[..], &["-s".into(), scope.clone().into()]].concat())?;
+            let Some(keep) = keep else { continue };
+            match entry(agent, env) {
+                Ok(next) if keep(&next) => return Ok(true),
+                Ok(_) => {}
+                Err(Status::NotRegistered) => return Ok(false),
+                // The next one can be right: it stays until it can be read.
+                Err(status) => {
+                    let why = unread(status);
+                    return Err(format!(
+                        "removed its {scope} entry, but could not read the next: {why}"
+                    ));
+                }
+            }
+        }
+        Err("its entry is still there".to_owned())
     };
     let add = || call(&agent.add_args(&env.link));
     match action {
@@ -693,22 +762,30 @@ pub fn act(agent: Agent, action: Action, env: &Env) -> Result<(), String> {
             // (`--engine`, Codex's `env_vars`); only the skill is rewritten.
             // Without options, one by name gets the link's path: the agent
             // can run with another `PATH`.
-            let named = entry(agent, env).is_ok_and(|e| e.command == SERVER && !e.customized());
-            if named || status(agent, env) != Status::Current {
-                remove()?;
+            let right = |entry: &Entry| {
+                let named = entry.command == SERVER && !entry.customized();
+                !named && entry_status(entry.clone(), env) == Status::Current
+            };
+            let stays = match entry(agent, env) {
+                Ok(entry) => right(&entry) || remove(Some(&right))?,
+                Err(Status::NotRegistered) => false,
+                Err(status) => return Err(format!("could not read its entry: {}", unread(status))),
+            };
+            if !stays {
                 add()?;
             }
             env.write_skill(agent)
         }
         Action::Remove => {
-            remove()?;
+            remove(None)?;
             env.remove_skill(agent)
         }
     }
 }
 
-/// `claude mcp get`: indented `Command:`, `Args:` (space-joined) and an
-/// `Environment:` block of `NAME=value` lines.
+/// `claude mcp get`: indented `Command:`, `Args:` (space-joined), an
+/// `Environment:` block of `NAME=value` lines, and the command that removes
+/// it, which ends with `-s` and its scope.
 fn parse_claude(text: &str) -> Option<Entry> {
     let mut entry = Entry::default();
     let mut seen = false;
@@ -731,6 +808,9 @@ fn parse_claude(text: &str) -> Option<Entry> {
             in_env = true;
         } else if trimmed.starts_with("Type:") {
             seen = true;
+        } else if trimmed.starts_with("To remove") {
+            let scope = trimmed.rsplit_once(" -s ");
+            entry.scope = scope.map(|(_, scope)| scope.to_owned());
         }
     }
     seen.then_some(entry)
@@ -764,6 +844,7 @@ fn parse_codex(text: &str) -> Option<Entry> {
         args: strings(transport.get("args")),
         env,
         disabled: value.get("enabled").and_then(|v| v.as_bool()) == Some(false),
+        scope: None,
     })
 }
 
@@ -798,6 +879,7 @@ fn parse_antigravity(text: &str) -> Result<Option<Entry>, ()> {
             .flat_map(|map| map.keys().cloned())
             .collect(),
         disabled: server.get("disabled").and_then(|v| v.as_bool()) == Some(true),
+        scope: None,
     }))
 }
 
@@ -816,6 +898,7 @@ mod tests {
             args: args.iter().map(|s| s.to_string()).collect(),
             env: env.iter().map(|s| s.to_string()).collect(),
             disabled: false,
+            scope: None,
         }
     }
 
@@ -849,13 +932,13 @@ mod tests {
     #[test]
     fn parses_claude_output() {
         let text = "clast-browser:\n  Scope: User config (available in all your projects)\n  Status: ✘ Failed to connect\n  Type: stdio\n  Command: /a b/clast-browser\n  Args: mcp\n  Environment:\n    CLAST_BROWSER_TOKEN=abc\n    X=1\n\nTo remove this server, run: claude mcp remove clast-browser -s user\n";
+        let env = ["CLAST_BROWSER_TOKEN", "X"];
         assert_eq!(
             parse_claude(text),
-            Some(entry(
-                "/a b/clast-browser",
-                &["mcp"],
-                &["CLAST_BROWSER_TOKEN", "X"]
-            ))
+            Some(Entry {
+                scope: Some("user".into()),
+                ..entry("/a b/clast-browser", &["mcp"], &env)
+            })
         );
         let none = "  Type: stdio\n  Command: /x\n  Args:\n  Environment:\n\nTo remove";
         assert_eq!(parse_claude(none), Some(entry("/x", &[], &[])));
@@ -1139,6 +1222,187 @@ esac
             act(agent, Action::Fix, &fx.env).unwrap();
             assert_eq!(state(&fx, agent).status, Status::Current, "{agent:?}");
         }
+    }
+
+    /// Claude Code 2.1.29 without an entry.
+    #[test]
+    fn an_old_claude_code_without_an_entry_can_be_connected() {
+        let fx = fixture(&[], true);
+        let old = CLAUDE.replace(
+            r#"echo "No MCP server named \"$3\". Run claude mcp add"; exit 1"#,
+            r#"echo "No MCP server found with name: $3" >&2; exit 1"#,
+        );
+        assert_ne!(old, CLAUDE);
+        script(&fx.bin.join("claude"), &old);
+        let before = state(&fx, Agent::Claude);
+        assert_eq!(before.status, Status::NotRegistered);
+        assert_eq!(before.actions(), [Action::Connect]);
+
+        act(Agent::Claude, Action::Connect, &fx.env).unwrap();
+        assert_eq!(state(&fx, Agent::Claude).status, Status::Current);
+    }
+
+    /// Claude Code with a file for each scope's entry, empty without one. As
+    /// the real one, `get` shows the first of them and `remove` wants a
+    /// scope when there are several.
+    const CLAUDE_SCOPES: &str = r#"#!/bin/sh
+[ "$1" = mcp ] || exit 2
+has=""; for s in local project user; do [ -s "$HOME/$s.store" ] && has="$has $s"; done
+none() { echo 'No MCP server named "clast-browser".' >&2; exit 1; }
+case "$2" in
+get) [ -n "$has" ] || none
+  set -- $has; echo "clast-browser:"; cat "$HOME/$1.store"
+  echo; echo "To remove this server, run: claude mcp remove \"clast-browser\" -s $1";;
+remove) [ "$3" = clast-browser ] || exit 2
+  case "$4 $5" in "-s local"|"-s project"|"-s user") : > "$HOME/$5.store"; exit;; esac
+  [ -n "$has" ] || none
+  set -- $has
+  if [ $# -gt 1 ]; then
+    { echo 'MCP server "clast-browser" exists in multiple scopes:'
+      for s in $has; do echo "  - $s config ($HOME/.claude.json)"; done
+      echo; echo "To remove from a specific scope, use:"
+      for s in $has; do echo "  claude mcp remove \"clast-browser\" -s $s"; done; } >&2
+    exit 1
+  fi
+  : > "$HOME/$1.store";;
+add) [ "$3 $4 $5 $6" = "-s user clast-browser --" ] && [ ! -s "$HOME/user.store" ] || exit 2
+  printf '  Type: stdio\n  Command: %s\n  Args: %s\n' "$7" "$8" > "$HOME/user.store";;
+*) exit 2;;
+esac
+"#;
+
+    /// Claude Code with `entries`: a scope, the program and its arguments.
+    fn scoped(entries: &[(&str, &str, &str)]) -> Fixture {
+        let fx = fixture(&[], true);
+        script(&fx.bin.join("claude"), CLAUDE_SCOPES);
+        for (scope, command, args) in entries {
+            let entry = format!("  Type: stdio\n  Command: {command}\n  Args: {args}\n");
+            fs::write(fx.env.home.join(format!("{scope}.store")), entry).unwrap();
+        }
+        fx
+    }
+
+    fn scopes(fx: &Fixture) -> Vec<&'static str> {
+        let store = |scope: &str| fx.env.home.join(format!("{scope}.store"));
+        let has = |scope: &&str| fs::metadata(store(scope)).is_ok_and(|m| m.len() > 0);
+        ["local", "project", "user"]
+            .into_iter()
+            .filter(has)
+            .collect()
+    }
+
+    #[test]
+    fn fix_and_remove_reach_an_entry_in_every_scope() {
+        let wrong = [
+            ("local", "/some/other", "mcp"),
+            ("project", "/some/project", "mcp"),
+            ("user", "/some/program", "mcp"),
+        ];
+        for entries in [&wrong[..], &wrong[..2], &wrong[1..], &wrong[..1]] {
+            let fx = scoped(entries);
+            act(Agent::Claude, Action::Fix, &fx.env).unwrap();
+            assert_eq!(state(&fx, Agent::Claude).status, Status::Current);
+            assert_eq!(scopes(&fx), ["user"], "{entries:?}");
+
+            let fx = scoped(entries);
+            act(Agent::Claude, Action::Remove, &fx.env).unwrap();
+            assert_eq!(state(&fx, Agent::Claude).status, Status::NotRegistered);
+        }
+    }
+
+    #[test]
+    fn fix_keeps_a_right_entry_behind_a_wrong_one() {
+        let fx = scoped(&[("local", "/some/other", "mcp")]);
+        let link = fx.env.link.display();
+        let right = format!("  Type: stdio\n  Command: {link}\n  Args: mcp --engine firefox\n");
+        let user = fx.env.home.join("user.store");
+        fs::write(&user, &right).unwrap();
+
+        act(Agent::Claude, Action::Fix, &fx.env).unwrap();
+
+        assert_eq!(state(&fx, Agent::Claude).status, Status::Current);
+        assert_eq!(scopes(&fx), ["user"]);
+        assert_eq!(fs::read_to_string(&user).unwrap(), right);
+    }
+
+    /// What cannot be read can be right, with options of the person's.
+    #[test]
+    fn fix_keeps_an_entry_that_cannot_be_read_and_remove_does_not() {
+        let fx = scoped(&[
+            ("local", "/some/other", "mcp"),
+            ("user", "/some/program", "mcp --engine firefox"),
+        ]);
+        let claude = fx.bin.join("claude");
+        // `get` fails once the local entry is gone.
+        let fails = r#"get) [ -s "$HOME/local.store" ] || { echo "broken config" >&2; exit 1; };"#;
+        let broken = CLAUDE_SCOPES.replace("get)", fails);
+        script(&claude, &broken);
+
+        let why = act(Agent::Claude, Action::Fix, &fx.env).unwrap_err();
+
+        assert_eq!(
+            why,
+            "removed its local entry, but could not read the next: broken config"
+        );
+        assert_eq!(scopes(&fx), ["user"]);
+
+        let why = act(Agent::Claude, Action::Fix, &fx.env).unwrap_err();
+        assert_eq!(why, "could not read its entry: broken config");
+        assert_eq!(scopes(&fx), ["user"]);
+
+        let user = fs::read(fx.env.home.join("user.store")).unwrap();
+        fs::write(fx.env.home.join("local.store"), user).unwrap();
+        act(Agent::Claude, Action::Remove, &fx.env).unwrap();
+        assert!(scopes(&fx).is_empty());
+    }
+
+    #[test]
+    fn only_an_answer_about_this_server_means_not_registered() {
+        let fx = fixture(&[], true);
+        for other in ["other", "clast-browser-backup"] {
+            let answer =
+                format!("#!/bin/sh\necho 'No MCP server named \"{other}\".' >&2; exit 1\n");
+            script(&fx.bin.join("claude"), &answer);
+            let status = state(&fx, Agent::Claude).status;
+            assert!(matches!(status, Status::Unknown(_)), "{other}: {status:?}");
+        }
+    }
+
+    /// The entry behind the older build's can be the person's own.
+    #[test]
+    fn a_start_leaves_entries_in_several_scopes_until_someone_asks() {
+        let claude = Agent::Claude;
+        let mut fx = fixture(&[], false);
+        script(&fx.bin.join("claude"), CLAUDE_SCOPES);
+        let app = |name: &str| fx._dir.path().join(name).join(SERVER);
+        let (copy, now) = (app("copy"), app("now"));
+        reports_build(&copy, OLD);
+        reports_build(&now, NEW);
+        fx.env.bundled = Some(now);
+        for (scope, command) in [("local", copy.as_path()), ("user", Path::new("/some/own"))] {
+            let entry = format!("  Command: {}\n  Args: mcp\n", command.display());
+            fs::write(fx.env.home.join(format!("{scope}.store")), entry).unwrap();
+        }
+
+        let updated = update(&fx.env, None);
+        let [(_, Err(why))] = &updated[..] else {
+            panic!("{updated:?}");
+        };
+        let config = format!("config ({}/.claude.json)", fx.env.home.display());
+        let named = format!("exists in multiple scopes: local {config}, user {config}");
+        assert!(why.ends_with(&named), "{why}");
+        assert_eq!(scopes(&fx), ["local", "user"]);
+
+        assert_eq!(update(&fx.env, Some(claude)), done(claude));
+        assert_eq!(scopes(&fx), ["user"]);
+    }
+
+    #[test]
+    fn a_row_names_the_build_of_the_link_and_not_of_the_window() {
+        let claude = Agent::Claude;
+        let fx = updated(claude, OLD, NEW);
+        let (text, _) = crate::ui::settings::agents::agent_text(&state(&fx, claude), None);
+        assert_eq!(text, format!("Connected · the link runs build {OLD}"));
     }
 
     #[test]

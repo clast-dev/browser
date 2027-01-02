@@ -538,7 +538,7 @@ mod tests {
             r#"#!/bin/sh
 s="$HOME/entry"
 case "$2" in
-get) [ -f "$s" ] || { echo "No MCP server named"; exit 1; }; cat "$s";;
+get) [ -f "$s" ] || { echo "No MCP server named \"$3\"."; exit 1; }; cat "$s";;
 add) printf '  Command: %s\n  Args: %s\n' "$7" "$8" > "$s";;
 remove) rm "$s";;
 esac
