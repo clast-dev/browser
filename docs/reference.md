@@ -1029,7 +1029,8 @@ On macOS and Linux, each start of a nightly, alpha or release app updates the ag
 that an older build of its channel connected under Settings > Agents: the
 link, the registration and the skill. The agent's row then says “Updated to …”,
 or why it could not, with Retry. Entries you turned off, gave options of their
-own, or pointed at a newer or local build stay as they are.
+own, or pointed at a newer or local build stay as they are. So do Claude Code's
+entries when several of its scopes have one, until you choose Retry or Fix.
 `sessions.update_agents = "off"` turns this off. On Linux, a window started on
 one tab, or with `CLAST_BROWSER_SOCKET` but no `CLAST_BROWSER_STATE_DIR`,
 updates nothing.

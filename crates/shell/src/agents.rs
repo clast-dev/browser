@@ -572,8 +572,8 @@ fn entry(agent: Agent, env: &Env) -> Result<Entry, Status> {
     if !out.status.success() {
         // "No MCP server named …"; Claude Code 2.1.29: "No MCP server found
         // with name: …".
-        let none = "No MCP server";
-        return Err(if stdout.contains(none) || stderr.contains(none) {
+        let none = |line: &str| line.contains("No MCP server") && line.contains(SERVER);
+        return Err(if stdout.lines().chain(stderr.lines()).any(none) {
             Status::NotRegistered
         } else {
             Status::Unknown(first_line(&stderr).unwrap_or("the CLI failed").to_owned())
@@ -721,9 +721,21 @@ fn act_in(agent: Agent, action: Action, env: &Env, every_scope: bool) -> Result<
             let Some(scope) = scope.filter(|_| every_scope) else {
                 return Err(refused);
             };
-            call(&[&args[..], &["-s".into(), scope.into()]].concat())?;
-            if entry(agent, env).is_ok_and(|entry| keep(&entry)) {
-                return Ok(true);
+            call(&[&args[..], &["-s".into(), scope.clone().into()]].concat())?;
+            match entry(agent, env) {
+                Ok(next) if keep(&next) => return Ok(true),
+                Ok(_) => {}
+                Err(Status::NotRegistered) => return Ok(false),
+                // The next one can be right: it stays until it can be read.
+                Err(status) => {
+                    let why = match status {
+                        Status::Unknown(why) => why,
+                        _ => "the CLI is gone".to_owned(),
+                    };
+                    return Err(format!(
+                        "removed its {scope} entry, but could not read the next: {why}"
+                    ));
+                }
             }
         }
         Err("its entry is still there".to_owned())
@@ -1297,6 +1309,37 @@ esac
         assert_eq!(state(&fx, Agent::Claude).status, Status::Current);
         assert_eq!(scopes(&fx), ["user"]);
         assert_eq!(fs::read_to_string(&user).unwrap(), right);
+    }
+
+    /// What cannot be read can be right, with options of the person's.
+    #[test]
+    fn fix_keeps_the_next_entry_when_it_cannot_be_read() {
+        let fx = scoped(&[
+            ("local", "/some/other", "mcp"),
+            ("user", "/some/program", "mcp --engine firefox"),
+        ]);
+        let claude = fx.bin.join("claude");
+        // `get` fails once the local entry is gone.
+        let fails = r#"get) [ -s "$HOME/local.store" ] || { echo "broken config" >&2; exit 1; };"#;
+        let broken = CLAUDE_SCOPES.replace("get)", fails);
+        script(&claude, &broken);
+
+        let why = act(Agent::Claude, Action::Fix, &fx.env).unwrap_err();
+
+        assert_eq!(
+            why,
+            "removed its local entry, but could not read the next: broken config"
+        );
+        assert_eq!(scopes(&fx), ["user"]);
+    }
+
+    #[test]
+    fn only_an_answer_about_this_server_means_not_registered() {
+        let fx = fixture(&[], true);
+        let other = "#!/bin/sh\necho 'No MCP server named \"other\"' >&2; exit 1\n";
+        script(&fx.bin.join("claude"), other);
+        let status = state(&fx, Agent::Claude).status;
+        assert!(matches!(status, Status::Unknown(_)), "{status:?}");
     }
 
     /// The entry behind the older build's can be the person's own.
