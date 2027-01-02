@@ -2,6 +2,7 @@
 
 Bug reports, ideas and pull requests are welcome. For a larger change, open an
 issue first so we can agree on the approach before you write the code.
+Everyone taking part follows the [code of conduct](CODE_OF_CONDUCT.md).
 
 ## Reporting a bug
 
