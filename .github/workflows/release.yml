@@ -434,6 +434,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.prepare.outputs.tag }}
           LABEL: ${{ needs.prepare.outputs.label }}
+          VERSION: ${{ needs.prepare.outputs.version }}
           SHA: ${{ needs.prepare.outputs.sha }}
           CHANNEL: ${{ inputs.channel || 'nightly' }}
           KEEP_DRAFT: ${{ inputs.draft }}
@@ -442,27 +443,37 @@ jobs:
           # Drafts are visible to the write token in this job. Preserve a
           # complete draft for its maintainer to review or publish.
           if [ "$CHANNEL" = nightly ]; then
-            expected_json=$(printf '%s\n' "$expected" | jq -Rsc 'split("\n")[:-1]')
+            short=${LABEL##*.}
             matches=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq ".[]
-              | select(.tag_name == \"$TAG\")
-              | [.id, .draft, (($expected_json - [.assets[] | select(.state == \"uploaded\") | .name] | length) == 0), .html_url]
+              | select(.tag_name == \"$TAG\" or (.draft and
+                  (.tag_name | startswith(\"v$VERSION-nightly.\") and endswith(\".$short\"))))
+              | (.tag_name | ltrimstr(\"v\")) as \$label
+              | ([
+                  \"Clast-Browser-\" + \$label + \"-macos-arm64.zip\",
+                  \"clast-browser-\" + \$label + \"-linux-x86_64.tar.gz\",
+                  \"Clast-Browser-\" + \$label + \"-windows-x64-setup.exe\",
+                  \"SHA256SUMS\"
+                ] - [.assets[] | select(.state == \"uploaded\") | .name] | length == 0) as \$complete
+              | [.tag_name, .draft, \$complete, .html_url]
               | @tsv")
-            incomplete=()
-            while IFS=$'\t' read -r id draft complete url; do
-              [ -n "$id" ] || continue
+            complete_draft=
+            while IFS=$'\t' read -r tag draft complete url; do
+              [ -n "$tag" ] || continue
               if [ "$draft" != true ]; then
                 echo "::error::Nightly $TAG is already published. Retry on the next UTC date if assets are missing."
                 exit 1
               fi
               if [ "$complete" = true ]; then
-                echo "Complete draft: $url" >> "$GITHUB_STEP_SUMMARY"
-                exit 0
+                complete_draft=$url
+              elif [ "$tag" = "$TAG" ]; then
+                echo "::error::Nightly $TAG has an incomplete draft. Inspect it in Releases before retrying."
+                exit 1
               fi
-              incomplete+=("$id")
             done <<< "$matches"
-            for id in "${incomplete[@]}"; do
-              gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/$id"
-            done
+            if [ -n "$complete_draft" ]; then
+              echo "Complete draft: $complete_draft" >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
           fi
           # Any error other than "not found" stops the run.
           if out=$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" 2>&1); then

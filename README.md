@@ -105,7 +105,7 @@ brew trust --formula clast-dev/tap/clast-browser-nightly
 brew install clast-dev/tap/clast-browser@nightly
 ```
 
-You can also use the [Bash installer](#linux) or
+You can also use the [Bash installer](docs/releases.md#bash-on-linux) or
 [run the Linux CLI with npm or npx](docs/releases.md#npm-and-npx-on-linux).
 
 On a Mac, the app includes the command. Other systems can

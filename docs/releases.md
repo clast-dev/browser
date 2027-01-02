@@ -59,9 +59,15 @@ To remove the local cask, quit the app and run `brew uninstall --cask local/clas
 ### Windows x64 setup
 
 Download `Clast-Browser-<label>-windows-x64-setup.exe` and `SHA256SUMS` from the
-same release. In PowerShell, run `Get-FileHash -Algorithm SHA256 <setup.exe>`
-and compare the hash with the setup file's line in `SHA256SUMS`. The installer
-is unsigned, so Windows SmartScreen may show a warning.
+same release. Enter the downloaded installer's path when prompted in PowerShell,
+then compare the hash with the setup file's line in `SHA256SUMS`.
+
+```powershell
+$setup = Read-Host "Path to the downloaded installer"
+Get-FileHash -Algorithm SHA256 -LiteralPath "$setup"
+```
+
+The installer is unsigned, so Windows SmartScreen may show a warning.
 
 Run setup, then open **Clast Browser** from Start. Setup installs the window,
 command and notices under `%LOCALAPPDATA%\Programs\Clast Browser` for your
@@ -322,21 +328,22 @@ A local build prints just the commit.
 Tick **draft** to keep the GitHub Release as a draft for review; publish it
 from the Releases page. The run creates the tag at the checked commit either
 way. To retry an alpha or release after a failed run, delete the tag and draft
-it left behind. A nightly retry on the same UTC date reuses its tag and
-replaces an incomplete draft. A complete nightly draft stays available for
-review and publication. If a published nightly is missing assets, run the
-workflow on the next UTC date to get a new tag.
+it left behind. A complete nightly draft for the commit stays available for
+review and publication across UTC dates. A retry stops if an incomplete draft
+uses the planned tag. Inspect it in Releases and remove the incomplete draft
+before retrying with that tag. If a published nightly is missing assets, run
+the workflow on the next UTC date to get a new tag.
 
 ## What a run checks
 
 1. It runs from `main` only, one release at a time, on ephemeral Blacksmith
    and GitHub-hosted runners.
-2. The tag and any release (draft included) with that name must not exist;
-   the tag is created through the API, so one created meanwhile fails the run
-   instead of moving the release to another commit. A nightly deletes a
-   draft of its own name only when assets are missing and reuses the
-   tag when it names the same commit. A published nightly with its tag
-   and missing assets stops the run before the builds.
+2. An alpha or release needs an unused tag. The API creates the tag at the
+   checked commit and stops if another process creates the tag first. A
+   nightly can reuse an existing tag at the checked commit when the tag has
+   no release. A published nightly with the planned tag and missing assets
+   stops the run before the builds. The publish job also checks drafts using
+   its write token.
 3. CI's latest push run on `main` for the commit passed. The run does not
    repeat it.
 4. It runs no native window test; some depend on the desktop session's window
