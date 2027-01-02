@@ -222,6 +222,22 @@ mod tests {
         (bus, panel.await.expect("the bus starts"))
     }
 
+    /// Reads the item's status as a panel does.
+    async fn needs_attention(panel: &zbus::Connection, item: &str) -> bool {
+        let status = panel
+            .call_method(
+                Some(item),
+                "/StatusNotifierItem",
+                Some("org.freedesktop.DBus.Properties"),
+                "Get",
+                &("org.kde.StatusNotifierItem", "Status"),
+            )
+            .await
+            .unwrap();
+        let status: zbus::zvariant::OwnedValue = status.body().deserialize().unwrap();
+        String::try_from(status).unwrap() == "NeedsAttention"
+    }
+
     /// In a process of its own: `ksni` finds the bus by the environment.
     #[test]
     fn a_session_bus_that_comes_back_gets_the_item_again() {
@@ -255,7 +271,7 @@ mod tests {
         assert_eq!(used.as_ref(), Ok(&address), "{TEST_BUS} names another bus");
         let (panel, mut items) = mpsc::unbounded_channel();
         let (events, mut received) = mpsc::unbounded_channel();
-        let (_listed, says) = watch::channel(Contents::default());
+        let (listed, says) = watch::channel(Contents::default());
         let (mut bus, _panel) = bus_with_panel(&address, &panel).await;
         tokio::spawn(offer_item(events, says));
         let first = timeout(SOON, items.recv()).await;
@@ -264,9 +280,20 @@ mod tests {
         assert!(matches!(shown, Ok(Some(Event::Item(true)))));
 
         bus.kill().await.unwrap();
-        let (mut bus, _panel) = bus_with_panel(&address, &panel).await;
+        let (mut bus, panel_bus) = bus_with_panel(&address, &panel).await;
         let again = timeout(SOON, items.recv()).await;
-        assert!(again.expect("the item is offered again").is_some());
+        let name = again.expect("the item is offered again").unwrap();
+        // The panel hears of an item before `offer_item` has it. One that
+        // changes is there, and what came before is about the first bus.
+        let request = ("w1/r1".to_owned(), "Ab needs you: sign in".to_owned());
+        listed.send((String::new(), vec![request])).unwrap();
+        let changes = timeout(SOON, async {
+            while !needs_attention(&panel_bus, &name).await {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        });
+        changes.await.expect("the new item changes");
+        while received.try_recv().is_ok() {}
 
         bus.kill().await.unwrap();
         let lost = timeout(PANEL_RESTART + SOON, received.recv()).await;
