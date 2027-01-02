@@ -251,6 +251,8 @@ mod tests {
         let Ok(address) = std::env::var(TEST_BUS) else {
             return;
         };
+        let used = std::env::var("DBUS_SESSION_BUS_ADDRESS");
+        assert_eq!(used.as_ref(), Ok(&address), "{TEST_BUS} names another bus");
         let (panel, mut items) = mpsc::unbounded_channel();
         let (events, mut received) = mpsc::unbounded_channel();
         let (_listed, says) = watch::channel(Contents::default());
@@ -262,9 +264,14 @@ mod tests {
         assert!(matches!(shown, Ok(Some(Event::Item(true)))));
 
         bus.kill().await.unwrap();
-        let (_bus, _panel) = bus_with_panel(&address, &panel).await;
+        let (mut bus, _panel) = bus_with_panel(&address, &panel).await;
         let again = timeout(SOON, items.recv()).await;
         assert!(again.expect("the item is offered again").is_some());
+
+        bus.kill().await.unwrap();
+        let lost = timeout(PANEL_RESTART + SOON, received.recv()).await;
+        let lost = lost.expect("the app hears that the item is gone");
+        assert!(matches!(lost, Some(Event::Item(false))));
     }
 
     fn item(requests: &[(&str, &str)]) -> (Item, mpsc::UnboundedReceiver<Event>) {
