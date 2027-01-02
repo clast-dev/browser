@@ -440,13 +440,12 @@ jobs:
           KEEP_DRAFT: ${{ inputs.draft }}
         run: |
           expected=$(cd dist && printf '%s\n' * | LC_ALL=C sort)
-          # Drafts are visible to the write token in this job. Preserve a
-          # complete draft for its maintainer to review or publish.
+          # Only this job can see drafts. Recheck published releases too:
+          # a maintainer may have published a draft while the builds ran.
           if [ "$CHANNEL" = nightly ]; then
             short=${LABEL##*.}
             matches=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq ".[]
-              | select(.tag_name == \"$TAG\" or (.draft and
-                  (.tag_name | startswith(\"v$VERSION-nightly.\") and endswith(\".$short\"))))
+              | select(.tag_name | startswith(\"v$VERSION-nightly.\") and endswith(\".$short\"))
               | (.tag_name | ltrimstr(\"v\")) as \$label
               | ([
                   \"Clast-Browser-\" + \$label + \"-macos-arm64.zip\",
@@ -456,22 +455,28 @@ jobs:
                 ] - [.assets[] | select(.state == \"uploaded\") | .name] | length == 0) as \$complete
               | [.tag_name, .draft, \$complete, .html_url]
               | @tsv")
-            complete_draft=
+            existing=
             while IFS=$'\t' read -r tag draft complete url; do
               [ -n "$tag" ] || continue
-              if [ "$draft" != true ]; then
-                echo "::error::Nightly $TAG is already published. Retry on the next UTC date if assets are missing."
-                exit 1
-              fi
               if [ "$complete" = true ]; then
-                complete_draft=$url
-              elif [ "$tag" = "$TAG" ]; then
+                kind=release
+                if [ "$draft" = true ]; then
+                  kind=draft
+                  echo "::warning::Nightly $tag is a complete draft awaiting review. No new release will be published for this commit."
+                fi
+                existing="Complete $kind: $url"
+              elif [ "$tag" != "$TAG" ]; then
+                continue
+              elif [ "$draft" = true ]; then
                 echo "::error::Nightly $TAG has an incomplete draft. Inspect it in Releases before retrying."
+                exit 1
+              else
+                echo "::error::Nightly $TAG is already published with missing assets. Retry on the next UTC date."
                 exit 1
               fi
             done <<< "$matches"
-            if [ -n "$complete_draft" ]; then
-              echo "Complete draft: $complete_draft" >> "$GITHUB_STEP_SUMMARY"
+            if [ -n "$existing" ]; then
+              echo "$existing" >> "$GITHUB_STEP_SUMMARY"
               exit 0
             fi
           fi

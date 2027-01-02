@@ -8,16 +8,15 @@ $ErrorActionPreference = 'Stop'
 $appKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\ClastBrowser.clast-dev.browser_is1'
 $shortcut = Join-Path ([Environment]::GetFolderPath('Programs')) 'Clast Browser.lnk'
 $localAppData = [Environment]::GetFolderPath('LocalApplicationData')
-$defaultApp = Join-Path $localAppData 'Programs\Clast Browser'
+$app = Join-Path $localAppData 'Programs\Clast Browser'
 $defaultState = Join-Path $localAppData 'clast-browser'
-if ((Test-Path -LiteralPath $appKey, $shortcut, $defaultApp, $defaultState) -contains $true) {
+if ((Test-Path -LiteralPath $appKey, $shortcut, $app, $defaultState) -contains $true) {
   throw 'Installer smoke needs a disposable Windows account without Clast Browser files or registration.'
 }
 if ($Baseline -and ($Baseline.CommandHash -eq $Setup.CommandHash -or $Baseline.ShellHash -eq $Setup.ShellHash)) {
   throw 'Upgrade smoke needs two distinct builds of the command and shell.'
 }
 $root = Join-Path $env:TEMP "clast-installer-$([guid]::NewGuid())"
-$app = if ($Baseline) { $defaultApp } else { Join-Path $root 'Clast Browser' }
 $shell = Join-Path $app 'clast-browser-shell.exe'
 $exe = Join-Path $app 'clast-browser.exe'
 $unowned = Join-Path $app 'keep.txt'
@@ -25,7 +24,6 @@ $oldState = $env:CLAST_BROWSER_STATE_DIR
 $state = Join-Path $root 'browser-state'
 $stateFile = Join-Path $state 'keep-profile.txt'
 $options = '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART'
-$install = if ($Baseline) { $options } else { '{0} /DIR="{1}"' -f $options, $app }
 
 function Invoke-Installer($Path, $Options, $Step, $ExpectedFailure) {
   $log = Join-Path $root "$Step.log"
@@ -111,19 +109,19 @@ try {
   Set-Content -LiteralPath $stateFile -Value 'profile'
   # A first install must refuse to overwrite a file it does not own.
   Set-Content -LiteralPath $exe -Value 'existing command'
-  Invoke-Installer $Setup.Path $install 'unowned command' 'Setup found existing Clast Browser files.'
+  Invoke-Installer $Setup.Path $options 'unowned command' 'Setup found existing Clast Browser files.'
   if ((Get-Content -LiteralPath $exe) -ne 'existing command') { throw 'Setup replaced an unowned file.' }
   Remove-Item -LiteralPath $exe
 
   $first = if ($Baseline) { $Baseline } else { $Setup }
-  Invoke-Installer $first.Path $install 'install'
+  Invoke-Installer $first.Path $options 'install'
   Test-Install $first
   $uninstaller = (Get-ChildItem -LiteralPath $app -Filter 'unins*.exe').FullName
   Set-Content -LiteralPath $unowned -Value 'unowned'
   $locked = [IO.File]::Open($shell, 'Open', 'Read', 'Read')
   try {
     $busy = 'Quit Clast Browser, including its tray icon'
-    Invoke-Installer $Setup.Path $install 'upgrade with locked shell' $busy
+    Invoke-Installer $Setup.Path $options 'upgrade with locked shell' $busy
     Invoke-Installer $uninstaller $options 'uninstall with locked shell' $busy
   } finally {
     $locked.Dispose()
@@ -131,11 +129,11 @@ try {
   Test-Install $first
 
   if (-not $Baseline) { Set-Content -LiteralPath $shell -Value 'old shell' }
-  Invoke-Installer $Setup.Path $install 'upgrade'
+  Invoke-Installer $Setup.Path $options 'upgrade'
   Test-Install $Setup
   if ($Baseline) {
     Test-ShortcutLaunch
-    Invoke-Installer $Baseline.Path $install 'rollback'
+    Invoke-Installer $Baseline.Path $options 'rollback'
     Test-Install $Baseline
   }
   Invoke-Installer $uninstaller $options 'uninstall'
