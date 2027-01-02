@@ -572,7 +572,10 @@ fn entry(agent: Agent, env: &Env) -> Result<Entry, Status> {
     if !out.status.success() {
         // "No MCP server named …"; Claude Code 2.1.29: "No MCP server found
         // with name: …".
-        let none = |line: &str| line.contains("No MCP server") && line.contains(SERVER);
+        let none = |line: &str| {
+            let mut names = line.split(|c: char| !c.is_alphanumeric() && c != '-' && c != '_');
+            line.contains("No MCP server") && names.any(|name| name == SERVER)
+        };
         return Err(if stdout.lines().chain(stderr.lines()).any(none) {
             Status::NotRegistered
         } else {
@@ -685,6 +688,14 @@ pub fn judge(entry: &Entry, link: &Path) -> Status {
     }
 }
 
+/// Why an entry could not be read.
+fn unread(status: Status) -> String {
+    match status {
+        Status::Unknown(why) => why,
+        _ => "the CLI is gone".to_owned(),
+    }
+}
+
 /// Runs `action` through the agent's CLI. Fix removes the entry, then adds
 /// the right one. Connect and Fix also write the skill; Remove deletes it.
 pub fn act(agent: Agent, action: Action, env: &Env) -> Result<(), String> {
@@ -710,7 +721,7 @@ fn act_in(agent: Agent, action: Action, env: &Env, every_scope: bool) -> Result<
     };
     // Removes the entry; of several, the one that counts each time, until
     // `keep` takes the next. Returns whether one stayed.
-    let remove = |keep: &dyn Fn(&Entry) -> bool| -> Result<bool, String> {
+    let remove = |keep: Option<&dyn Fn(&Entry) -> bool>| -> Result<bool, String> {
         let args: Vec<OsString> = agent.remove_args().iter().map(OsString::from).collect();
         // Once for each of Claude Code's scopes.
         for _ in 0..3 {
@@ -722,16 +733,14 @@ fn act_in(agent: Agent, action: Action, env: &Env, every_scope: bool) -> Result<
                 return Err(refused);
             };
             call(&[&args[..], &["-s".into(), scope.clone().into()]].concat())?;
+            let Some(keep) = keep else { continue };
             match entry(agent, env) {
                 Ok(next) if keep(&next) => return Ok(true),
                 Ok(_) => {}
                 Err(Status::NotRegistered) => return Ok(false),
                 // The next one can be right: it stays until it can be read.
                 Err(status) => {
-                    let why = match status {
-                        Status::Unknown(why) => why,
-                        _ => "the CLI is gone".to_owned(),
-                    };
+                    let why = unread(status);
                     return Err(format!(
                         "removed its {scope} entry, but could not read the next: {why}"
                     ));
@@ -757,13 +766,18 @@ fn act_in(agent: Agent, action: Action, env: &Env, every_scope: bool) -> Result<
                 let named = entry.command == SERVER && !entry.customized();
                 !named && entry_status(entry.clone(), env) == Status::Current
             };
-            if !entry(agent, env).is_ok_and(|entry| right(&entry)) && !remove(&right)? {
+            let stays = match entry(agent, env) {
+                Ok(entry) => right(&entry) || remove(Some(&right))?,
+                Err(Status::NotRegistered) => false,
+                Err(status) => return Err(format!("could not read its entry: {}", unread(status))),
+            };
+            if !stays {
                 add()?;
             }
             env.write_skill(agent)
         }
         Action::Remove => {
-            remove(&|_| false)?;
+            remove(None)?;
             env.remove_skill(agent)
         }
     }
@@ -1313,7 +1327,7 @@ esac
 
     /// What cannot be read can be right, with options of the person's.
     #[test]
-    fn fix_keeps_the_next_entry_when_it_cannot_be_read() {
+    fn fix_keeps_an_entry_that_cannot_be_read_and_remove_does_not() {
         let fx = scoped(&[
             ("local", "/some/other", "mcp"),
             ("user", "/some/program", "mcp --engine firefox"),
@@ -1331,15 +1345,27 @@ esac
             "removed its local entry, but could not read the next: broken config"
         );
         assert_eq!(scopes(&fx), ["user"]);
+
+        let why = act(Agent::Claude, Action::Fix, &fx.env).unwrap_err();
+        assert_eq!(why, "could not read its entry: broken config");
+        assert_eq!(scopes(&fx), ["user"]);
+
+        let user = fs::read(fx.env.home.join("user.store")).unwrap();
+        fs::write(fx.env.home.join("local.store"), user).unwrap();
+        act(Agent::Claude, Action::Remove, &fx.env).unwrap();
+        assert!(scopes(&fx).is_empty());
     }
 
     #[test]
     fn only_an_answer_about_this_server_means_not_registered() {
         let fx = fixture(&[], true);
-        let other = "#!/bin/sh\necho 'No MCP server named \"other\"' >&2; exit 1\n";
-        script(&fx.bin.join("claude"), other);
-        let status = state(&fx, Agent::Claude).status;
-        assert!(matches!(status, Status::Unknown(_)), "{status:?}");
+        for other in ["other", "clast-browser-backup"] {
+            let answer =
+                format!("#!/bin/sh\necho 'No MCP server named \"{other}\".' >&2; exit 1\n");
+            script(&fx.bin.join("claude"), &answer);
+            let status = state(&fx, Agent::Claude).status;
+            assert!(matches!(status, Status::Unknown(_)), "{other}: {status:?}");
+        }
     }
 
     /// The entry behind the older build's can be the person's own.
