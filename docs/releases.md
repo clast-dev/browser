@@ -257,8 +257,8 @@ behind it.
   publishes it as a GitHub prerelease tagged
   `v<version>-nightly.<yyyymmdd>.<short sha>`: the build date (UTC) and the
   commit. Every published nightly and its tag stay, so install commands,
-  rollbacks and links keep working. When that commit already has a nightly,
-  the run publishes nothing.
+  rollbacks and links keep working. When that commit already has a complete
+  nightly, the run publishes nothing.
 - **alpha**: tag `v<version>-alpha.<n>`, a GitHub prerelease, with `n` one
   past the highest existing alpha of that version. Cut one when there is
   something worth announcing, after adding its notes to `CHANGELOG.md`.
@@ -321,7 +321,11 @@ A local build prints just the commit.
 
 Tick **draft** to keep the GitHub Release as a draft for review; publish it
 from the Releases page. The run creates the tag at the checked commit either
-way. To retry after a failed run, delete the tag and draft it left behind.
+way. To retry an alpha or release after a failed run, delete the tag and draft
+it left behind. A nightly retry on the same UTC date reuses its tag and
+replaces an incomplete draft. A complete nightly draft stays available for
+review and publication. If a published nightly is missing assets, run the
+workflow on the next UTC date to get a new tag.
 
 ## What a run checks
 
@@ -330,9 +334,9 @@ way. To retry after a failed run, delete the tag and draft it left behind.
 2. The tag and any release (draft included) with that name must not exist;
    the tag is created through the API, so one created meanwhile fails the run
    instead of moving the release to another commit. A nightly deletes a
-   draft of its own name that a failed run left behind and reuses such a
-   tag when it names the same commit. It never deletes a tag or a published
-   nightly.
+   draft of its own name only when assets are missing and reuses the
+   tag when it names the same commit. A published nightly with its tag
+   and missing assets stops the run before the builds.
 3. CI's latest push run on `main` for the commit passed. The run does not
    repeat it.
 4. It runs no native window test; some depend on the desktop session's window
@@ -351,8 +355,10 @@ way. To retry after a failed run, delete the tag and draft it left behind.
 7. The Windows job runs `scripts/windows-package.ps1` using Inno Setup 6 and
    the third-party notices from the Linux job. It installs the setup,
    verifies the command's build ID, binaries, notices and Start menu shortcut,
-   and checks that upgrade and uninstall preserve files that setup did not
-   install. CI runs the same installer smoke on Windows with debug builds.
+   and checks that uninstall preserves files that setup did not install.
+   Windows CI installs to the default per-user folder, opens the app from
+   its Start menu shortcut, and tests upgrade and rollback between two
+   debug package versions.
 8. Assets go to a draft first. It publishes only when the three platform
    packages and `SHA256SUMS` are uploaded.
 
@@ -367,7 +373,7 @@ On x64 Windows, install Inno Setup 6 and use PowerShell 7. Copy
 `THIRD-PARTY-NOTICES.md` from the same commit's Linux build or CI notices artifact.
 
 ```powershell
-./scripts/windows-package.ps1 -Label 0.1.0-local -OutputDirectory dist -Notices target/THIRD-PARTY-NOTICES.md
+./scripts/windows-package.ps1 -Label 0.1.0-local -OutputDirectory target/windows-local -Notices target/THIRD-PARTY-NOTICES.md
 ```
 
 On a Linux with a newer glibc than 2.34 the script builds and then fails its

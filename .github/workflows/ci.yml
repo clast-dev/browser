@@ -309,14 +309,14 @@ jobs:
           path: target/installer-notices
 
       - name: Build and exercise the Windows installer
-        timeout-minutes: 10
-        run: ./scripts/windows-package.ps1 -Label 0.0.0-ci -OutputDirectory target/windows-ci -Notices target/installer-notices/THIRD-PARTY-NOTICES.md -DebugBuild -Smoke
+        timeout-minutes: 15
+        run: ./scripts/windows-package.ps1 -Label 0.0.1-ci -BaselineLabel 0.0.0-ci -OutputDirectory target/windows-ci -Notices target/installer-notices/THIRD-PARTY-NOTICES.md -DebugBuild -Smoke
 
       - name: Upload the tested Windows installer
         uses: actions/upload-artifact@v7
         with:
           name: windows-installer
-          path: target/windows-ci/Clast-Browser-0.0.0-ci-windows-x64-setup.exe
+          path: target/windows-ci/Clast-Browser-0.0.1-ci-windows-x64-setup.exe
           if-no-files-found: error
           retention-days: 14
 

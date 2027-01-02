@@ -81,20 +81,18 @@ jobs:
           case "$CHANNEL" in
             nightly)
               short=$(git rev-parse --short HEAD)
-              # Skip only a complete nightly of this commit: a failed publish
-              # can leave a draft or a tag alone, which this run replaces or reuses.
+              # Only a complete, published nightly of this commit satisfies the run.
               # Every page, since nightlies are never deleted.
               complete=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq ".[]
                 | select(.draft | not)
                 | select(.tag_name | startswith(\"v$version-nightly.\") and endswith(\".$short\"))
                 | (.tag_name | ltrimstr(\"v\")) as \$label
-                | select(([.assets[] | select(.state == \"uploaded\") | .name] | sort) ==
-                    ([
-                      \"Clast-Browser-\" + \$label + \"-macos-arm64.zip\",
-                      \"clast-browser-\" + \$label + \"-linux-x86_64.tar.gz\",
-                      \"Clast-Browser-\" + \$label + \"-windows-x64-setup.exe\",
-                      \"SHA256SUMS\"
-                    ] | sort))
+                | select(([
+                    \"Clast-Browser-\" + \$label + \"-macos-arm64.zip\",
+                    \"clast-browser-\" + \$label + \"-linux-x86_64.tar.gz\",
+                    \"Clast-Browser-\" + \$label + \"-windows-x64-setup.exe\",
+                    \"SHA256SUMS\"
+                  ] - [.assets[] | select(.state == \"uploaded\") | .name] | length) == 0)
                 | .tag_name")
               if [ -n "$complete" ]; then
                 echo "skip=true" >> "$GITHUB_OUTPUT"
@@ -107,7 +105,16 @@ jobs:
                 exit 0
               fi
               label="$version-nightly.$(date -u +%Y%m%d).$short"
-              tag="v$label" ;;
+              tag="v$label"
+              if out=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" --jq .draft 2>&1); then
+                if [ "$out" != true ]; then
+                  echo "::error::Published nightly $tag has an incomplete asset set. Retry on the next UTC date for a new tag."
+                  exit 1
+                fi
+              elif [[ $out != *"HTTP 404"* ]]; then
+                echo "::error::Could not look up release $tag: $out"
+                exit 1
+              fi ;;
             alpha)
               # The next free alpha number for this version.
               last=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/v$version-alpha." \
@@ -120,17 +127,15 @@ jobs:
             *) echo "::error::Unknown channel $CHANNEL"; exit 1 ;;
           esac
           # An early answer, to save the builds; publish creates the tag
-          # atomically. Any lookup error other than 404 stops the run. A
-          # nightly tag that exists was left by a failed run of this commit
-          # today; publish reuses it.
-          if [ "$CHANNEL" = nightly ]; then
-            :
-          elif out=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" 2>&1); then
-            echo "::error::Tag $tag already exists. Bump the version in Cargo.toml by PR, or, if a failed run left it behind, delete the tag and its draft release."
-            exit 1
-          elif [[ $out != *"HTTP 404"* ]]; then
-            echo "::error::Could not look up tag $tag: $out"
-            exit 1
+          # atomically. Nightlies can reuse their existing tag.
+          if [ "$CHANNEL" != nightly ]; then
+            if out=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" 2>&1); then
+              echo "::error::Tag $tag already exists. Bump the version in Cargo.toml by PR, or, if a failed run left it behind, delete the tag and its draft release."
+              exit 1
+            elif [[ $out != *"HTTP 404"* ]]; then
+              echo "::error::Could not look up tag $tag: $out"
+              exit 1
+            fi
           fi
           # Release only a commit whose CI push run on main passed.
           conclusion=$(gh api "$ci_runs&head_sha=$sha&per_page=20" \
@@ -433,18 +438,32 @@ jobs:
           CHANNEL: ${{ inputs.channel || 'nightly' }}
           KEEP_DRAFT: ${{ inputs.draft }}
         run: |
-          # A failed nightly run of this commit today can leave a draft and a
-          # tag with this name. Delete only the draft, by id; the tag is
-          # reused below. No tag and no published nightly is deleted: the
-          # check below stops the run on a published one.
+          expected=$(cd dist && printf '%s\n' * | LC_ALL=C sort)
+          # Drafts are visible to the write token in this job. Preserve a
+          # complete draft for its maintainer to review or publish.
           if [ "$CHANNEL" = nightly ]; then
-            drafts=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
-              --jq ".[] | select(.draft and .tag_name == \"$TAG\") | .id")
-            for id in $drafts; do
+            expected_json=$(printf '%s\n' "$expected" | jq -Rsc 'split("\n")[:-1]')
+            matches=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq ".[]
+              | select(.tag_name == \"$TAG\")
+              | [.id, .draft, (($expected_json - [.assets[] | select(.state == \"uploaded\") | .name] | length) == 0), .html_url]
+              | @tsv")
+            incomplete=()
+            while IFS=$'\t' read -r id draft complete url; do
+              [ -n "$id" ] || continue
+              if [ "$draft" != true ]; then
+                echo "::error::Nightly $TAG is already published. Retry on the next UTC date if assets are missing."
+                exit 1
+              fi
+              if [ "$complete" = true ]; then
+                echo "Complete draft: $url" >> "$GITHUB_STEP_SUMMARY"
+                exit 0
+              fi
+              incomplete+=("$id")
+            done <<< "$matches"
+            for id in "${incomplete[@]}"; do
               gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/$id"
             done
           fi
-          # Drafts are visible only to a token that can write, so check here.
           # Any error other than "not found" stops the run.
           if out=$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" 2>&1); then
             echo "::error::A release named $TAG already exists (perhaps a draft). Delete it or bump the version."
@@ -469,8 +488,7 @@ jobs:
           # release with missing assets.
           gh release create "$TAG" dist/* -R "$GITHUB_REPOSITORY" --draft --verify-tag \
             --title "Clast Browser v$LABEL" --notes-file notes.md "${flags[@]}"
-          expected=$(cd dist && printf '%s\n' * | sort)
-          uploaded=$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json assets --jq '.assets[] | select(.state == "uploaded") | .name' | sort)
+          uploaded=$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json assets --jq '.assets[] | select(.state == "uploaded") | .name' | LC_ALL=C sort)
           [ "$uploaded" = "$expected" ] || { echo "::error::Release $TAG is missing assets; it stays a draft."; exit 1; }
           if [ "$KEEP_DRAFT" != true ]; then
             gh release edit "$TAG" -R "$GITHUB_REPOSITORY" --draft=false
