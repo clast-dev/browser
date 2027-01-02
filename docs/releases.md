@@ -7,8 +7,8 @@ maintainer runs **Actions → Release → Run workflow** on `main`
 ## Install a nightly
 
 Choose a nightly from [Releases](https://github.com/clast-dev/browser/releases)
-and copy its full tag, including the leading `v`. For the Bash install methods
-below, set the tag in a shell at the repository root.
+and copy its full tag, including the leading `v`. For commands that take
+`"$tag"`, set it in Bash.
 
 ```sh
 read -rp 'Nightly tag: ' tag
@@ -26,7 +26,22 @@ Skip these steps if you use the default on-demand startup.
 
 ### Homebrew on Apple silicon
 
-On macOS 13 or later, generate a cask in a local tap. Skip the first command
+**Expect Gatekeeper to block first launch.** The app has an ad-hoc
+signature and no Apple notarization. Homebrew trust applies only to the
+cask. See the [local build instructions](../README.md#try-it-on-a-mac).
+
+On macOS 13 or later, quit the app and move any existing copy out of
+Applications. The [public tap](https://github.com/clast-dev/homebrew-tap)
+installs the nightly and links its CLI.
+
+```sh
+brew trust --cask clast-dev/tap/clast-browser-app@nightly
+brew install --cask clast-dev/tap/clast-browser-app@nightly
+```
+
+To remove it, quit the app and run `brew uninstall --cask clast-browser-app@nightly`.
+
+For a specific tag, generate a local cask from a checkout instead. Skip the first command
 if you already created the tap. Start with no other copy in Applications.
 
 ```sh
@@ -39,10 +54,7 @@ tap=$(brew --repository local/clast) &&
   brew install --cask local/clast/clast-browser
 ```
 
-The cask installs the app and links its CLI. Gatekeeper still applies.
-Read the nightly's first-open instructions before deciding whether to run
-an ad-hoc signed build. Use the app's updater for subsequent nightlies.
-To uninstall, quit the app and run `brew uninstall --cask local/clast/clast-browser`.
+To remove the local cask, quit the app and run `brew uninstall --cask local/clast/clast-browser`.
 
 ### Windows x64 setup
 
@@ -152,7 +164,7 @@ both as well.
 
 ### npm and npx on Linux
 
-For a local npm package, use the same `tag` in the repository root.
+Use Bash to pack the latest nightly directly from GitHub without a checkout.
 The package contains the verified command and notices, not the window. No
 npm registry account or install hook is needed. Use a fresh directory for
 each build and an npm prefix you own. npm resets file times on extraction, so the
@@ -160,15 +172,15 @@ launcher restores the binary's build time on first use. This lets the
 service tell which build is newer.
 
 ```sh
-installer="$PWD/scripts/install.sh"
 package_dir=$(mktemp -d)
-(cd "$package_dir" && bash "$installer" "$tag" --npm-pack)
+(cd "$package_dir" && curl -fsSL https://raw.githubusercontent.com/clast-dev/browser/main/scripts/install.sh | bash -s -- nightly --npm-pack)
 package=("$package_dir"/clast-browser-*.tgz)
 npx --offline --yes --package="${package[0]}" clast-browser --version
 npm install --global --offline "${package[0]}"
 ```
 
-Skip the last line for a one-off run. Use a persistent install for MCP or
+Skip the last line for a one-off run. For a specific tag, replace `nightly`
+with `"$tag"`. Use a persistent install for MCP or
 an OS service, since npx can discard cached packages. To remove the global
 package, run `npm uninstall --global clast-browser`.
 
@@ -206,11 +218,12 @@ To switch builds, set the new tag and repeat the block from `tap=` with
 `brew reinstall` in place of `brew install`. This also works for a rollback
 or two nightlies from the same day. Remove the formula's installation with
 `brew uninstall local/clast/clast-browser`. The formula installs the command, not the
-window. These npm and Homebrew packages are local to you.
+window.
 
 Maintainers can run `bash scripts/test-install.sh` on x86_64 Linux with npm
 to check the installer and package generation offline. The test uses a
-temporary home and fixture archives.
+temporary home and fixture archives. See [packaging for npm](npm.md) for
+the separate registry release process.
 
 ## What a release contains
 

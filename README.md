@@ -1,29 +1,69 @@
 # Clast Browser
 
-Clast Browser gives your coding agent a browser you can work in together.
-Open your app, pin feedback to an element, and compare the agent's capture of
-the fix with the original. Take control of the tab when you want to try
-something yourself, then hand it back.
+Watch your coding agent work in a live browser tab. Take control to try a
+change yourself, then hand the tab back. Keep your own tabs open alongside
+the agent's sessions.
 
-**Clast Browser is in early preview.** The desktop app runs on Apple silicon
-Macs. Agents can also work in headless Chromium on Linux and macOS. Features
-vary by engine, and the CLI, MCP tools, and SDK can still change.
+**Early preview.** The desktop app runs on Linux, Windows and Apple silicon
+Macs. Features vary by platform and engine. The CLI, MCP tools and SDK can
+still change.
 
-Pin a note to a button, send it to your agent, then compare the original and
-the updated button in the Notes panel.
-[Watch the 27-second recording](docs/captures/note-round-trip.mp4).
+[Linux](#linux) · [Windows](#windows) · [Mac](#try-it-on-a-mac) ·
+[Headless](#try-it-headless) · [Feature guide](docs/guide.md)
+
+[Watch the 27-second demo](docs/captures/note-round-trip.mp4). Pin a note to
+a button, send it to the agent and compare the original with the fix.
 
 [![The Mac app with a demo page on the left. The Notes panel on the right shows a note asking for a solid green button, the original pale button beside the returned green one, and the agent's answer.](docs/captures/note-answered.png)](docs/captures/note-round-trip.mp4)
 
 The Mac app after Claude Code changed the page and answered
 ([how it was captured](docs/captures/README.md)).
 
+## Linux
+
+On x86-64 Linux, the nightly installer adds **Clast Browser** to the desktop
+menu and installs the CLI. The window needs Wayland and Vulkan.
+Check the [Linux prerequisites](docs/releases.md#linux-prerequisites) first.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/clast-dev/browser/main/scripts/install.sh | bash -s -- nightly
+~/.local/bin/clast-browser-shell
+```
+
+In **Settings → Agents → Agent apps**, choose **Connect** for Claude Code,
+Codex or Antigravity. [Start a new session](#try-it-together).
+
+## Windows
+
+Look for `Clast-Browser-…-windows-x64-setup.exe` in the
+[nightlies](https://github.com/clast-dev/browser/releases). The installer
+is unsigned. [Check its checksum](docs/releases.md#windows-x64-setup), run
+setup and open **Clast Browser** from Start. Older builds have no installer.
+
+To connect Codex, run this in PowerShell. Setup leaves your `PATH` alone.
+
+```powershell
+$browser = "$env:LOCALAPPDATA\Programs\Clast Browser\clast-browser.exe"
+codex mcp add clast-browser -- "$browser" mcp --engine chromium
+```
+
+If the download is missing, build both programs from a checkout with the
+Rust MSVC toolchain. Use the full path to `target\debug\clast-browser.exe`
+in the Codex command above.
+
+```powershell
+cargo build --locked --bin clast-browser --bin clast-browser-shell
+.\target\debug\clast-browser-shell.exe
+```
+
 ## Try it on a Mac
 
-Download a macOS arm64 build from the [nightlies](https://github.com/clast-dev/browser/releases)
-and follow the release's opening instructions. You can also build the app
-from source on Apple silicon with macOS 13 or later and Rust installed through
-rustup.
+On Apple silicon with macOS 13 or later, the
+[Homebrew cask](docs/releases.md#homebrew-on-apple-silicon) installs the
+app and CLI. Nightlies have no Apple notarization. Expect Gatekeeper to
+block first launch, even with Homebrew.
+
+With Rust installed through rustup, you can build the app locally.
 
 ```sh
 git clone https://github.com/clast-dev/browser
@@ -33,12 +73,20 @@ open "target/release/Clast Browser.app"
 ```
 
 In the app, open **Settings → Agent apps** and choose **Connect** for Claude
-Code, Codex, or Antigravity. Start a new agent session with the browser open.
-Ask the agent to open your local app in Clast Browser and watch its tab for
-notes. If a join prompt appears, choose **Your window** and allow the request.
-Choose **Annotate**, pick an element and add a note, then send it from the
-Notes panel. When the agent answers, open either thumbnail in the panel to
-compare captures.
+Code, Codex or Antigravity.
+
+## Try it together
+
+Start a fresh agent session with Clast Browser open. Give the agent your
+local URL and ask it to open the page in Chromium and watch for notes.
+
+1. On Linux and Windows, open **Agent sessions** and select the agent's
+   tab. On Mac, check the project and agent before allowing a join request.
+2. Choose **Annotate**, pick an element and add a note. Send it from the
+   Notes panel when you're ready.
+3. When the agent answers, click a thumbnail to compare the captures.
+   Resolve the note or reply to ask for another change.
+
 The [walkthrough](docs/guide.md#pin-a-note-and-review-a-fix) has a local page
 you can use for a first try.
 
@@ -57,12 +105,8 @@ brew trust --formula clast-dev/tap/clast-browser-nightly
 brew install clast-dev/tap/clast-browser@nightly
 ```
 
-Without Homebrew, the install script takes the newest release, or else the
-newest alpha or nightly.
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/clast-dev/browser/main/scripts/install.sh | bash
-```
+You can also use the [Bash installer](#linux) or
+[run the Linux CLI with npm or npx](docs/releases.md#npm-and-npx-on-linux).
 
 On a Mac, the app includes the command. Other systems can
 [build it from source](docs/reference.md#quickstart).
@@ -75,9 +119,6 @@ claude mcp add -s user clast-browser -- clast-browser mcp --engine chromium
 codex mcp add clast-browser -- clast-browser mcp --engine chromium
 agy mcp add clast-browser -- clast-browser mcp --engine chromium
 ```
-
-If the script also installed the window, you can use **Settings → Agents →
-Connect** there instead.
 
 Start a fresh agent session and give it this first task.
 
@@ -94,8 +135,7 @@ is still downloading. Retry once it finishes.
   SDK, or write a feature that works beside an agent.
 - [Technical reference](docs/reference.md) for the CLI, MCP, SDK, service
   configuration, and engine details.
-- [Release assets and installation details](docs/releases.md) for the Mac app
-  and the Linux x86-64 binary.
+- [Downloads, updates and removal](docs/releases.md) for all three platforms.
 - [Contributing](CONTRIBUTING.md) and [private vulnerability reporting](SECURITY.md).
 
 Licensed under [Apache-2.0](LICENSE). See [NOTICE](NOTICE) for attribution.
@@ -114,7 +154,7 @@ Licensed under [Apache-2.0](LICENSE). See [NOTICE](NOTICE) for attribution.
 | `crates/engine-webkit` | Standalone macOS engine backed by WKWebView. |
 | `crates/engine-hosted` | Forwards calls to the app that hosts a workspace. |
 | `crates/view` | Hosts native page views and presents the active tab. |
-| `crates/shell` | [Native macOS app](crates/shell/README.md). |
+| `crates/shell` | [Desktop app](crates/shell/README.md) for macOS, Linux and Windows. |
 | `crates/kit` | Tabs, page input, address bar and saved logins for any browser UI, without its widgets. |
 | `crates/cursor` | [Agent cursor](docs/agent-cursor.md) settings, motion, and rendering. |
 | `crates/avatar` | Session avatars. |
