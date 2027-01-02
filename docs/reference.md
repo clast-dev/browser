@@ -866,7 +866,8 @@ shows no processor time or memory there, and Firefox workspaces and
 `cargo run --locked -p clast-browser-shell` opens the window there, the same one
 as on Linux: the agents' sessions, one watched Chromium tab to take over and
 hand back, and tabs of your own. Its icon in the taskbar's notification area lists the agents'
-requests. No release asset or installer holds the window for Windows yet.
+requests. The [Windows x64 setup](releases.md#windows-x64-setup) installs the
+window and command together.
 
 Start the daemon on those paths, then build the clients:
 

@@ -7,8 +7,8 @@ maintainer runs **Actions → Release → Run workflow** on `main`
 ## Install a nightly
 
 Choose a nightly from [Releases](https://github.com/clast-dev/browser/releases)
-and copy its full tag, including the leading `v`. In a Bash shell at the
-repository root, set the tag and pick one install method below. Each uses curl.
+and copy its full tag, including the leading `v`. For the Bash install methods
+below, set the tag in a shell at the repository root.
 
 ```sh
 read -rp 'Nightly tag: ' tag
@@ -43,6 +43,28 @@ The cask installs the app and links its CLI. Gatekeeper still applies.
 Read the nightly's first-open instructions before deciding whether to run
 an ad-hoc signed build. Use the app's updater for subsequent nightlies.
 To uninstall, quit the app and run `brew uninstall --cask local/clast/clast-browser`.
+
+### Windows x64 setup
+
+Download `Clast-Browser-<label>-windows-x64-setup.exe` and `SHA256SUMS` from the
+same release. In PowerShell, run `Get-FileHash -Algorithm SHA256 <setup.exe>`
+and compare the hash with the setup file's line in `SHA256SUMS`. The installer
+is unsigned, so Windows SmartScreen may show a warning.
+
+Run setup, then open **Clast Browser** from Start. Setup installs the window,
+command and notices under `%LOCALAPPDATA%\Programs\Clast Browser` for your
+account. To run the command in PowerShell, use its full path.
+
+```powershell
+& "$env:LOCALAPPDATA\Programs\Clast Browser\clast-browser.exe" --version
+```
+
+To upgrade or roll back, finish your sessions, quit Clast Browser from the
+tray icon and stop any remaining `clast-browser.exe` from this installation
+in Task Manager. Run the other version's setup. To remove Clast Browser,
+quit it the same way, then choose **Clast Browser** under **Settings →
+Apps → Installed apps** and select **Uninstall**. Your browser state and
+downloaded engines stay in their own directories.
 
 ### Linux prerequisites
 
@@ -196,11 +218,12 @@ temporary home and fixture archives.
 | ---------------------------------------- | ---------------------------------------------------------------------------------------------- |
 | `Clast-Browser-<label>-macos-arm64.zip`  | `Clast Browser.app` for Apple silicon, macOS 13 or later, built by `scripts/mac-app.sh`.        |
 | `clast-browser-<label>-linux-x86_64.tar.gz` | The `clast-browser` command (service, MCP server, CLI), its window `clast-browser-shell`, `LICENSE`, `NOTICE`, third-party notices. |
-| `SHA256SUMS`                             | SHA-256 of both.                                                                               |
+| `Clast-Browser-<label>-windows-x64-setup.exe` | Per-user Windows x64 installer with the command, desktop shell, Start menu shortcut and notices. |
+| `SHA256SUMS`                             | SHA-256 of each download.                                                                      |
 
 New builds include `LICENSE`, `NOTICE` and `THIRD-PARTY-NOTICES.md` in
-both archives. On macOS, look in `Clast Browser.app/Contents/Resources`.
-On Linux, look beside the executable. Older Mac bundles may contain only
+every package. On macOS, look in `Clast Browser.app/Contents/Resources`.
+On Linux and Windows, look beside the executable. Older Mac bundles may contain only
 the third-party notices.
 
 Unpack the Mac zip with Finder or `ditto -x -k`. Plain `unzip` drops
@@ -208,7 +231,7 @@ extended attributes, and with them the signature of the shell script
 `Contents/MacOS/login-clast-browser`, so the bundle then fails
 `codesign --verify`. A Mach-O login launcher would remove that limit.
 
-Both download their pinned browser engine on first start; no engine ships in
+The service downloads its pinned browser engine on first start; no engine ships in
 an asset. The Linux binaries are built in an AlmaLinux 9 container, so they run
 on glibc 2.34 and newer; `scripts/release-package.sh` checks that. Linux arm64
 and a standalone macOS CLI are not built yet: neither has a native test run
@@ -289,16 +312,16 @@ way. To retry after a failed run, delete the tag and draft it left behind.
 
 ## What a run checks
 
-1. It runs from `main` only, one release at a time, and only on fresh
-   ephemeral Blacksmith runners, never on a self-hosted runner.
+1. It runs from `main` only, one release at a time, on ephemeral Blacksmith
+   and GitHub-hosted runners.
 2. The tag and any release (draft included) with that name must not exist;
    the tag is created through the API, so one created meanwhile fails the run
    instead of moving the release to another commit. A nightly deletes a
    draft of its own name that a failed run left behind and reuses such a
    tag when it names the same commit. It never deletes a tag or a published
    nightly.
-3. CI's latest push run on `main` for the commit (its `test` and `licenses`
-   jobs) passed. The run does not repeat it.
+3. CI's latest push run on `main` for the commit passed. The run does not
+   repeat it.
 4. It runs no native window test; some depend on the desktop session's window
    occlusion. PRs run only a risky area's window tests (`AGENTS.md`). An
    alpha or release needs a passing `window` job of the Window tests workflow
@@ -306,19 +329,32 @@ way. To retry after a failed run, delete the tag and draft it left behind.
    since, otherwise run **Actions → Window tests** on `main` first. The
    programs that workflow leaves out still need a maintainer's Mac. A nightly
    needs no window run.
-5. `scripts/release-package.sh` builds each asset from a clean tree, unpacks
+5. `scripts/release-package.sh` builds the Mac and Linux assets from a clean tree, unpacks
    it again and checks that the packaged `clast-browser --version` names the
    commit. On Linux it also starts the packaged window far enough to load the
    libraries it links; it opens no window. It verifies the app's signature,
    and for the release channel the stapled ticket and a Gatekeeper assessment.
 6. The macOS job opens the unpacked app and waits for its shell process.
-7. Assets go to a draft first; it is published only when all three are there.
+7. The Windows job runs `scripts/windows-package.ps1` using Inno Setup 6 and
+   the third-party notices from the Linux job. It installs the setup,
+   verifies the command's build ID, binaries, notices and Start menu shortcut,
+   and checks that upgrade and uninstall preserve files that setup did not
+   install. CI runs the same installer smoke on Windows with debug builds.
+8. Assets go to a draft first. It publishes only when the three platform
+   packages and `SHA256SUMS` are uploaded.
 
 Run the packaging locally the same way:
 
 ```sh
 scripts/release-package.sh macos 0.1.0-local dist   # on an Apple silicon Mac
 scripts/release-package.sh linux 0.1.0-local dist   # on x86_64 Linux
+```
+
+On x64 Windows, install Inno Setup 6 and use PowerShell 7. Copy
+`THIRD-PARTY-NOTICES.md` from the same commit's Linux build or CI notices artifact.
+
+```powershell
+./scripts/windows-package.ps1 -Label 0.1.0-local -OutputDirectory dist -Notices target/THIRD-PARTY-NOTICES.md
 ```
 
 On a Linux with a newer glibc than 2.34 the script builds and then fails its

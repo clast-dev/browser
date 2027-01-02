@@ -93,6 +93,9 @@ jobs:
           cargo clippy --manifest-path scripts/check/Cargo.toml --all-targets --locked -- -D warnings
           cargo test --manifest-path scripts/check/Cargo.toml --locked
 
+      - name: Check the Linux installer offline
+        run: bash scripts/test-install.sh
+
       # Build tests and `clast-browser` once with unified workspace features so
       # the steps below reuse the same artifacts without rebuilding.
       - name: Build test targets
@@ -202,10 +205,11 @@ jobs:
             [ -e "$lib" ] && LD_LIBRARY_PATH="$(dirname "$lib")" ldd "$lib" | grep 'not found' || true
           done
 
-  # The service, CLI and MCP server. The shell and the memory benchmark have no
-  # Windows build.
+  # The service, CLI, MCP server and desktop shell. The memory benchmark
+  # has no Windows build.
   windows:
     name: windows
+    needs: licenses
     if: github.event_name != 'schedule'
     runs-on: windows-2025
     timeout-minutes: 45
@@ -296,6 +300,24 @@ jobs:
         with:
           name: windows-window
           path: target/windows-window
+          retention-days: 14
+
+      - name: Download third-party notices
+        uses: actions/download-artifact@v8
+        with:
+          name: third-party-notices
+          path: target/installer-notices
+
+      - name: Build and exercise the Windows installer
+        timeout-minutes: 10
+        run: ./scripts/windows-package.ps1 -Label 0.0.0-ci -OutputDirectory target/windows-ci -Notices target/installer-notices/THIRD-PARTY-NOTICES.md -DebugBuild -Smoke
+
+      - name: Upload the tested Windows installer
+        uses: actions/upload-artifact@v7
+        with:
+          name: windows-installer
+          path: target/windows-ci/Clast-Browser-0.0.0-ci-windows-x64-setup.exe
+          if-no-files-found: error
           retention-days: 14
 
       - name: Save Cargo registry and build outputs
