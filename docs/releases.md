@@ -7,8 +7,8 @@ maintainer runs **Actions → Release → Run workflow** on `main`
 ## Install a nightly
 
 Choose a nightly from [Releases](https://github.com/clast-dev/browser/releases)
-and copy its full tag, including the leading `v`. In a Bash shell at the
-repository root, set the tag and pick one install method below. Each uses curl.
+and copy its full tag, including the leading `v`. For commands that take
+`"$tag"`, set it in Bash.
 
 ```sh
 read -rp 'Nightly tag: ' tag
@@ -26,7 +26,22 @@ Skip these steps if you use the default on-demand startup.
 
 ### Homebrew on Apple silicon
 
-On macOS 13 or later, generate a cask in a local tap. Skip the first command
+**Expect Gatekeeper to block first launch.** The app has an ad-hoc
+signature and no Apple notarization. Homebrew trust applies only to the
+cask. See the [local build instructions](../README.md#try-it-on-a-mac).
+
+On macOS 13 or later, quit the app and move any existing copy out of
+Applications. The [public tap](https://github.com/clast-dev/homebrew-tap)
+installs the nightly and links its CLI.
+
+```sh
+brew trust --cask clast-dev/tap/clast-browser-app@nightly
+brew install --cask clast-dev/tap/clast-browser-app@nightly
+```
+
+To remove it, quit the app and run `brew uninstall --cask clast-browser-app@nightly`.
+
+For a specific tag, generate a local cask from a checkout instead. Skip the first command
 if you already created the tap. Start with no other copy in Applications.
 
 ```sh
@@ -39,10 +54,35 @@ tap=$(brew --repository local/clast) &&
   brew install --cask local/clast/clast-browser
 ```
 
-The cask installs the app and links its CLI. Gatekeeper still applies.
-Read the nightly's first-open instructions before deciding whether to run
-an ad-hoc signed build. Use the app's updater for subsequent nightlies.
-To uninstall, quit the app and run `brew uninstall --cask local/clast/clast-browser`.
+To remove the local cask, quit the app and run `brew uninstall --cask local/clast/clast-browser`.
+
+### Windows x64 setup
+
+Download `Clast-Browser-<label>-windows-x64-setup.exe` and `SHA256SUMS` from the
+same release. Enter the downloaded installer's path when prompted in PowerShell,
+then compare the hash with the setup file's line in `SHA256SUMS`.
+
+```powershell
+$setup = Read-Host "Path to the downloaded installer"
+Get-FileHash -Algorithm SHA256 -LiteralPath "$setup"
+```
+
+The installer is unsigned, so Windows SmartScreen may show a warning.
+
+Run setup, then open **Clast Browser** from Start. Setup installs the window,
+command and notices under `%LOCALAPPDATA%\Programs\Clast Browser` for your
+account. To run the command in PowerShell, use its full path.
+
+```powershell
+& "$env:LOCALAPPDATA\Programs\Clast Browser\clast-browser.exe" --version
+```
+
+To upgrade or roll back, finish your sessions, quit Clast Browser from the
+tray icon and stop any remaining `clast-browser.exe` from this installation
+in Task Manager. Run the other version's setup. To remove Clast Browser,
+quit it the same way, then choose **Clast Browser** under **Settings →
+Apps → Installed apps** and select **Uninstall**. Your browser state and
+downloaded engines stay in their own directories.
 
 ### Linux prerequisites
 
@@ -130,7 +170,7 @@ both as well.
 
 ### npm and npx on Linux
 
-For a local npm package, use the same `tag` in the repository root.
+Use Bash to pack the latest nightly directly from GitHub without a checkout.
 The package contains the verified command and notices, not the window. No
 npm registry account or install hook is needed. Use a fresh directory for
 each build and an npm prefix you own. npm resets file times on extraction, so the
@@ -138,15 +178,15 @@ launcher restores the binary's build time on first use. This lets the
 service tell which build is newer.
 
 ```sh
-installer="$PWD/scripts/install.sh"
 package_dir=$(mktemp -d)
-(cd "$package_dir" && bash "$installer" "$tag" --npm-pack)
+(cd "$package_dir" && curl -fsSL https://raw.githubusercontent.com/clast-dev/browser/main/scripts/install.sh | bash -s -- nightly --npm-pack)
 package=("$package_dir"/clast-browser-*.tgz)
 npx --offline --yes --package="${package[0]}" clast-browser --version
 npm install --global --offline "${package[0]}"
 ```
 
-Skip the last line for a one-off run. Use a persistent install for MCP or
+Skip the last line for a one-off run. For a specific tag, replace `nightly`
+with `"$tag"`. Use a persistent install for MCP or
 an OS service, since npx can discard cached packages. To remove the global
 package, run `npm uninstall --global clast-browser`.
 
@@ -184,11 +224,12 @@ To switch builds, set the new tag and repeat the block from `tap=` with
 `brew reinstall` in place of `brew install`. This also works for a rollback
 or two nightlies from the same day. Remove the formula's installation with
 `brew uninstall local/clast/clast-browser`. The formula installs the command, not the
-window. These npm and Homebrew packages are local to you.
+window.
 
 Maintainers can run `bash scripts/test-install.sh` on x86_64 Linux with npm
 to check the installer and package generation offline. The test uses a
-temporary home and fixture archives.
+temporary home and fixture archives. See [packaging for npm](npm.md) for
+the separate registry release process.
 
 ## What a release contains
 
@@ -196,11 +237,12 @@ temporary home and fixture archives.
 | ---------------------------------------- | ---------------------------------------------------------------------------------------------- |
 | `Clast-Browser-<label>-macos-arm64.zip`  | `Clast Browser.app` for Apple silicon, macOS 13 or later, built by `scripts/mac-app.sh`.        |
 | `clast-browser-<label>-linux-x86_64.tar.gz` | The `clast-browser` command (service, MCP server, CLI), its window `clast-browser-shell`, `LICENSE`, `NOTICE`, third-party notices. |
-| `SHA256SUMS`                             | SHA-256 of both.                                                                               |
+| `Clast-Browser-<label>-windows-x64-setup.exe` | Per-user Windows x64 installer with the command, desktop shell, Start menu shortcut and notices. |
+| `SHA256SUMS`                             | SHA-256 of each download.                                                                      |
 
 New builds include `LICENSE`, `NOTICE` and `THIRD-PARTY-NOTICES.md` in
-both archives. On macOS, look in `Clast Browser.app/Contents/Resources`.
-On Linux, look beside the executable. Older Mac bundles may contain only
+every package. On macOS, look in `Clast Browser.app/Contents/Resources`.
+On Linux and Windows, look beside the executable. Older Mac bundles may contain only
 the third-party notices.
 
 Unpack the Mac zip with Finder or `ditto -x -k`. Plain `unzip` drops
@@ -208,7 +250,7 @@ extended attributes, and with them the signature of the shell script
 `Contents/MacOS/login-clast-browser`, so the bundle then fails
 `codesign --verify`. A Mach-O login launcher would remove that limit.
 
-Both download their pinned browser engine on first start; no engine ships in
+The service downloads its pinned browser engine on first start; no engine ships in
 an asset. The Linux binaries are built in an AlmaLinux 9 container, so they run
 on glibc 2.34 and newer; `scripts/release-package.sh` checks that. Linux arm64
 and a standalone macOS CLI are not built yet: neither has a native test run
@@ -221,8 +263,8 @@ behind it.
   publishes it as a GitHub prerelease tagged
   `v<version>-nightly.<yyyymmdd>.<short sha>`: the build date (UTC) and the
   commit. Every published nightly and its tag stay, so install commands,
-  rollbacks and links keep working. When that commit already has a nightly,
-  the run publishes nothing.
+  rollbacks and links keep working. When that commit already has a complete
+  nightly, the run publishes nothing.
 - **alpha**: tag `v<version>-alpha.<n>`, a GitHub prerelease, with `n` one
   past the highest existing alpha of that version. Cut one when there is
   something worth announcing, after adding its notes to `CHANGELOG.md`.
@@ -285,20 +327,25 @@ A local build prints just the commit.
 
 Tick **draft** to keep the GitHub Release as a draft for review; publish it
 from the Releases page. The run creates the tag at the checked commit either
-way. To retry after a failed run, delete the tag and draft it left behind.
+way. To retry an alpha or release after a failed run, delete the tag and draft
+it left behind. A complete nightly draft for the commit stays available for
+review and publication across UTC dates. A retry stops if an incomplete draft
+uses the planned tag. Inspect it in Releases and remove the incomplete draft
+before retrying with that tag. If a published nightly is missing assets, run
+the workflow on the next UTC date to get a new tag.
 
 ## What a run checks
 
-1. It runs from `main` only, one release at a time, and only on fresh
-   ephemeral Blacksmith runners, never on a self-hosted runner.
-2. The tag and any release (draft included) with that name must not exist;
-   the tag is created through the API, so one created meanwhile fails the run
-   instead of moving the release to another commit. A nightly deletes a
-   draft of its own name that a failed run left behind and reuses such a
-   tag when it names the same commit. It never deletes a tag or a published
-   nightly.
-3. CI's latest push run on `main` for the commit (its `test` and `licenses`
-   jobs) passed. The run does not repeat it.
+1. It runs from `main` only, one release at a time, on ephemeral Blacksmith
+   and GitHub-hosted runners.
+2. An alpha or release needs an unused tag. The API creates the tag at the
+   checked commit and stops if another process creates the tag first. A
+   nightly can reuse an existing tag at the checked commit when the tag has
+   no release. A published nightly with the planned tag and missing assets
+   stops the run before the builds. The publish job also checks drafts using
+   its write token.
+3. CI's latest push run on `main` for the commit passed. The run does not
+   repeat it.
 4. It runs no native window test; some depend on the desktop session's window
    occlusion. PRs run only a risky area's window tests (`AGENTS.md`). An
    alpha or release needs a passing `window` job of the Window tests workflow
@@ -306,19 +353,34 @@ way. To retry after a failed run, delete the tag and draft it left behind.
    since, otherwise run **Actions → Window tests** on `main` first. The
    programs that workflow leaves out still need a maintainer's Mac. A nightly
    needs no window run.
-5. `scripts/release-package.sh` builds each asset from a clean tree, unpacks
+5. `scripts/release-package.sh` builds the Mac and Linux assets from a clean tree, unpacks
    it again and checks that the packaged `clast-browser --version` names the
    commit. On Linux it also starts the packaged window far enough to load the
    libraries it links; it opens no window. It verifies the app's signature,
    and for the release channel the stapled ticket and a Gatekeeper assessment.
 6. The macOS job opens the unpacked app and waits for its shell process.
-7. Assets go to a draft first; it is published only when all three are there.
+7. The Windows job runs `scripts/windows-package.ps1` using Inno Setup 6 and
+   the third-party notices from the Linux job. It installs the setup,
+   verifies the command's build ID, binaries, notices and Start menu shortcut,
+   and checks that uninstall preserves files that setup did not install.
+   Windows CI installs to the default per-user folder, opens the app from
+   its Start menu shortcut, and tests upgrade and rollback between two
+   debug package versions.
+8. Assets go to a draft first. It publishes only when the three platform
+   packages and `SHA256SUMS` are uploaded.
 
 Run the packaging locally the same way:
 
 ```sh
 scripts/release-package.sh macos 0.1.0-local dist   # on an Apple silicon Mac
 scripts/release-package.sh linux 0.1.0-local dist   # on x86_64 Linux
+```
+
+On x64 Windows, install Inno Setup 6 and use PowerShell 7. Copy
+`THIRD-PARTY-NOTICES.md` from the same commit's Linux build or CI notices artifact.
+
+```powershell
+./scripts/windows-package.ps1 -Label 0.1.0-local -OutputDirectory target/windows-local -Notices target/THIRD-PARTY-NOTICES.md
 ```
 
 On a Linux with a newer glibc than 2.34 the script builds and then fails its

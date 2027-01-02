@@ -28,8 +28,7 @@ permissions:
   contents: read
 
 jobs:
-  # Release jobs run on fresh, ephemeral Blacksmith runners, never on a
-  # self-hosted runner.
+  # Release jobs run on fresh, ephemeral Blacksmith or GitHub-hosted runners.
   prepare:
     name: prepare
     runs-on: blacksmith-2vcpu-ubuntu-2404
@@ -82,20 +81,40 @@ jobs:
           case "$CHANNEL" in
             nightly)
               short=$(git rev-parse --short HEAD)
-              # Skip only a complete nightly of this commit: a failed publish
-              # can leave a draft or a tag alone, which this run replaces or reuses.
-              # Every page, since nightlies are never deleted: one number per page.
-              assets=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq "[.[]
+              # Only a complete, published nightly of this commit satisfies the run.
+              # Every page, since nightlies are never deleted.
+              complete=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq ".[]
                 | select(.draft | not)
                 | select(.tag_name | startswith(\"v$version-nightly.\") and endswith(\".$short\"))
-                | .assets | length] | max // 0" | sort -n | tail -1)
-              if [ "$assets" -eq 3 ]; then
+                | (.tag_name | ltrimstr(\"v\")) as \$label
+                | select(([
+                    \"Clast-Browser-\" + \$label + \"-macos-arm64.zip\",
+                    \"clast-browser-\" + \$label + \"-linux-x86_64.tar.gz\",
+                    \"Clast-Browser-\" + \$label + \"-windows-x64-setup.exe\",
+                    \"SHA256SUMS\"
+                  ] - [.assets[] | select(.state == \"uploaded\") | .name] | length) == 0)
+                | .tag_name")
+              if [ -n "$complete" ]; then
                 echo "skip=true" >> "$GITHUB_OUTPUT"
                 echo "$sha already has a nightly; nothing to publish." >> "$GITHUB_STEP_SUMMARY"
                 exit 0
               fi
+              if [ ! -f scripts/windows-package.ps1 ]; then
+                echo "skip=true" >> "$GITHUB_OUTPUT"
+                echo "Waiting for a green main commit with Windows packaging." >> "$GITHUB_STEP_SUMMARY"
+                exit 0
+              fi
               label="$version-nightly.$(date -u +%Y%m%d).$short"
-              tag="v$label" ;;
+              tag="v$label"
+              if out=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" --jq .draft 2>&1); then
+                if [ "$out" != true ]; then
+                  echo "::error::Published nightly $tag has an incomplete asset set. Retry on the next UTC date for a new tag."
+                  exit 1
+                fi
+              elif [[ $out != *"HTTP 404"* ]]; then
+                echo "::error::Could not look up release $tag: $out"
+                exit 1
+              fi ;;
             alpha)
               # The next free alpha number for this version.
               last=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/v$version-alpha." \
@@ -108,20 +127,17 @@ jobs:
             *) echo "::error::Unknown channel $CHANNEL"; exit 1 ;;
           esac
           # An early answer, to save the builds; publish creates the tag
-          # atomically. Any lookup error other than 404 stops the run. A
-          # nightly tag that exists was left by a failed run of this commit
-          # today; publish reuses it.
-          if [ "$CHANNEL" = nightly ]; then
-            :
-          elif out=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" 2>&1); then
-            echo "::error::Tag $tag already exists. Bump the version in Cargo.toml by PR, or, if a failed run left it behind, delete the tag and its draft release."
-            exit 1
-          elif [[ $out != *"HTTP 404"* ]]; then
-            echo "::error::Could not look up tag $tag: $out"
-            exit 1
+          # atomically. Nightlies can reuse their existing tag.
+          if [ "$CHANNEL" != nightly ]; then
+            if out=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" 2>&1); then
+              echo "::error::Tag $tag already exists. Bump the version in Cargo.toml by PR, or, if a failed run left it behind, delete the tag and its draft release."
+              exit 1
+            elif [[ $out != *"HTTP 404"* ]]; then
+              echo "::error::Could not look up tag $tag: $out"
+              exit 1
+            fi
           fi
-          # Release only a commit whose CI push run on main passed (its test
-          # and licenses jobs); this does not rerun it.
+          # Release only a commit whose CI push run on main passed.
           conclusion=$(gh api "$ci_runs&head_sha=$sha&per_page=20" \
             --jq '[.workflow_runs[]] | sort_by(.created_at) | last | .conclusion // "missing"')
           if [ "$conclusion" != success ]; then
@@ -310,9 +326,55 @@ jobs:
           path: dist/
           if-no-files-found: error
 
+      - name: Upload notices for the Windows installer
+        uses: actions/upload-artifact@v7
+        with:
+          name: windows-notices
+          path: target/THIRD-PARTY-NOTICES.md
+          if-no-files-found: error
+
+  windows:
+    name: windows
+    needs: [prepare, linux]
+    if: needs.prepare.outputs.skip != 'true'
+    runs-on: windows-2025
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+          persist-credentials: false
+
+      - name: Setup Rust
+        run: |
+          rustup toolchain install
+          cargo --version
+
+      - name: Download third-party notices
+        uses: actions/download-artifact@v8
+        with:
+          name: windows-notices
+          path: target/installer-notices
+
+      - name: Build and exercise the Windows installer
+        env:
+          LABEL: ${{ needs.prepare.outputs.label }}
+        run: ./scripts/windows-package.ps1 -Label $env:LABEL -OutputDirectory dist -Notices target/installer-notices/THIRD-PARTY-NOTICES.md -Smoke
+
+      - name: Upload
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-windows
+          path: dist/Clast-Browser-*-windows-x64-setup.exe
+          if-no-files-found: error
+
   publish:
     name: publish
-    needs: [prepare, macos, linux]
+    needs: [prepare, macos, linux, windows]
     runs-on: blacksmith-2vcpu-ubuntu-2404
     timeout-minutes: 10
     # The only job that can write: it creates the tag and the GitHub Release.
@@ -336,11 +398,17 @@ jobs:
         env:
           CHANNEL: ${{ inputs.channel || 'nightly' }}
           VERSION: ${{ needs.prepare.outputs.version }}
+          LABEL: ${{ needs.prepare.outputs.label }}
           SHA: ${{ needs.prepare.outputs.sha }}
         run: |
           cd dist
-          [ "$(ls | wc -l)" -eq 2 ] || { echo "::error::Expected 2 assets, got: $(ls)"; exit 1; }
-          sha256sum * > SHA256SUMS
+          assets=("Clast-Browser-$LABEL-macos-arm64.zip" "clast-browser-$LABEL-linux-x86_64.tar.gz"
+            "Clast-Browser-$LABEL-windows-x64-setup.exe")
+          for asset in "${assets[@]}"; do
+            [ -s "$asset" ] || { echo "::error::Missing or empty asset $asset"; exit 1; }
+          done
+          [ "$(ls -A | wc -l)" -eq "${#assets[@]}" ] || { echo "::error::Unexpected assets: $(ls -A)"; exit 1; }
+          sha256sum "${assets[@]}" > SHA256SUMS
           cat SHA256SUMS
           cd ..
           {
@@ -354,7 +422,8 @@ jobs:
             fi
             echo "- \`Clast-Browser-*-macos-arm64.zip\`: the Mac app (Apple silicon, macOS 13 or later), with \`clast-browser\` inside \`Contents/MacOS\`. Open the zip in Finder or with \`ditto -x -k\`; plain \`unzip\` drops the login launcher's signature."
             echo "- \`clast-browser-*-linux-x86_64.tar.gz\`: the \`clast-browser\` command for x86_64 Linux (service, MCP server and CLI) and its window, \`clast-browser-shell\`. \`scripts/install.sh\` adds the window to the desktop menu."
-            echo "- Both download their pinned browser engine on first start. Verify downloads with \`SHA256SUMS\`."
+            echo "- \`Clast-Browser-*-windows-x64-setup.exe\`: per-user Windows x64 setup with the \`clast-browser.exe\` command and the Clast Browser Start menu shortcut. The unsigned installer may prompt in SmartScreen."
+            echo "- The service downloads its pinned browser engine on first start. Verify downloads with \`SHA256SUMS\`."
             echo
             # The CHANGELOG section for this version, without its heading.
             awk -v v="$VERSION" '$0 ~ "^## " v "( |$)" {on=1; next} /^## / {on=0} on' CHANGELOG.md
@@ -365,22 +434,52 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.prepare.outputs.tag }}
           LABEL: ${{ needs.prepare.outputs.label }}
+          VERSION: ${{ needs.prepare.outputs.version }}
           SHA: ${{ needs.prepare.outputs.sha }}
           CHANNEL: ${{ inputs.channel || 'nightly' }}
           KEEP_DRAFT: ${{ inputs.draft }}
         run: |
-          # A failed nightly run of this commit today can leave a draft and a
-          # tag with this name. Delete only the draft, by id; the tag is
-          # reused below. No tag and no published nightly is deleted: the
-          # check below stops the run on a published one.
+          expected=$(cd dist && printf '%s\n' * | LC_ALL=C sort)
+          # Only this job can see drafts. Recheck published releases too:
+          # a maintainer may have published a draft while the builds ran.
           if [ "$CHANNEL" = nightly ]; then
-            drafts=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
-              --jq ".[] | select(.draft and .tag_name == \"$TAG\") | .id")
-            for id in $drafts; do
-              gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/$id"
-            done
+            short=${LABEL##*.}
+            matches=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq ".[]
+              | select(.tag_name | startswith(\"v$VERSION-nightly.\") and endswith(\".$short\"))
+              | (.tag_name | ltrimstr(\"v\")) as \$label
+              | ([
+                  \"Clast-Browser-\" + \$label + \"-macos-arm64.zip\",
+                  \"clast-browser-\" + \$label + \"-linux-x86_64.tar.gz\",
+                  \"Clast-Browser-\" + \$label + \"-windows-x64-setup.exe\",
+                  \"SHA256SUMS\"
+                ] - [.assets[] | select(.state == \"uploaded\") | .name] | length == 0) as \$complete
+              | [.tag_name, .draft, \$complete, .html_url]
+              | @tsv")
+            existing=
+            while IFS=$'\t' read -r tag draft complete url; do
+              [ -n "$tag" ] || continue
+              if [ "$complete" = true ]; then
+                kind=release
+                if [ "$draft" = true ]; then
+                  kind=draft
+                  echo "::warning::Nightly $tag is a complete draft awaiting review. No new release will be published for this commit."
+                fi
+                existing="Complete $kind: $url"
+              elif [ "$tag" != "$TAG" ]; then
+                continue
+              elif [ "$draft" = true ]; then
+                echo "::error::Nightly $TAG has an incomplete draft. Inspect it in Releases before retrying."
+                exit 1
+              else
+                echo "::error::Nightly $TAG is already published with missing assets. Retry on the next UTC date."
+                exit 1
+              fi
+            done <<< "$matches"
+            if [ -n "$existing" ]; then
+              echo "$existing" >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
           fi
-          # Drafts are visible only to a token that can write, so check here.
           # Any error other than "not found" stops the run.
           if out=$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" 2>&1); then
             echo "::error::A release named $TAG already exists (perhaps a draft). Delete it or bump the version."
@@ -405,8 +504,8 @@ jobs:
           # release with missing assets.
           gh release create "$TAG" dist/* -R "$GITHUB_REPOSITORY" --draft --verify-tag \
             --title "Clast Browser v$LABEL" --notes-file notes.md "${flags[@]}"
-          uploaded=$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json assets --jq '.assets | length')
-          [ "$uploaded" -eq 3 ] || { echo "::error::Release $TAG has $uploaded assets, expected 3; it stays a draft."; exit 1; }
+          uploaded=$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json assets --jq '.assets[] | select(.state == "uploaded") | .name' | LC_ALL=C sort)
+          [ "$uploaded" = "$expected" ] || { echo "::error::Release $TAG is missing assets; it stays a draft."; exit 1; }
           if [ "$KEEP_DRAFT" != true ]; then
             gh release edit "$TAG" -R "$GITHUB_REPOSITORY" --draft=false
           fi
