@@ -233,8 +233,8 @@ mod tests {
                 &("org.kde.StatusNotifierItem", "Status"),
             )
             .await
-            .unwrap();
-        let status: zbus::zvariant::OwnedValue = status.body().deserialize().unwrap();
+            .expect("the item answers");
+        let status: zbus::OwnedVariant = status.body().deserialize().unwrap();
         String::try_from(status).unwrap() == "NeedsAttention"
     }
 
@@ -284,7 +284,7 @@ mod tests {
         let again = timeout(SOON, items.recv()).await;
         let name = again.expect("the item is offered again").unwrap();
         // The panel hears of an item before `offer_item` has it. One that
-        // changes is there, and what came before is about the first bus.
+        // changes is there, and the events so far are not about its loss.
         let request = ("w1/r1".to_owned(), "Ab needs you: sign in".to_owned());
         listed.send((String::new(), vec![request])).unwrap();
         let changes = timeout(SOON, async {
