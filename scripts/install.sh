@@ -9,7 +9,7 @@ set -euo pipefail
 {
 
 fail() { echo "install.sh: $*" >&2; exit 1; }
-usage="install.sh [nightly | vX.Y.Z | vX.Y.Z-alpha.N | vX.Y.Z-nightly.YYYYMMDD.COMMIT] [--npm-pack | --brew-formula | --brew-cask]"
+usage="install.sh [nightly | vX.Y.Z | vX.Y.Z-alpha.N | vX.Y.Z-nightly.YYYYMMDD.COMMIT] [--npm-pack | --npm-public-pack | --brew-formula | --brew-cask]"
 number='[0-9]+\.[0-9]+\.[0-9]+'
 alpha='-alpha\.[0-9]+'
 nightly='-nightly\.[0-9]{8}\.[0-9a-f]{7,40}'
@@ -26,6 +26,9 @@ elif [[ ${1-} == v* ]]; then
 fi
 mode=${1-}
 [[ $# -le 1 ]] || fail "$usage"
+if [[ $mode == --npm-public-pack && -z $tag ]]; then
+  fail "a registry package requires an exact release tag"
+fi
 if [[ -z $tag ]]; then
   # Nightlies are never deleted, so read pages until one holds the first
   # choice or the last page, whose headers link no next one.
@@ -51,7 +54,7 @@ fi
 version=${tag#v}
 case $mode in
   --brew-cask) asset=Clast-Browser-$version-macos-arm64.zip ;;
-  ''|--npm-pack|--brew-formula)
+  ''|--npm-pack|--npm-public-pack|--brew-formula)
     [[ $(uname -sm) == 'Linux x86_64' ]] || fail "requires x86_64 Linux"
     libc=$(getconf GNU_LIBC_VERSION) || fail "requires glibc 2.34 or newer"
     [[ $(printf '%s\n' 'glibc 2.34' "$libc" | sort -V | head -1) == 'glibc 2.34' ]] || fail "requires glibc 2.34 or newer"
@@ -139,7 +142,24 @@ if [[ -e clast-browser-shell || -L clast-browser-shell ]]; then
   window=1
 fi
 
-if [[ $mode == --npm-pack ]]; then
+if [[ $mode == --npm-pack || $mode == --npm-public-pack ]]; then
+  private=true
+  if [[ $mode == --npm-public-pack ]]; then
+    private=false
+    cat > README.md <<EOF
+# Clast Browser
+
+The CLI, MCP server and local browser service for x86-64 Linux with glibc.
+This preview includes the native executable from [build $tag](https://github.com/clast-dev/browser/releases/tag/$tag).
+It downloads Chromium the first time you open a page.
+
+Use an npm prefix you own. Run \`clast-browser --version\` to check the build
+and \`clast-browser mcp --engine chromium\` to start the MCP server.
+
+See the [Linux prerequisites](https://github.com/clast-dev/browser/blob/main/docs/releases.md#linux-prerequisites)
+and [agent setup guide](https://github.com/clast-dev/browser#readme).
+EOF
+  fi
   npm_version=$version
   # A numeric commit starting with zero isn't a valid SemVer identifier.
   [[ $version != *-nightly.* ]] || npm_version=${version%.*}.g${version##*.}
@@ -160,11 +180,15 @@ EOF
   cat > package.json <<EOF
 {
   "name": "clast-browser",
-  "private": true,
+  "private": $private,
+  "description": "Browser CLI, local service and MCP server for coding agents",
+  "repository": {"type": "git", "url": "git+https://github.com/clast-dev/browser.git"},
+  "homepage": "https://github.com/clast-dev/browser",
   "version": "$npm_version",
   "license": "Apache-2.0",
   "os": ["linux"],
   "cpu": ["x64"],
+  "libc": ["glibc"],
   "bin": {"clast-browser": "run.sh"},
   "files": ["run.sh", "clast-browser", "LICENSE", "NOTICE", "THIRD-PARTY-NOTICES.md"]
 }

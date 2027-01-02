@@ -96,6 +96,31 @@ npm install --offline --ignore-scripts --no-audit --no-fund --prefix project ./*
 package=("$PWD"/*.tgz)
 [[ $(npx --offline --yes --ignore-scripts --package="${package[0]}" clast-browser --mtime) == 1700000000 ]]
 test -s project/node_modules/clast-browser/THIRD-PARTY-NOTICES.md
+node -e 'if (require("./project/node_modules/clast-browser/package.json").private !== true) process.exit(1)'
+
+# Public packages must name an exact release. Packing never publishes.
+reject --npm-public-pack 2> error
+grep -q 'requires an exact release tag' error
+reject nightly --npm-public-pack 2> error
+grep -q 'requires an exact release tag' error
+mkdir registry
+(cd registry && bash "$installer" "v$version" --npm-public-pack)
+public=("$PWD"/registry/*.tgz)
+tar xOf "${public[0]}" package/package.json > manifest.json
+tar xOf "${public[0]}" package/README.md | grep -Fq "releases/tag/v$version)"
+node -e '
+  const assert = require("node:assert/strict")
+  const p = require("./manifest.json")
+  assert.equal(p.name, "clast-browser")
+  assert.equal(p.version, "0.1.0-nightly.20261219.gdef1234")
+  assert.ok(!p.private && !p.scripts)
+  assert.deepEqual(p.os, ["linux"])
+  assert.deepEqual(p.cpu, ["x64"])
+  assert.deepEqual(p.libc, ["glibc"])
+'
+npm install --global --offline --ignore-scripts --no-audit --no-fund --prefix "$tmp/global" "${public[0]}"
+[[ $("$tmp/global/bin/clast-browser" --version) == "$version" ]]
+[[ $(npx --offline --yes --ignore-scripts --package="${public[0]}" clast-browser --mtime) == 1700000000 ]]
 
 # Piped without a tag: an alpha before any nightly, a release before any alpha.
 list() { rm -f "$assets"/releases-*.json; page 1 "$@"; }
